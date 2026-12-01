@@ -1,4 +1,4 @@
-"""批次下載 Tardis CSV：pip install tardis-dev。
+"""批次下載 Tardis CSV。安裝指定版本可執行 python3 -m pip install tardis-dev==3.0.0。
 
 先編輯 EXCHANGE_CONFIG，再設定環境變數 TARDIS_API_KEY。
 輸出路徑固定以本腳本所在資料夾為基準，不受執行時工作目錄影響。
@@ -74,8 +74,13 @@ def download_exchanges(config, from_date, to_date, download_dir, api_key, downlo
             ):
                 raise ValueError(f"{exchange}: {name} 必須是非空字串 list")
     if download_fn is None:
-        from tardis_dev import datasets
-        download_fn = datasets.download
+        import tardis_dev
+
+        download_fn = getattr(tardis_dev, "download_datasets", None)
+        if download_fn is None:
+            # 舊版套件將下載入口放在 datasets 子模組。
+            from tardis_dev import datasets
+            download_fn = datasets.download
     failures = []
     for exchange, options in config.items():
         logging.info("下載 %s，symbols=%s", exchange, options["symbols"])
