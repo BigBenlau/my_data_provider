@@ -21,16 +21,17 @@ if not __package__:
 
 from common import LOG, atomic_json, close_log, configure_logging, utc
 from common.protocol import ADAPTERS
-from .redundancy import code_hashes
-from .transport import COLLECTOR_ROOT, adapter, configuration, feeds, reason
-from .raw import Writer, StorageError, SCHEMA_VERSION as CHANNEL_CSV_SCHEMA_VERSION, export_channels
+from .runtime.redundancy import code_hashes
+from .runtime.network.transport import COLLECTOR_ROOT, adapter, configuration, feeds, reason
+from .storage.raw import Writer, StorageError, SCHEMA_VERSION as CHANNEL_CSV_SCHEMA_VERSION, export_channels
 
 DEFAULT_RAW_ROOT = COLLECTOR_ROOT / 'output' / 'raw'
 
 
 def reserve_batch(output_root=None):
     # 以 UTC 時間及隨機後綴保留新批次目錄，既有批次不會被覆寫。
-    from .supervisor import new_run_id
+    # 回傳已建立的絕對路徑，讓五個交易所可在同一批次下各建子目錄。
+    from .runtime.supervisor import new_run_id
 
     parent = Path(output_root or DEFAULT_RAW_ROOT).expanduser().resolve()
     parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +62,7 @@ def prepare_run(args, config):
         atomic_json(base / 'latest.json', {'run': str(root)})
         writer = Writer(root, config['queue_capacity'], config['segment_seconds'], config['min_free_gib'],
                         channel_config=config, run_id=run_id, started_us=manifest['started_us'])
+        # 回傳批次目錄、manifest、寫入器及鎖；呼叫端持有鎖直到寫入器關閉。
         return root, manifest, writer, lock
     except BaseException:
         lock.close()
@@ -73,6 +75,7 @@ def source_tasks(collector, config, stop, duration):
     for index, feed in enumerate(feeds(config)):
         collector.stat(feed)
         tasks.append(asyncio.create_task(collector.stream(feed, index * collector.connection_spacing)))
+    # WS 任務按連線間隔錯開，REST 輪詢、心跳、停止事件和可選時限加入同一等待清單。
     tasks.extend(collector.polling_tasks(config))
     tasks.extend([asyncio.create_task(collector.heartbeat()), asyncio.create_task(stop.wait())])
     if duration:
@@ -85,6 +88,7 @@ async def collect_until_stop(collector, args, stop):
     tasks = source_tasks(collector, collector.config, stop, args.duration)
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        # 任一任務結束就檢查其結果；正常停止回傳當下健康狀態，任務例外則向上傳遞。
         for task in done:
             task.result()
         LOG.info('event=stop_requested reason=%s', 'signal' if stop.is_set() else 'duration_reached')
@@ -97,6 +101,7 @@ async def collect_until_stop(collector, args, stop):
 
 async def finish_run(root, manifest, writer, health, failure, code):
     # 排空寫入佇列後才更新結束狀態；磁碟故障使用專屬退出碼阻止無效重啟。
+    # manifest 同時記錄原始筆數、各 channel 的 CSV 列數與最後一次健康狀態。
     try:
         await asyncio.to_thread(writer.close)
     except StorageError as exc:
@@ -117,6 +122,7 @@ async def finish_run(root, manifest, writer, health, failure, code):
 
 async def run(args, config):
     # 統籌單次採集生命週期；來源處理、任務清理與寫入收尾各有獨立函式。
+    # 將 SIGINT 與 SIGTERM 轉成停止事件，使限時採集和手動停止共用收尾流程。
     root, manifest, writer, lock = prepare_run(args, config)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -159,6 +165,7 @@ async def run(args, config):
 
 def terminate(child):
     # 先對整個子程序群組發送 SIGTERM；逾時後用 SIGKILL，避免留下孤兒採集器。
+    # 子程序已退出時可直接返回，讓重複的停止要求安全完成。
     if child.poll() is not None:return
     os.killpg(child.pid,signal.SIGTERM)
     try:child.wait(timeout=20)
@@ -167,6 +174,7 @@ def terminate(child):
 
 def child_command(args, root):
     # 子程序永遠呼叫目前的 01 入口，並完整沿用使用者選擇的設定與市場。
+    # 沿用目前的 Python 解譯器並停用輸出緩衝，使子程序日誌即時可見。
     cmd = [sys.executable, '-u', str(Path(__file__).resolve()), 'run', '--output', str(root)]
     if args.config:
         cmd += ['--config', str(Path(args.config).resolve())]
@@ -179,6 +187,7 @@ def child_command(args, root):
 
 def watch_child(child, root, started, timeout, stop):
     # 只採信目前子程序的心跳；舊批次的狀態不能掩蓋新程序卡住。
+    # 以定期輪詢同時觀察退出碼和心跳時間，使主管能辨識仍存活但停止寫入的子程序。
     while child.poll() is None and not stop.is_set():
         stop.wait(.5)
         stale = time.monotonic() - started
@@ -198,6 +207,7 @@ def watch_child(child, root, started, timeout, stop):
 
 def restart_loop(args, root, stop):
     # 崩潰與心跳失效採指數退避；儲存故障停止，避免在壞磁碟上反覆啟動。
+    # 根據子程序退出原因決定停止或重開，並以設定的重啟上限約束重試次數。
     restarts, delay = 0, 1
     while not stop.is_set():
         started = time.monotonic()
@@ -229,6 +239,7 @@ def restart_loop(args, root, stop):
 
 def supervise(args):
     # 鎖定監督程序與輪替日誌，讓同一輸出根目錄只有一個重啟管理者。
+    # 監督鎖的作用範圍是輸出根目錄，子程序可在其下建立個別採集批次。
     root = Path(args.output).resolve()
     root.mkdir(parents=True, exist_ok=True)
     lock = (root / '.supervisor.lock').open('a')
@@ -242,6 +253,7 @@ def supervise(args):
         stop = threading.Event()
         def stopping(*_):
             # 訊號處理只喚醒等待，由監督主循環統一結束子程序。
+            # 主循環看到事件後會走正常收尾，因此訊號處理器只設定旗標。
             stop.set()
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[sig] = signal.signal(sig, stopping)
@@ -256,6 +268,7 @@ def supervise(args):
 
 def main():
     # 解析 run／supervise／replay 命令；dry-run 只檢查設定，不建立採集任務。
+    # 由子命令決定是否需要解析採集設定；離線重播接收已存在的批次路徑。
     parser=argparse.ArgumentParser(description=__doc__)
     commands=parser.add_subparsers(dest='command',required=True)
     managed_commands(commands)
@@ -272,6 +285,9 @@ def main():
     p.add_argument('--input',required=True);p.add_argument('--output',required=True);p.add_argument('--recover',action='store_true')
     args=parser.parse_args()
     configure_logging()
+    if args.command in ('capture','archive','merge-once'):
+        from .storage.archive.cli import execute
+        return execute(args,parser)
     if args.command == 'new-run':
         # Compose 會用 stdout 設定 DATA_ROOT，因此只印批次的絕對路徑。
         print(reserve_batch(args.output_root))
@@ -279,11 +295,11 @@ def main():
     if args.command in ('cluster', 'worker'):
         return managed_main(args, parser)
     if args.command == 'export-jsonl':
-        from .raw import export_day_jsonl
+        from .storage.raw import export_day_jsonl
         print(json.dumps(export_day_jsonl(args.input, args.output, args.date)))
         return 0
     if args.command == 'export-csv':
-        from .channel_export import Exporter
+        from .storage.channel_export import Exporter
         print(json.dumps(Exporter(args.input, args.output, args.date).run()))
         return 0
     if args.command=='replay':
@@ -300,8 +316,11 @@ def main():
 
 def managed_commands(commands):
     # 新架構沿用 01 入口；舊 run／supervise 保留供既有操作相容。
-    from .redundancy import FAMILIES
+    # 在同一解析器登記主管、副本、批次建立與離線匯出各自需要的參數。
+    from .runtime.redundancy import FAMILIES
     from common.segments import utc_day
+    from .storage.archive.cli import add_commands
+    add_commands(commands)
     p = commands.add_parser('new-run', help='Reserve a new batch directory and print its absolute path')
     p.add_argument('--output-root', type=Path, help='Parent of the generated batch directory')
     p = commands.add_parser('export-jsonl', help='Export one UTC receive day to YYYY-MM-DD.jsonl.gz')
@@ -334,6 +353,7 @@ def managed_commands(commands):
 
 def validate_cluster_args(args, parser):
     # 交接與 Docker 掛載必須明確指向同一批次，避免意外開新 run。
+    # 檢查輸出與掛載參數的組合，避免主機和容器把同一參數解讀為不同位置。
     import re
 
     if (args.takeover or args.host_output or args.data_volume) and not args.output:
@@ -352,19 +372,20 @@ def validate_cluster_args(args, parser):
 
 def managed_main(args, parser):
     # dry-run 不啟動 Docker、不連交易所，worker 僅接受 supervisor 封存設定。
+    # 由命令決定執行主管或 worker 的事件循環，並將結果轉為程序退出碼。
     if args.command == 'worker':
-        from .worker import run_worker
+        from .runtime.worker import run_worker
         try: asyncio.run(run_worker(args.root, args.worker_id, args.image))
         except StorageError:
             LOG.exception('event=worker_storage_failed'); return 74
         return 0
-    from .redundancy import group_config, feed_groups, source_inventory, preflight
+    from .runtime.redundancy import group_config, feed_groups, source_inventory, preflight
     validate_cluster_args(args, parser)
     if args.dry_run:
         config = group_config(args.exchange, args.config)
         print(json.dumps(dict(config=config, groups=feed_groups(config), sources=source_inventory(config), preflight=preflight(config)), indent=2))
         return 0
-    from .supervisor import run_supervisor
+    from .runtime.supervisor import run_supervisor
     if args.output is None:
         # 只有真正啟動新批次才配置目錄，dry-run 及既有路徑不會產生新 ID。
         args.output = str(reserve_batch(args.output_root) / args.exchange)

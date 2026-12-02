@@ -26,6 +26,9 @@ __pycache__/
 # Step2 執行輸出與驗收資料
 /tardis_sample/step2/01_collector/output/
 /tardis_sample/step2/02_normalize_tardis/output/
-/tardis_sample/step2/03_compare/output/
+/tardis_sample/step2/03_compare/output/*
+!/tardis_sample/step2/03_compare/output/run002+1126/
+/tardis_sample/step2/03_compare/output/run002+1126/*
+!/tardis_sample/step2/03_compare/output/run002+1126/analysis-2026-11-28.md
 /tardis_sample/step2/evidence/
 nohup.out

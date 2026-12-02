@@ -36,7 +36,7 @@
   "queue_capacity": 100000,
   "min_free_gib": 2,
   "segment_seconds": 60,
-  "snapshot_interval": 300,
+  "snapshot_interval": null,
   "oi_interval": 6,
   "heartbeat_seconds": 5,
   "ws_max_age": 82800,
@@ -117,8 +117,7 @@
           "channels": [
             "publicTrade",
             "orderbook.50",
-            "orderbook.1",
-            "tickers"
+            "orderbook.1"
           ]
         }
       }
@@ -132,10 +131,9 @@
             "SOL-USDT"
           ],
           "channels": [
-            "trades",
+            "trades-all",
             "books",
-            "bbo-tbt",
-            "tickers"
+            "bbo-tbt"
           ]
         },
         "okex-swap": {
@@ -145,13 +143,15 @@
             "SOL-USDT-SWAP"
           ],
           "channels": [
-            "trades",
+            "trades-all",
             "books",
             "bbo-tbt",
             "tickers",
             "mark-price",
             "funding-rate",
-            "open-interest"
+            "open-interest",
+            "index-tickers",
+            "liquidation-orders"
           ]
         }
       }

@@ -15,16 +15,16 @@ from unittest.mock import patch
 from types import SimpleNamespace
 import test_redundancy as fixtures
 from test_redundancy import config, event, send
-key = importlib.import_module('01_collector.transport').key
-Spool = importlib.import_module("01_collector.delivery").Spool
-monitor_module = importlib.import_module("01_collector.replica_monitor")
+key = importlib.import_module('01_collector.runtime.network.transport').key
+Spool = importlib.import_module("01_collector.storage.delivery").Spool
+monitor_module = importlib.import_module("01_collector.runtime.replicas.replica_monitor")
 Monitor = monitor_module.Monitor
-DEFAULTS = importlib.import_module("01_collector.redundancy").DEFAULTS
-Schedule = importlib.import_module("01_collector.rest_schedule").Schedule
-Exporter = importlib.import_module("01_collector.channel_export").Exporter
+DEFAULTS = importlib.import_module("01_collector.runtime.redundancy").DEFAULTS
+Schedule = importlib.import_module("01_collector.runtime.network.rest_schedule").Schedule
+Exporter = importlib.import_module("01_collector.storage.channel_export").Exporter
 from common.raw_reader import read_records
-export_channels = importlib.import_module("01_collector.raw").export_channels
-worker_module = importlib.import_module("01_collector.worker")
+export_channels = importlib.import_module("01_collector.storage.raw").export_channels
+worker_module = importlib.import_module("01_collector.runtime.worker")
 Worker = worker_module.Worker
 
 
@@ -189,7 +189,7 @@ class PersistenceTests(unittest.TestCase):
 
     def test_seal_rename_crash_recovers_segment_catalog(self):
         # 封存已改名、資料庫尚未提交時重啟，CSV 必須仍看得到完整段。
-        MergeStore = importlib.import_module("01_collector.delivery").MergeStore
+        MergeStore = importlib.import_module("01_collector.storage.delivery").MergeStore
         send(self.store, 'a', [event()])
         name = self.store.db.execute('SELECT path FROM output').fetchone()[0]
         path = self.root/name; path.rename(path.with_suffix(''))
@@ -208,7 +208,7 @@ class PersistenceTests(unittest.TestCase):
 
     def test_csv_crash_and_compressed_replay(self):
         # 寫完 CSV 尚未提交游標時中止，下次截回並重播，壓縮後結果仍一致。
-        compress_ready = importlib.import_module("01_collector.retention").compress_ready
+        compress_ready = importlib.import_module("01_collector.storage.archive.retention").compress_ready
         started = 1704067199000000
         target = self.root / 'export'
         send(self.store, 'a', [event(local=started)])
@@ -283,7 +283,7 @@ class PersistenceTests(unittest.TestCase):
 
     def test_portable_daily_jsonl_flat_backup_and_late_records(self):
         # 舊版平面檔可混合日期，攜帶版輸出逐行保留原文，重跑不覆寫舊成果。
-        export = importlib.import_module('01_collector.raw').export_day_jsonl
+        export = importlib.import_module('01_collector.storage.raw').export_day_jsonl
         day = '2023-12-31'
         midnight = 1704067200000000
         send(self.store, 'a', [event(number=i, local=t) for i, t in
@@ -354,11 +354,15 @@ class PersistenceTests(unittest.TestCase):
             norm.replay(norm.mapper_for('binance'), self.root, self.root/'premature', day=day)
         send(self.store, 'a', [trade], 3)
         self.store.seal()
-        send(self.store, 'a', [event(number=4, local=midnight+86400000001)], 4)
+        send(self.store, 'a', [message('trade',midnight+86400000001,t=4,T=(midnight+86400000000)//1000)], 4)
+        with self.assertRaisesRegex(ValueError,'open segment'):
+            norm.replay(norm.mapper_for('binance'),self.root,self.root/'before-margin',day=day)
+        self.store.seal()
+        send(self.store,'a',[event(number=5,local=midnight+86400000000+121000000)],5)
         output = self.root/'dated'
         report = norm.replay(norm.mapper_for('binance'), self.root, output, day=day)
-        self.assertEqual(report['inputs'][0]['sealed_through_seq'], 3)
-        self.assertEqual(report['raw_records'], 3)
+        self.assertEqual(report['inputs'][0]['sealed_through_seq'], 4)
+        self.assertEqual(report['raw_records'], 4)
         self.assertTrue(all(p.name.startswith(day) for p in output.rglob('*.csv')))
         with next((output/'binance-futures/derivative_ticker').glob('*.csv')).open() as handle:
             self.assertEqual([(r['mark_price'], r['last_price']) for r in csv.DictReader(handle)], [('98', '100')])
@@ -391,8 +395,8 @@ class PersistenceTests(unittest.TestCase):
 
     def test_binary_keys_and_legacy_text_store(self):
         # 新索引壓緊雜湊，非典型原生字串保留；舊版文字資料庫繼續辨識同一副本。
-        MergeStore = importlib.import_module("01_collector.delivery").MergeStore
-        database = importlib.import_module("01_collector.delivery").database
+        MergeStore = importlib.import_module("01_collector.storage.delivery").MergeStore
+        database = importlib.import_module("01_collector.storage.delivery").database
         original = event()
         send(self.store, 'a', [original])
         types = self.store.db.execute('SELECT typeof(feed),typeof(ident),length(digest) FROM seen').fetchone()
@@ -487,7 +491,7 @@ class QueueAndCapacityTests(unittest.TestCase):
     """佇列容量與初始化進度在失敗／重送後仍保持正確。"""
     def test_spool_usage_survives_restart_and_rebuilds_after_legacy_writer(self):
         # 模擬舊版清理資料只更新游標；第一次重算並校準，下一次重啟只讀計數。
-        module = importlib.import_module('01_collector.delivery')
+        module = importlib.import_module('01_collector.storage.delivery')
         with tempfile.TemporaryDirectory() as root:
             options = dict(DEFAULTS, min_free_gib=.00001)
             spool = Spool(root, options)
@@ -551,7 +555,7 @@ class QueueAndCapacityTests(unittest.TestCase):
 
     def test_encoded_batch_wire_format_and_byte_limit(self):
         # 非 ASCII、跳脫與二進位封裝須與舊版接收端相容，切批不遺失序號。
-        module = importlib.import_module('01_collector.delivery')
+        module = importlib.import_module('01_collector.storage.delivery')
         with tempfile.TemporaryDirectory() as root:
             opts = dict(DEFAULTS, min_free_gib=.00001)
             spool = Spool(root, opts)
@@ -633,7 +637,7 @@ class DeliveryIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp.name)
         self.value = config()
         runtime = fixtures.LocalRuntime(self.root, self.value)
-        self.supervisor = importlib.import_module('01_collector.supervisor').Supervisor(self.root, self.value, runtime)
+        self.supervisor = importlib.import_module('01_collector.runtime.supervisor').Supervisor(self.root, self.value, runtime)
 
     async def asyncTearDown(self):
         # 確認測試交易已結束後才關閉資料庫與移除輸出。

@@ -11,8 +11,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 import test_redundancy as fixtures
 
-roles = importlib.import_module('01_collector.leadership')
-manager = importlib.import_module('01_collector.supervisor')
+roles = importlib.import_module('01_collector.runtime.leadership')
+manager = importlib.import_module('01_collector.runtime.supervisor')
 collector = importlib.import_module('01_collector.01_collect')
 
 
@@ -239,6 +239,9 @@ class UpgradeTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(supervisor.store.cursor('peer'), 0)
             self.assertEqual(path.read_bytes(), b'bad-spool')
             self.assertEqual(supervisor.storage_holds(), {'failed'})
+            manifest = roles.read(self.root / 'manifest.json')
+            self.assertEqual(manifest['status'], 'storage_blocked')
+            self.assertEqual(manifest['health_at_stop']['retained_spool'], ['failed'])
         finally:
             supervisor.schedule.close()
             supervisor.store.close()

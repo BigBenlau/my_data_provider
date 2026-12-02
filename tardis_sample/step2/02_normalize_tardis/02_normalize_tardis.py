@@ -12,4 +12,5 @@ from .normalization import cli
 
 
 if __name__ == '__main__':
+    # 由 cli 將參數交給 replay_cli，依所選交易所啟動離線重播。
     cli()

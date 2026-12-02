@@ -6,6 +6,7 @@ from ..market_mapping import NativeMapper, OrderBook, milliseconds
 
 def upbit_time(value):
     # 對齊 handy.ts 的門檻，歷史毫秒及近期微秒可出現在同一原生欄位。
+    # 大於 10 的 15 次方保留原值，其餘乘以一千，輸出統一為 epoch 微秒。
     value = int(value)
     return value if value > 10**15 else milliseconds(value)
 
@@ -20,6 +21,7 @@ class Mapper(NativeMapper):
             side = 'sell' if obj['ask_bid'] == 'ASK' else 'buy'
             yield 'trades', self.trade(key, obj['sequential_id'], obj['trade_price'], obj['trade_volume'],
                                        side, upbit_time(obj['trade_timestamp']))
+        # 成交以 sequential_id 辨識，訂單簿每次由當筆完整 orderbook_units 重建。
         elif key[2] == 'orderbook':
             units = obj['orderbook_units']
             bids = [(u['bid_price'], u['bid_size']) for u in units if dec(u['bid_price']) > 0]

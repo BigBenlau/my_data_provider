@@ -1,12 +1,15 @@
 """跨盤封段的位置、裝置身分及重播校驗。"""
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
+import zlib
+from .channel_archive import archive_sources, archived_segment
 
 
 def volume(root, binding):
@@ -17,6 +20,54 @@ def volume(root, binding):
     if (path/'.collector-volume-id').read_text().strip() != binding['volume_id']:
         raise OSError(f'wrong cold volume: {path}')
     return path / binding['directory']
+
+
+def validate_worker_mark(manifest, slot, mark, observed_us):
+    # 具名標記在消費原文前核對；只有停收標記可帶精確採集右界。
+    if mark['worker'] != slot or 'run_id' in mark and mark['run_id'] != manifest.get('run_id'):
+        raise ValueError(f'worker stop marker run mismatch: {slot}')
+    if 'capture_end_us_exclusive' in mark:
+        end = mark['capture_end_us_exclusive']
+        if not mark['stopped'] or type(end) is not int or not manifest['started_us'] <= end <= observed_us+1:
+            raise ValueError(f'invalid worker capture end: {slot}')
+
+
+def worker_stop_bounds(manifest, marks, finalized):
+    # 新標記記錄排空前的停收時間；舊席位以各自最後一次停機封段時間保守估算。
+    ends = []
+    legacy = False
+    for slot in ('A','B'):
+        mark = marks[slot]
+        validate_worker_mark(manifest,slot,mark,finalized)
+        if mark.get('stopped') is not True:
+            raise ValueError('missing stopped worker marker')
+        if 'capture_end_us_exclusive' in mark:
+            ends.append(mark['capture_end_us_exclusive'])
+        else:
+            ends.append(math.ceil(mark['boundary']*1_000_000)+1)
+            legacy = True
+    if min(ends) < manifest['started_us'] or max(ends)>finalized+1:
+        return finalized+1,'legacy_finalize_time'
+    return max(ends),'legacy_stopped_markers' if legacy else 'worker_capture_stop'
+
+
+def legacy_capture_bounds(root, manifest):
+    # 舊 manifest 僅在 A/B 停機標記各自與已提交的最後游標對上時才縮短原區間。
+    if (manifest.get('capture_mode') != 'sealed_workers' or manifest['status'] != 'stopped'
+            or 'capture_end_us_exclusive' in manifest or type(manifest.get('ended_us')) is not int):
+        return
+    try:
+        path = root/'_state/merge.sqlite'
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+            cursors = dict(db.execute('SELECT worker,cursor FROM inputs'))
+        marks = {s:json.loads((root/'workers'/s/'sealed.json').read_bytes()) for s in ('A','B')}
+        if any(type(m['last']) is not int or m['last']<0 or cursors.get(s,0)!=m['last'] for s,m in marks.items()):
+            return
+        end,basis = worker_stop_bounds(manifest,marks,manifest['ended_us'])
+        if basis != 'legacy_finalize_time':
+            manifest.update(capture_end_us_exclusive=end,capture_end_basis=basis,finalized_us=manifest['ended_us'])
+    except (ValueError,TypeError,KeyError,OSError,OverflowError,sqlite3.Error):
+        return
 
 
 def checksum(path):
@@ -76,7 +127,7 @@ def cold_names(root):
 def sealed_names(root):
     # 停止的批次依目錄檢查所有已提交段，包含尾段遺失或全部已搬離的情形。
     root = Path(root).resolve()
-    names = cold_names(root)
+    names = cold_names(root) | {name for name, _, _ in archive_sources(root)}
     path = root/'_state/merge.sqlite'
     if path.is_file():
         try:
@@ -102,15 +153,37 @@ def first_seq(name):
     return int(Path(name).name.split('_', 1)[0].split('.', 1)[0])
 
 
-def open_sealed(root, name):
+def open_raw(path, receipt):
+    # 已登記的封段若另有同名 raw，先比對整份原文，避免備份混入其他 run 的成交。
+    source = gzip.open(path,'rb') if path.suffix=='.gz' else path.open('rb')
+    try:
+        if receipt:
+            digest = hashlib.sha256()
+            for block in iter(lambda:source.read(1024*1024),b''):
+                digest.update(block)
+            if digest.hexdigest()!=receipt[2]:
+                raise OSError(f'raw source SHA-256 mismatch: {path}')
+            source.seek(0)
+        return source
+    except BaseException:
+        source.close()
+        raise
+
+
+def open_sealed(root, name, warn=None, recovered=None, run_id=None, receipt=None, rejected=None):
     # 封段在開檔前可能被壓縮或搬移，重試涵蓋這兩次合法的位置變更。
     for attempt in range(3):
         try:
             path = location(root, name)
-            return gzip.open(path, 'rb') if path.suffix == '.gz' else path.open('rb')
-        except FileNotFoundError:
-            if attempt == 2:
-                raise
+            return open_raw(path,receipt)
+        except (OSError,EOFError,zlib.error) as exc:
+            if rejected and not isinstance(exc,FileNotFoundError):
+                rejected(str(exc))
+            try:
+                return archived_segment(root, name, warn, recovered, run_id, receipt)
+            except FileNotFoundError:
+                if not isinstance(exc, FileNotFoundError) or attempt == 2:
+                    raise exc
 
 
 def archive_entries(root, cursor, last, day=None):
@@ -118,6 +191,7 @@ def archive_entries(root, cursor, last, day=None):
     names = {name.removesuffix('.gz') for name in disk_names(root, '*.jsonl*')
              if name.endswith(('.jsonl', '.jsonl.gz'))}
     names.update(cold_names(root))
+    names.update(name for name, _, _ in archive_sources(root))
     starts = sorted((first_seq(name), name) for name in names)
     if (not starts and last) or (starts and (starts[0][0] != 1 or starts[-1][0] > last)):
         raise ValueError('archive does not match stopped manifest')
@@ -206,13 +280,31 @@ def utc_day(value):
     return value
 
 
-def sealed_snapshot(root, day):
+def sealed_snapshot(root, day, fixed_workers=False, *, through_us=None):
     # 在相同 SQLite 快照取得封段末端與開放段，避免換日的心跳尚未封尾就匯出。
-    if day >= datetime.now(timezone.utc).date().isoformat():
+    now = datetime.now(timezone.utc)
+    if through_us is not None and through_us > int(now.timestamp()*1e6):
+        raise ValueError('requested time window and receive margin still open')
+    if through_us is None and day >= now.date().isoformat():
         raise ValueError('live daily processing requires a past UTC date')
     uri = (Path(root).resolve() / '_state/merge.sqlite').as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as db:
-        end, path, size = db.execute('SELECT (SELECT coalesce(max(last_seq),0) FROM segments),path,offset FROM output').fetchone()
-    if path and size and Path(path).parent.name != 'raw' and Path(path).parent.name <= day:
-        raise ValueError('requested date range still has an open segment; retry after sealing')
+        db.execute('BEGIN')
+        end, written, path, size = db.execute(
+            'SELECT (SELECT coalesce(max(last_seq),0) FROM segments),written,path,offset FROM output').fetchone()
+        if fixed_workers:
+            next_day = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(days=1)
+            required = next_day.timestamp() if through_us is None else through_us / 1e6
+            completed = dict(db.execute('SELECT worker,boundary FROM capture_frontiers'))
+            if any(completed.get(slot,0) < required for slot in ('A','B')):
+                raise ValueError('requested UTC day still has unmerged worker input; retry after buffered merge')
+            return end
+        if path and size and through_us is not None:
+            # 舊主管沒有 A/B 水位，只核對此 SQLite 快照中所有已寫但尚未封段的接收時間。
+            covered, earliest = db.execute('SELECT count(received),min(received) FROM seen WHERE seq>? AND seq<=?',
+                                            (end,written)).fetchone()
+            if covered!=written-end or earliest is None or earliest<through_us:
+                raise ValueError('requested receive margin still has an open segment; retry after sealing')
+        elif path and size and Path(path).parent.name != 'raw' and Path(path).parent.name <= day:
+            raise ValueError('requested date range still has an open segment; retry after sealing')
     return end

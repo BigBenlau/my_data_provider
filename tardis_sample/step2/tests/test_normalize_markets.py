@@ -123,7 +123,26 @@ class MarketMappingTests(unittest.TestCase):
         self.assertEqual(str(row['predicted_funding_rate']), '-0.001')
         self.assertNotIn('index_price', row)
         self.assertFalse(mapper.consume(okx('mark-price', dict(markPx='0', ts=MS))))
-        self.assertNotIn('liquidations', mapper.types['okex-swap'])
+        self.assertIn('liquidations', mapper.types['okex-swap'])
+
+    def test_okx_new_trade_index_and_liquidation_sources(self):
+        # 新成交保留逐筆數量；指數價先緩存，清算逐明細保留方向、張數及事件時間。
+        mapper = self.mapper('okx')
+        row = mapper.consume(okx('trades-all', dict(tradeId='5', px='4', sz='2', side='buy', ts=MS)))[0][1]
+        self.assertEqual((row['id'], row['amount']), ('5', 2))
+        symbol = 'BTC-USDT-SWAP'
+        msg = dict(arg=dict(channel='index-tickers', instId='BTC-USDT'), data=[dict(instId='BTC-USDT', idxPx='123')])
+        self.assertEqual(mapper.consume(record('okex-swap', symbol, 'index-tickers', msg)), [])
+        row = mapper.consume(okx('mark-price', dict(markPx='124', ts=MS)))[0][1]
+        self.assertEqual((row['index_price'], row['mark_price']), (123, 124))
+        detail = dict(bkPx='122', sz='5', ts=MS-1, side='buy')
+        data = [dict(instId=symbol, details=[detail, dict(detail, side='sell', sz='7')])]
+        msg = dict(arg=dict(channel='liquidation-orders', instType='SWAP'), data=data)
+        item = record('okex-swap', symbol, 'liquidation-orders', msg)
+        self.assertEqual(mapper.consume(dict(item, initial_channel_message=True)), [])
+        rows = mapper.consume(item)
+        self.assertEqual([(t,r['side'],r['price'],r['amount'],r['timestamp']) for t,r in rows],
+                         [('liquidations','buy',122,5,(MS-1)*1000), ('liquidations','sell',122,7,(MS-1)*1000)])
 
     def test_coinbase_side_and_microseconds(self):
         # match 的 side 表示掛單方，ISO 時間保留微秒，初始 last_match 不重複計入。
@@ -134,6 +153,23 @@ class MarketMappingTests(unittest.TestCase):
         self.assertEqual((row['side'], row['timestamp'], row['local_timestamp']), ('buy', 1123456, LOCAL))
         row = mapper.consume(coin('ticker', 'ticker', best_bid='5'))[0][1]
         self.assertEqual((row['bid_price'], row['ask_price'], row['timestamp']), (5, None, LOCAL))
+
+    def test_coinbase_book_ticker_rolling_variants(self):
+        # 相同原生序號的滾動統計變體只出一列，保留首次、不同內容、新序號及無法辨識的訊息。
+        mapper = self.mapper('coinbase')
+        quote = dict(time='1970-01-01T00:00:01.123456Z', best_bid='5', sequence=10)
+        first = dict(coin('ticker', 'ticker', **quote, volume_24h='4'), merged=True)
+        other = dict(coin('ticker', 'ticker', 'B', **quote, volume_24h='6'), merged=True,
+                     content_conflict=True, conflict_category='rolling_statistics_variant')
+        self.assertEqual(len(mapper.consume(first)), 1)
+        self.assertFalse(mapper.consume(other))
+        self.assertEqual(mapper.issues['duplicate_coinbase_ticker_variants'], 1)
+        for change in ({'sequence': 11}, {'best_bid': '6'}, {'sequence': None}, {'time': None}):
+            revised = dict(other, raw=json.dumps(dict(json.loads(other['raw']), **change)))
+            self.assertEqual(len(mapper.consume(revised)), 1)
+        self.assertEqual(len(mapper.consume(dict(other, conflict_category='native_content_conflict'))), 1)
+        mapper.reset()
+        self.assertEqual(len(mapper.consume(other)), 1)
 
     def test_coinbase_keeps_independent_batch_books(self):
         # 兩路快照不得覆寫另一條路的簿，遲到資料可更新自己的簿但不能回滾已發布報價。

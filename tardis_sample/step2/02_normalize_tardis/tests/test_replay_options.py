@@ -20,6 +20,7 @@ MS = 1704067200000
 
 def manifest(root, family, count, **extra):
     # 建立小批次並讓健康等級只反映測試中刻意製造的缺失。
+    # 建立 raw 目錄及測試用 manifest，讓測試走正式的批次探索與讀取流程。
     (root / 'raw').mkdir(parents=True, exist_ok=True)
     data = dict(schema_version=3, status='stopped', started_us=1, raw_records=count,
                 config=dict(markets=[family]), health_at_stop=dict(data_quality='healthy'))
@@ -28,6 +29,7 @@ def manifest(root, family, count, **extra):
 
 def bybit(seq, channel, data, action='snapshot'):
     # 外層及原生時間獨立，以固定時間和微秒窗比較。
+    # 以 Bybit 封裝包住指定 data，供同一份 fixture 驗證事件與接收時間。
     raw = dict(topic=channel+'.BTCUSDT', ts=MS+seq, type=action, data=data)
     return dict(seq=seq, kind='ws', exchange='bybit', symbol='BTCUSDT', channel=channel,
                 session='merged', local_timestamp=(MS+seq)*1000, raw=json.dumps(raw))
@@ -35,6 +37,7 @@ def bybit(seq, channel, data, action='snapshot'):
 
 def trade(family, seq, identity=None):
     # 同一原生 ID 可在不同提交序號重送，成交內容維持不變。
+    # 可傳入固定 identity，測試跨封包或跨批次時仍辨識出同一成交。
     tid = seq if identity is None else identity
     if family == 'bybit':
         item = dict(s='BTCUSDT', i=str(tid), p='42', v='1', S='Buy', T=MS+tid)
@@ -47,23 +50,57 @@ def trade(family, seq, identity=None):
 
 def jsonl(records):
     # 允許穿插無效原文，以驗證同段後面的有效行仍可讀取。
+    # 逐筆加上換行，可將已編碼的損壞行原樣放在有效 JSON 之間。
     return b''.join((json.dumps(r).encode() if isinstance(r, dict) else r) + b'\n' for r in records)
 
 
 def tables(path):
     # 逐份比對各市場的實際 CSV，包含只有表頭的檔案。
+    # 以相對路徑對應檔案位元組，同時檢查檔名、欄序和完整列內容。
     return {p.relative_to(path): p.read_bytes() for p in path.rglob('*.csv')}
 
 
 class ReplayTests(unittest.TestCase):
     def setUp(self):
         # 每個測試擁有獨立的輸入及全新輸出。
+        # 將資料限定在臨時目錄，讓各情境的批次發現、復原和輸出互相隔離。
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.work = Path(temporary.name)
 
+    def test_binance_spot_skips_extra_channels_without_losing_quotes(self):
+        # 同一批原文混入現貨 24h ticker 和部分深度，仍應只輸出市場指定的 CSV。
+        root, out = self.work/'run', self.work/'out'
+        symbol = 'BTCUSDT'
+
+        def ws(channel, data, session='book', market='binance'):
+            # 完整增量深度使用舊版無頻率名稱，讓測試同時涵蓋歷史原文。
+            return dict(exchange=market, symbol=symbol, channel=channel, session=session, kind='ws',
+                        local_timestamp=MS*1000, time_unit='ms',
+                        raw=json.dumps(dict(stream=f'btcusdt@{channel}', data=data)))
+
+        begin = dict(kind='event', event='snapshot_begin', exchange='binance', symbol=symbol,
+                     channel='depth', session='book', generation=1, local_timestamp=MS*1000)
+        tick = dict(s=symbol, E=MS, c='42')
+        change = dict(s=symbol, E=MS, U=101, u=101, b=[['40','2']], a=[])
+        snapshot = dict(lastUpdateId=100, bids=[['40','1']], asks=[['44','1']])
+        records = [begin, ws('depth', change), ws('ticker', tick),
+                   ws('depth5@100ms', snapshot, session='partial'),
+                   dict(begin, kind='rest', channel='depthSnapshot', raw=json.dumps(snapshot)),
+                   ws('ticker', tick, market='binance-futures')]
+        manifest(root, 'binance', len(records), config=dict(markets=['binance', 'binance-futures']))
+        (root/'raw/1.jsonl').write_bytes(jsonl([dict(r, seq=i) for i, r in enumerate(records, 1)]))
+        report = norm.replay(norm.mapper_for('binance'), root, out)
+        self.assertEqual(report['warning_count'], 0)
+        self.assertEqual({p.name for p in (out/'binance').iterdir()}, {'trades', 'quotes', 'book_ticker'})
+        with next((out/'binance/quotes').glob('*.csv')).open() as handle:
+            self.assertEqual([row['bid_amount'] for row in csv.DictReader(handle)], ['2'])
+        with next((out/'binance-futures/derivative_ticker').glob('*.csv')).open() as handle:
+            self.assertEqual([row['last_price'] for row in csv.DictReader(handle)], ['42'])
+
     def test_missing_segment_bad_line_and_book_restart(self):
         # 資料洞後的增量不能混入舊簿；成交索引、同段後續列與缺失明細都要保留。
+        # 同時製造檔案層和記錄層缺失，核對品質報告能指出其位置。
         root, out = self.work/'run', self.work/'out'
         manifest(root, 'bybit', 13)
         state = root/'_state'
@@ -96,6 +133,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_parallel_single_and_open_ended_windows(self):
         # 同一個 CLI 經兩個獨立子程序處理，結果須與單家全量及各種事件窗一致。
+        # 把分市場子程序輸出與基準 CSV 比較，確認並行方式不改變映射。
         families = ('bybit','upbit')
         source = self.work/'in'
         for family in families:
@@ -119,6 +157,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_recovery_stops_at_committed_sequence(self):
         # 即使已提交範圍有洞，也不能將檔案尾端未提交的完整 JSON 行當成有效成交。
+        # 在暫存段寫入超過游標的尾端，檢查 recover 只接受已提交範圍。
         root = self.work/'run'
         manifest(root, 'upbit', 3, status='running')
         (root/'_state').mkdir()
@@ -134,6 +173,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_many_legacy_files_and_bad_gzip_segment(self):
         # 舊檔超過同時開檔上限時用磁碟排序；損壞壓縮段之後仍可讀下一段。
+        # 模擬多個舊檔的全域排序及壓縮檔損壞，檢查可讀資料仍能保留。
         root = self.work/'legacy'
         manifest(root, 'upbit', 40, schema_version=1, raw_schema_version=1)
         for number in range(40,0,-1):
@@ -155,6 +195,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_many_dates_and_cross_run_dedup(self):
         # 淘汰表頭快取後重訪舊日，逐檔計數與首筆成交仍能跨 run 接續。
+        # 跨越多個事件日後重送相同成交，檢查舊日檔案及去重狀態都可接續。
         source = self.work/'runs'
         for run, started, data in [('a',1,range(1,141)),('b',2,(1,141))]:
             root = source/run
@@ -176,6 +217,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_native_missing_members_and_empty_raw(self):
         # 批次裡每筆損壞成員記錄缺欄位置，仍保留有效成交；全缺時報告完整區間。
+        # 對比有效列與警告位置，避免一個壞成員吞掉整個原生封包。
         root = self.work/'partial'
         manifest(root, 'bybit', 1)
         member = json.loads(trade('bybit',1)['raw'])['data'][0]
@@ -197,6 +239,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_disk_depth_ring_order_overflow_and_reset(self):
         # 環形歷史以提交次序覆蓋、候選按原生 u 排序；不足覆蓋時繼續回報超限。
+        # 超過環形歷史容量時檢查快照失效，重置後再檢查歷史已清除。
         module = importlib.import_module('02_normalize_tardis.mappers.binance')
         with closing(sqlite3.connect(':memory:')) as db:
             mapper = module.Mapper(db)
@@ -219,6 +262,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_independent_paths_and_worker_failure(self):
         # 其中一家配置錯誤時，另一家仍完成；多路徑及非零結束碼可供外部排程使用。
+        # 分別核對各家的報告和整體退出碼，使排程器能辨認部分成功。
         good, missing = self.work/'source-A', self.work/'absent'
         manifest(good,'upbit',1)
         (good/'raw/1.jsonl').write_bytes(jsonl([trade('upbit',1)]))

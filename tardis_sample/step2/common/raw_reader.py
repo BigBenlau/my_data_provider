@@ -2,7 +2,7 @@
 import fcntl
 import gzip
 import json
-from .segments import catalog_entries, disk_names, first_seq, location, sealed_names, segment_batches, sealed_snapshot
+from .segments import catalog_entries, disk_names, first_seq, open_sealed, sealed_names, segment_batches, sealed_snapshot, legacy_capture_bounds
 from pathlib import Path
 
 
@@ -72,12 +72,11 @@ def read_merged_records(run, recover=False, warnings=None):
              if name.endswith(('.jsonl', '.jsonl.gz', '.jsonl.part'))}
     for name in sorted(names | sealed_names(root), key=lambda item: Path(item).name):
         path = root / 'raw' / name
-        if not name.endswith('.part'):
-            path = location(root,name)
         partial = path.name.endswith('.part')
         if partial and not recover: raise ValueError('unclean merged segment; restart supervisor or use --recover')
-        with open_segment(path) as handle:
+        with (open_segment(path) if partial else open_sealed(root, name)) as handle:
             for line in handle:
+                if isinstance(line, bytes): line = line.decode('utf8')
                 if partial and committed is not None and expected > committed: break
                 if not line.endswith('\n'): raise ValueError('incomplete committed JSONL')
                 record = json.loads(line)
@@ -85,7 +84,7 @@ def read_merged_records(run, recover=False, warnings=None):
                 expected += 1; yield record
 
 
-def read_runs(source, recover=False, warnings=None, live_day=None):
+def read_runs(source, recover=False, warnings=None, live_day=None, *, through_us=None):
     # 全批次需停止採集；指定日期的主管批次可從已封存範圍唯讀重播。
     source=Path(source); warnings=warnings if warnings is not None else []
     roots=[source] if (source/'manifest.json').exists() else sorted(p.parent for p in source.glob('*/manifest.json'))
@@ -94,9 +93,14 @@ def read_runs(source, recover=False, warnings=None, live_day=None):
         manifest=json.loads((root/'manifest.json').read_text())
         if manifest.get('schema_version') not in (2, 3) and manifest.get('raw_schema_version')!=1:
             raise ValueError(f'unsupported raw schema: {root}')
-        if manifest['status'] == 'running' and live_day and manifest.get('schema_version') == 3:
+        if manifest['status'] == 'running' and (live_day or through_us) and manifest.get('schema_version') == 3:
             # 每日重播固定已封存序號，不取得採集鎖，也不開啟尚在寫入的尾段。
-            manifest['sealed_through_seq'] = sealed_snapshot(root, live_day)
+            from . import utc
+            fixed = manifest.get('capture_mode') == 'sealed_workers'
+            day = live_day or utc(through_us-1)
+            manifest['sealed_through_seq'] = sealed_snapshot(root,day,fixed,through_us=through_us)
+            if through_us is not None:
+                manifest['requested_receive_through_us'] = through_us
         elif manifest['status']=='running':
             lock_path = root / '.collector.lock' if manifest.get('schema_version') == 3 else root.parent / '.collector.lock'
             with lock_path.open('a') as lock:
@@ -104,6 +108,7 @@ def read_runs(source, recover=False, warnings=None, live_day=None):
                 except BlockingIOError: raise ValueError('stop the collector before processing this run')
             if not recover: raise ValueError('unclean run requires --recover')
             warnings.append({'run':str(root),'reason':'unclean process exit'})
+        legacy_capture_bounds(root,manifest)
         yield root,manifest
 
 def check_count(root, manifest, count, recover, warnings):

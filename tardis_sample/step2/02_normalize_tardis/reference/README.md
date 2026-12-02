@@ -1,5 +1,107 @@
 # Tardis 原碼核對紀錄
 
+## 2026-12-03 成交衝突與來源身分
+
+重新抓取的九個上游檔逐位元組符合下表 SHA-256，commit 為 `9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5`。Binance 原生 `@trade` 的事件時間 T、主動方向 m、價量 p/q、成交 ID t 及場外過濾沿用上游。本地針對 A/B 與 run 交接去除完全一致的成交版本，保留同 ID 不同內容，並在品質報告列出兩側來源。 [BinanceTradesMapper](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/mappers/binance.ts#L57-L101)
+
+## 2026-12-02 跨段重播、時間窗與缺口歸屬
+
+本次重新從 GitHub 讀取同一 commit 的九份檔案，各原檔 SHA-256 見下表。五家 mapper 的事件時間、接收時間、空值、簿及 ticker 輸出觸發已核對。可銜接的快照前增量由本地磁碟暫存並按原生更新條件重播；來源失效與 session 重置中止相依簿。缺少時間的既有 fallback 另記報告。UTC 接收緩衝、事件日修訂及原生來源覆蓋屬本地批次流程。
+
+| 核對的上游原檔 | SHA-256 |
+|---|---|
+| [binance.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/mappers/binance.ts) | `819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e` |
+| [booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/computable/booksnapshot.ts) | `f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9` |
+| [bybit.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/mappers/bybit.ts) | `1c2f4d1aace0bc22b4d5203031eb59c1d159596b269bbcf3eedc87ca0fa7617f` |
+| [coinbase.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/mappers/coinbase.ts) | `a1ca942e3e1a50279f11221d931e14d412c234e3fc5c5b45d61698b790142edf` |
+| [handy.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/handy.ts) | `17c69e74ccdd15dc95495cab0c3dc50fa74b80c51837d84ada2017aadf855d4a` |
+| [mapper.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [okex.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/mappers/okex.ts) | `89cca5ab9fb87fed5238a83fe0f7777678c26e424969813a6204a1ffbc6432d0` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/orderbook.ts) | `960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576` |
+| [upbit.ts](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/mappers/upbit.ts) | `42e41efa1a6a426d0974c5205d669d1b6a3f52f0f693e9bc89dc62424c2212ac` |
+
+## 2026-12-02 五家交易所的 channel 歸檔重播
+
+本次排序及重播核對使用同一上游 commit `59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec`。五家交易所 mapper 都以合併後的原始輸入順序驅動狀態。02 從各 channel 分卷取出原始封裝後，以原 `seq` 回復這個順序，保留事件時間、接收時間、原始數值與空值。分卷及 UTC 換日不觸發重置。既有快照緩存、簿缺口重置、ticker 更新與成交輸出規則繼續適用。上游 `booksnapshot.ts` 的分組價格取整改動適用於使用價格分組的訂單簿，本地 quotes 讀取未分組的最佳一檔。[02 輸入](../replay_input.py) · [分卷讀取](../../common/channel_archive.py) · [五家重播驗收](../../tests/test_channel_archive.py)
+
+| 核對的上游原檔 | SHA-256 |
+|---|---|
+| [binance.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/mappers/binance.ts) | `819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e` |
+| [booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/computable/booksnapshot.ts) | `f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9` |
+| [bybit.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/mappers/bybit.ts) | `1c2f4d1aace0bc22b4d5203031eb59c1d159596b269bbcf3eedc87ca0fa7617f` |
+| [coinbase.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/mappers/coinbase.ts) | `a1ca942e3e1a50279f11221d931e14d412c234e3fc5c5b45d61698b790142edf` |
+| [handy.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/handy.ts) | `17c69e74ccdd15dc95495cab0c3dc50fa74b80c51837d84ada2017aadf855d4a` |
+| [mapper.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [okex.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/mappers/okex.ts) | `89cca5ab9fb87fed5238a83fe0f7777678c26e424969813a6204a1ffbc6432d0` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/orderbook.ts) | `960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576` |
+| [upbit.ts](https://github.com/tardis-dev/tardis-node/blob/59d92e6b8673668b88ce2d0ebd3fa8ed8b2b5dec/src/mappers/upbit.ts) | `42e41efa1a6a426d0974c5205d669d1b6a3f52f0f693e9bc89dc62424c2212ac` |
+
+## 2026-12-02 Coinbase 現貨原生一檔的滾動統計變體
+
+本次核對上游 6fe21869ae632eda54e98f07a2f97b1d92e18b22，六個檔案的 SHA-256 均與工作區參考副本相符。
+
+| 固定版本原檔 | SHA-256 |
+|---|---|
+| [coinbase.ts](https://github.com/tardis-dev/tardis-node/blob/6fe21869ae632eda54e98f07a2f97b1d92e18b22/src/mappers/coinbase.ts) | `a1ca942e3e1a50279f11221d931e14d412c234e3fc5c5b45d61698b790142edf` |
+| [binance.ts](https://github.com/tardis-dev/tardis-node/blob/6fe21869ae632eda54e98f07a2f97b1d92e18b22/src/mappers/binance.ts) | `819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e` |
+| [mapper.ts](https://github.com/tardis-dev/tardis-node/blob/6fe21869ae632eda54e98f07a2f97b1d92e18b22/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/6fe21869ae632eda54e98f07a2f97b1d92e18b22/src/computable/booksnapshot.ts) | `ff176e69039a3c9d85de13973013a677e8e189fe892d4a07df341ed9d07770a1` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/6fe21869ae632eda54e98f07a2f97b1d92e18b22/src/orderbook.ts) | `960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576` |
+| [handy.ts](https://github.com/tardis-dev/tardis-node/blob/6fe21869ae632eda54e98f07a2f97b1d92e18b22/src/handy.ts) | `17c69e74ccdd15dc95495cab0c3dc50fa74b80c51837d84ada2017aadf855d4a` |
+
+上游對每個原生 ticker 輸出一列，只取最佳買賣價量與原文時間，欄位缺失留空，無時間或負時間使用接收時間。本地 supervisor 的兩路原文可能保存同序號、僅滾動成交量不同的變體。新版 [Coinbase mapper](../mappers/coinbase.py) 於合併來源內，當 supervisor 標記 `rolling_statistics_variant` 且近期已處理同序號、同有效事件時間與四個相同一檔欄位，才略過此副本並計數。保留首筆接收時間。每商品／邏輯 session 保留最近 4096 個身分，換線、簿狀態重置或快取淘汰後保留第一筆。此規則僅適用原生 ticker；L2 快照與增量沿用原有邏輯。覆蓋證據與相反案例見[重播測試](../../tests/test_normalize_markets.py)。
+
+## 2026-11-30 Binance 現貨與期貨的來源範圍
+
+核對的上游 commit 為 `d2d67d15695a00f428599da5afc44f650155e7cb`。Binance 現貨註冊成交、深度與原生一檔，期貨另註冊衍生品 ticker 及清算。四份上游原檔與本地核對副本逐位元組一致。
+
+| 原檔 | SHA-256 |
+|---|---|
+| [binance.ts](https://github.com/tardis-dev/tardis-node/blob/d2d67d15695a00f428599da5afc44f650155e7cb/src/mappers/binance.ts) | `819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e` |
+| [mapper.ts](https://github.com/tardis-dev/tardis-node/blob/d2d67d15695a00f428599da5afc44f650155e7cb/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/d2d67d15695a00f428599da5afc44f650155e7cb/src/computable/booksnapshot.ts) | `ff176e69039a3c9d85de13973013a677e8e189fe892d4a07df341ed9d07770a1` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/d2d67d15695a00f428599da5afc44f650155e7cb/src/orderbook.ts) | `960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576` |
+
+本地重播依市場及原生頻道選取輸入。現貨 24 小時 ticker 直接跳過，額外的部分深度連線也不會觸發完整訂單簿重置。完整增量深度兼容歷史 `depth` 名稱及帶頻率的訂閱名稱。有效行情沿用既有價量與空值映射、事件和接收微秒、快照序號銜接及最佳一檔變動才輸出 quotes 的規則。[本地 Binance mapper](../mappers/binance.py) · [混合頻道重播測試](../tests/test_replay_options.py)
+
+## 2026-11-29 OKX 逐筆成交、永續清算與指數價
+
+本次從 GitHub 核對 commit `887119d3419507dc6a1a7951b693b7b90ed2fb50` 的 [okex.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/okex.ts)、[mapper.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/mapper.ts)、[booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/computable/booksnapshot.ts) 及 [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/orderbook.ts)。四檔 SHA-256 與下節同一 commit 的表格一致。
+
+11 月 30 日補核同一版本的 [Binance 基準 mapper](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/binance.ts)，SHA-256 為 `819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e`。Binance 的變更在 01 的 REST 快照排程。
+
+[OKX mapper](../mappers/okx.py) 對新版 trades-all 取原生 tradeId、side、px、sz、ts，合約數量保留張數，舊 run 仍讀聚合 trades。有效的 idxPx 先按標的暫存，在後續衍生品行情更新時寫入 index_price。尚未收到指數時欄位留空。清算略過每條交易所連線的首次推送，再逐筆取 details 的 bkPx、sz、side、ts，ID 留空。事件時間由毫秒轉為微秒，接收時間取該封包的本機時間。L2 沿用原有快照及 prevSeqId 銜接規則。
+
+本地採集同時使用兩路連線，清算首包按各自訂閱標記。即使首包只含未設定商品，也會消耗該次首次標記。其後缺少可靠 ID 的清算仍可能含兩路的重複觀察。指數和 ticker 在來源重置時重新暖機。覆蓋逐筆成交、清算及指數更新時機的案例見[固定資料測試](../../tests/test_normalize_markets.py)。
+
+## 2026-11-28 雙 run 完整重播與重疊列配對
+
+本次從 GitHub master 取得 `887119d3419507dc6a1a7951b693b7b90ed2fb50` 並核對下列九份原碼。相較上次核對，mapper.ts 在 MapperFactory 加入選用的 getLatest 型別宣告，其他八份檔案位元組一致。[上游固定版本](https://github.com/tardis-dev/tardis-node/tree/887119d3419507dc6a1a7951b693b7b90ed2fb50/src)
+
+| 上游原始檔 | SHA-256 |
+|---|---|
+| [binance.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/binance.ts) | `819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e` |
+| [bybit.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/bybit.ts) | `1c2f4d1aace0bc22b4d5203031eb59c1d159596b269bbcf3eedc87ca0fa7617f` |
+| [okex.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/okex.ts) | `89cca5ab9fb87fed5238a83fe0f7777678c26e424969813a6204a1ffbc6432d0` |
+| [coinbase.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/coinbase.ts) | `a1ca942e3e1a50279f11221d931e14d412c234e3fc5c5b45d61698b790142edf` |
+| [upbit.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/upbit.ts) | `42e41efa1a6a426d0974c5205d669d1b6a3f52f0f693e9bc89dc62424c2212ac` |
+| [mapper.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/computable/booksnapshot.ts) | `ff176e69039a3c9d85de13973013a677e8e189fe892d4a07df341ed9d07770a1` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/orderbook.ts) | `960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576` |
+| [handy.ts](https://github.com/tardis-dev/tardis-node/blob/887119d3419507dc6a1a7951b693b7b90ed2fb50/src/handy.ts) | `17c69e74ccdd15dc95495cab0c3dc50fa74b80c51837d84ada2017aadf855d4a` |
+
+兩個來源由 `normalization.py` 各自使用同一家 mapper，沿用原生事件時間、缺時間時的既有回退、接收微秒、欄位空值和報價觸發條件。快照、深度序號、衍生品 ticker 及成交去重各自在自己的 run 內重建。`handover.py` 比較兩邊輸出的每日 CSV，依事件時間及除接收時間以外的所有欄位逐份配對。匹配保留舊 run 的接收時間；單邊行情及同時間內容差異均保留。本地的逐筆深度接合檢查、Decimal 精度與跨來源 CSV 配對屬於本地處理規則。相同時間、相同可觀察欄位的無 ID 事件依出現次數配對，無法從 CSV 區分實際身分。[合併案例](../tests/test_handover.py)
+
+## 2026-11-27 雙 run 升級交接（歷史版本）
+
+當時使用 `b75d1c5788c1724dbc6b73be0e1db2a158f93f57` 的五家 mapper 及四份共用原碼，SHA-256 見下方「副本去重與跨盤重播」。該版以事件時間切分兩個來源，各自從快照暖機，並讓指定來源使用成交索引。11 月 28 日起改用上節的完整重播及逐列配對。[當時核對的上游版本](https://github.com/tardis-dev/tardis-node/tree/b75d1c5788c1724dbc6b73be0e1db2a158f93f57/src)
+
+## 2026-11-27 採集與正規化函式註解
+
+重新讀取 GitHub 的五家交易所 mapper、ticker 狀態 helper、BookSnapshot、OrderBook 與 handy。當次 master 為 `b75d1c5788c1724dbc6b73be0e1db2a158f93f57`，九份檔案的 SHA-256 逐一符合下一節所列的永久連結與雜湊。[固定版本原碼](https://github.com/tardis-dev/tardis-node/tree/b75d1c5788c1724dbc6b73be0e1db2a158f93f57/src)
+
+本次為 `../mappers/`、`../market_mapping.py` 和離線重播流程補註解。以 Binance 為例，成交依 `T` 定時並用 `m` 判斷主動方，bookTicker 優先取 `E`，缺少時取本機接收時間。深度快照與增量銜接後，才可由訂單簿產生一檔報價。衍生品欄位變更才輸出整列，未取得的值留空，OI 更新沿用已有行情時間。本地對缺口的重置、候選快照的緩存、跨批次成交去重和本機接收時間仍依既有重播規則。這次註解核對日期記於此處，報告的 `reviewed_on` 沿用上次映射規則核對日。
+
 ## 2026-11-26 副本去重與跨盤重播
 
 此次重新解析 master 為 `b75d1c5788c1724dbc6b73be0e1db2a158f93f57`，逐檔核對以下原始碼。01 的副本去重 v2 比較原生事件連同發布封裝，02 的本地 mapper 繼續依原有欄位、空值、時間單位、輸出觸發與快照重置規則重播。Bybit `publicTrade` 取成員 `T` 作成交時間。不同外層 `ts` 在 01 均保留，02 對正規化成交欄位完全相同的副本只輸出首筆，接收時間沿用該筆本機時間。跨盤讀取由 `../../common/segments.py`、`../../common/raw_reader.py` 提供，版本及本地 SHA-256 在正規化報告中保存。

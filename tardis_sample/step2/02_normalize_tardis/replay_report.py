@@ -1,79 +1,164 @@
 """將長批次的清單、逐檔計數與完整缺失明細保存在暫存磁碟索引。"""
+from collections import Counter
 import json
 import os
 from pathlib import Path
 
-from common import LOG
+from common import LOG, utc
+from common.source_coverage import expected_sources, DAY_US, MARGIN_US
 
 
 class ReplayJournal:
     def __init__(self, db):
         # 批次計畫、警告和歷史日期的統計都不隨行情筆數堆在 Python 記憶體。
+        # 使用 SQLite 暫存輸入計畫與列數，讓長時間重播的報告可逐項產生。
         self.db = db
         self.warning_count = 0
+        self.source_counts = Counter()
+        self.fallback_counts = Counter()
+        self.revision_days = set()
         self.source_issues = False
         db.executescript('''
             PRAGMA temp_store=FILE;
             CREATE TABLE runs(path TEXT UNIQUE, started INTEGER, ended INTEGER, manifest TEXT, input TEXT);
             CREATE INDEX run_order ON runs(started,path);
             CREATE TABLE warnings(payload TEXT);
+            CREATE TABLE source_counts(run,day,market,symbol,channel,n, PRIMARY KEY(run,day,market,symbol,channel));
+            CREATE TABLE time_fallbacks(run,day,market,symbol,target,n, PRIMARY KEY(run,day,market,symbol,target));
+            CREATE TABLE late_days(day,market,symbol,target,first_received_us,last_received_us,n,
+                                   PRIMARY KEY(day,market,symbol,target));
             CREATE TABLE files(path TEXT PRIMARY KEY, count INTEGER, low INTEGER, high INTEGER);
         ''')
 
     def append(self, warning):
         # 每個缺失立即寫 log，完整明細串流寫入最終報告。
+        # 錯誤明細同時留在工作資料庫，產生最終 JSON 時可逐筆讀出。
         payload = json.dumps(warning, ensure_ascii=False)
         LOG.warning('event=normalization_warning %s', payload)
         self.db.execute('INSERT INTO warnings VALUES (?)', (payload,))
         self.warning_count += 1
 
-    def plan(self, runs):
+    def plan(self, runs, *, handover=False):
         # 磁碟排序 manifest，一次只取一份大型 health；相同開始時間依路徑排序。
+        # 以 started_us 和路徑決定穩定順序，重播時才解碼當下要用的 manifest。
         for root, manifest in runs:
             start = manifest['started_us']
             self.db.execute('INSERT INTO runs VALUES (?,?,?,?,NULL)', (
-                str(root), start, manifest.get('ended_us', start), json.dumps(manifest)))
+                str(root), start, manifest.get('capture_end_us_exclusive',manifest.get('ended_us', start)), json.dumps(manifest)))
+        if handover:
+            self.db.execute('CREATE TABLE incoming_files(path TEXT PRIMARY KEY, count INTEGER, low INTEGER, high INTEGER)')
+        self.run_order = 'rowid' if handover else 'started,path'
         previous = None
         for start, end in self.db.execute('SELECT started,ended FROM runs ORDER BY started,path'):
-            if previous is not None and start < previous:
+            if not handover and previous is not None and start < previous:
                 raise ValueError('overlapping runs require explicit replica merging; unsupported')
             previous = end
         self.db.commit()
 
     def runs(self):
         # 重播時逐份取回已固定的 manifest，包含採集中批次的封段上限。
-        for path, payload in self.db.execute('SELECT path,manifest FROM runs ORDER BY started,path'):
+        # 按已保存的計畫提取輸入，避免在處理中重新選取封段或改變順序。
+        for path, payload in self.db.execute(f'SELECT path,manifest FROM runs ORDER BY {self.run_order}'):
             yield Path(path), json.loads(payload)
 
-    def started(self, root, manifest):
+    def started(self, root, manifest, mapper):
         # 保存實際開始處理的輸入，即使稍後有不可恢復的輸出錯誤也能追溯。
+        # 將來源健康與本次正規化狀態分別記錄，供最後的品質分析使用。
         health = manifest.get('health_at_stop')
         self.source_issues |= (health or {}).get('data_quality') != 'healthy'
-        item = dict(run=str(root), manifest_status=manifest['status'], health=health)
+        self.current = str(root)
+        item = dict(run=str(root), run_id=manifest.get('run_id'), manifest_status=manifest['status'], health=health,
+                    archive_identity=manifest.get('archive_identity'), expected_raw_records=manifest.get('raw_records'),
+                    capture_end_us_exclusive=manifest.get('capture_end_us_exclusive'), finalized_us=manifest.get('finalized_us'),
+                    capture_end_basis=manifest.get('capture_end_basis'),
+                    started_us=manifest['started_us'], ended_us=manifest.get('ended_us'),
+                    expected_sources=expected_sources(manifest,mapper))
         if 'sealed_through_seq' in manifest:
             item['sealed_through_seq'] = manifest['sealed_through_seq']
+            item['live_coverage'] = 'both_worker_watermarks' if manifest.get('capture_mode')=='sealed_workers' else 'legacy_sealed_prefix'
+            item['requested_receive_through_us'] = manifest.get('requested_receive_through_us')
         self.db.execute('UPDATE runs SET input=? WHERE path=?', (json.dumps(item, ensure_ascii=False), str(root)))
 
-    def save_counts(self, pending):
+    def finish_input(self, root, count, unverified_raw_segments, replay_through_seq):
+        # 保存成功解碼的原始筆數，供下游與固定的提交上限分別比較。
+        path = str(root)
+        item = json.loads(self.db.execute('SELECT input FROM runs WHERE path=?',(path,)).fetchone()[0])
+        item['replay_through_seq'] = replay_through_seq
+        item['observed_raw_records'] = count
+        item['raw_segments_without_archive_receipt'] = unverified_raw_segments
+        self.db.execute('UPDATE runs SET input=? WHERE path=?',(json.dumps(item),path))
+
+    def count_source(self, market, symbol, channel, local):
+        # 原生收訊依接收日計數，暖機窗口和事件列分母分別保存。
+        self.source_counts[(self.current,local//DAY_US,market,symbol,channel)] += 1
+        if len(self.source_counts) >= 256:
+            self.flush_sources()
+
+    def flush_sources(self):
+        # 限制活躍統計大小，跨批或跨 run 的來源以鍵值累積。
+        self.db.executemany('INSERT INTO source_counts VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
+                            ((*key,n) for key,n in self.source_counts.items()))
+        self.source_counts.clear()
+        self.db.executemany('INSERT INTO time_fallbacks VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
+                            ((*key,n) for key,n in self.fallback_counts.items()))
+        self.fallback_counts.clear()
+
+    def fallback(self, day, row, target):
+        # 只計 mapper 已確認使用接收時鐘的列，跨 run 合併前分別保留來源。
+        self.fallback_counts[self.current,day,row['exchange'],row['symbol'],target] += 1
+        if len(self.fallback_counts)>=256:
+            self.flush_sources()
+
+    def observe_late(self, row, target, start, end):
+        # 新收訊越過原事件日的兩分鐘等待期，就登記原日完整重算，而非只追加差額。
+        stamp, local = row['timestamp'], row['local_timestamp']
+        if start is None or end is None or not start <= local < end+MARGIN_US:
+            return
+        if stamp>=start:
+            return
+        cutoff = (stamp//DAY_US+1)*DAY_US if stamp//DAY_US<start//DAY_US else stamp
+        if local<cutoff+MARGIN_US:
+            return
+        day = utc(stamp)
+        self.revision_days.add(day)
+        self.db.execute('INSERT INTO late_days VALUES(?,?,?,?,?,?,1) ON CONFLICT DO UPDATE SET '
+                        'first_received_us=min(first_received_us,excluded.first_received_us),'
+                        'last_received_us=max(last_received_us,excluded.last_received_us),n=n+1',
+                        (day,row['exchange'],row['symbol'],target,local,local))
+
+    def save_counts(self, pending, *, incoming=False):
         # 跨批累加同一 CSV，包括接收次序較晚但事件日較早的行情。
-        self.db.executemany('''INSERT INTO files VALUES (?,?,?,?) ON CONFLICT(path) DO UPDATE SET
+        # 合併同一路徑的列數及事件時間上下界，供報告列出實際輸出範圍。
+        table = 'incoming_files' if incoming else 'files'
+        self.db.executemany(f'''INSERT INTO {table} VALUES (?,?,?,?) ON CONFLICT(path) DO UPDATE SET
             count=count+excluded.count, low=min(low,excluded.low), high=max(high,excluded.high)''',
             ((path, *stats) for path, stats in pending.items()))
 
     def sections(self, summary=False):
         # 每個元素是單筆已編碼的 JSON；寫報告與輸出 CLI 摘要都毋須載入全部路徑。
+        # 依序產生逐檔計數、來源資訊及警告等報告區段。
         rows = self.db.execute('SELECT path,count FROM files ORDER BY rowid')
         yield 'rows', '{', (f'{json.dumps(path)}: {count}' for path, count in rows)
         if not summary:
             ranges = self.db.execute('SELECT path,low,high FROM files ORDER BY rowid')
             yield 'timestamp_ranges', '{', (f'{json.dumps(path)}: [{low}, {high}]' for path, low, high in ranges)
-            inputs = self.db.execute('SELECT input FROM runs WHERE input IS NOT NULL ORDER BY started,path')
+            counts = self.db.execute('SELECT run,day,market,symbol,channel,n FROM source_counts ORDER BY run,day,market,symbol,channel')
+            yield 'raw_source_counts', '[', (json.dumps(dict(run=r,receive_date=utc(d*DAY_US),exchange=m,symbol=s,
+                                                            channel=c,rows=n)) for r,d,m,s,c,n in counts)
+            fallbacks = self.db.execute('SELECT run,day,market,symbol,target,n FROM time_fallbacks')
+            yield 'receive_time_fallbacks', '[', (json.dumps(dict(run=r,date=d,exchange=m,symbol=s,type=t,rows=n))
+                                                  for r,d,m,s,t,n in fallbacks)
+            late = self.db.execute('SELECT day,market,symbol,target,last_received_us,n FROM late_days ORDER BY day,market,symbol,target')
+            yield 'late_event_days', '[', (json.dumps(dict(date=d,exchange=m,symbol=s,type=t,last_received_us=l,rows=n))
+                                           for d,m,s,t,l,n in late)
+            inputs = self.db.execute(f'SELECT input FROM runs WHERE input IS NOT NULL ORDER BY {self.run_order}')
             yield 'inputs', '[', (row[0] for row in inputs)
             warnings = self.db.execute('SELECT payload FROM warnings ORDER BY rowid')
             yield 'recovery_warnings', '[', (row[0] for row in warnings)
 
     def dump(self, stream, fields, summary=False):
         # 物件內的大集合以游標逐項寫出，保留既有 JSON 結構。
+        # 逐元素處理 JSON 逗號與邊界，讓報告可在有限記憶體中完成。
         stream.write('{')
         space = ' ' if summary else '\n  '
         for index, (key, value) in enumerate(fields.items()):
@@ -88,6 +173,7 @@ class ReplayJournal:
 
     def publish(self, path, report):
         # 先完整寫至同目錄暫存檔，再原子發布報告。
+        # fsync 確認內容落盤後才執行 replace，寫入中途失敗時仍能讀到舊報告。
         temporary = path.with_suffix('.json.tmp')
         with temporary.open('w', encoding='utf-8') as stream:
             self.dump(stream, report)

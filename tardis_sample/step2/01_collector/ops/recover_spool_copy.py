@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 import fcntl
 from importlib import import_module
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import shutil
@@ -10,12 +11,18 @@ import sqlite3
 
 from common import LOG, atomic_json, configure_logging
 
-MergeStore = import_module('01_collector.delivery').MergeStore
-identity = import_module('01_collector.redundancy').identity
+# 此工具也會掛入故障批次的原版映像，讓舊映像使用當時的提交實作。
+if find_spec('01_collector.storage') is None:
+    MergeStore = import_module('01_collector.delivery').MergeStore
+    identity = import_module('01_collector.redundancy').identity
+else:
+    MergeStore = import_module('01_collector.storage.delivery').MergeStore
+    identity = import_module('01_collector.runtime.redundancy').identity
 
 
 def replay_worker(store, path):
     # 以唯讀方式開啟 spool，保留 WAL 中已提交的資料和所有原始待交付記錄。
+    # 核對 worker 已落盤的序號與主管提交游標，將尚待提交的部分交給合併器。
     worker = path.parent.name
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         written, ack = db.execute('SELECT seq,ack FROM state WHERE id=1').fetchone()
@@ -41,6 +48,7 @@ def replay_worker(store, path):
 
 def snapshot_stamp(snapshot):
     # 主檔、WAL、未封段 JSONL 與目錄時間用於識別凍結快照，共享記憶體檔可重建。
+    # 回傳快照來源的識別資料，使中斷重跑時能核對是否仍為同一份輸入。
     files = [snapshot / 'manifest.json', snapshot / 'raw', *(snapshot / 'raw').rglob('*.part'),
              *(snapshot / '_state').glob('*.sqlite*'), *snapshot.glob('_spool/*/spool.sqlite*')]
     stamp = {}
@@ -53,6 +61,7 @@ def snapshot_stamp(snapshot):
 
 def prepare_copy(snapshot, root, image):
     # 只寫入新建的獨立目錄；重試時核對唯讀快照及先前已完成的複製標記。
+    # 檢查來源與目的地沒有巢狀重疊，以免復原寫入回頭改動快照。
     if root.is_relative_to(snapshot) or snapshot.is_relative_to(root):
         raise ValueError('snapshot and recovery directory overlap')
     manifest = json.loads((snapshot / 'manifest.json').read_text())
@@ -84,6 +93,7 @@ def prepare_copy(snapshot, root, image):
 
 def recover_copy(snapshot, root, image):
     # 使用原版去重及提交邏輯；資料庫和維護鎖都位於獨立副本。
+    # 將每條副本的補交結果記入復原報告，原快照可供再次核對。
     root = root.resolve()
     snapshot = snapshot.resolve()
     with (snapshot / '.collector.lock').open('rb') as source_lock:
@@ -113,6 +123,7 @@ def recover_copy(snapshot, root, image):
 
 def main():
     # 由舊映像載入當時的程式，來源掛載唯讀，所有結果寫入獨立目的地。
+    # 解析快照、工作副本與映像身分參數，再交給離線復原流程。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--snapshot', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)

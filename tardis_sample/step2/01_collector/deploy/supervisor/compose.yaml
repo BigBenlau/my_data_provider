@@ -1,0 +1,64 @@
+# 每個主管動態建立相同映像的 worker；只有主管具有 Docker socket。
+name: step2
+
+x-supervisor: &supervisor
+  image: &collector-image market-collector:local
+  build: &collector-build
+    context: ../../../..
+    dockerfile: step2/01_collector/deploy/Dockerfile
+  restart: unless-stopped
+  init: true
+  stop_grace_period: ${SUPERVISOR_STOP_GRACE_PERIOD:-300s}
+  environment:
+    TZ: Asia/Shanghai
+    SUPERVISOR_LOCK_ROOT: /var/lib/collector-locks
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: '3'
+
+services:
+  collector:
+    profiles: [build]
+    image: *collector-image
+    build: *collector-build
+  binance:
+    <<: *supervisor
+    command: [python, /app/step2/01_collector/01_collect.py, cluster, --exchange, binance, --output, /data, --host-output, '${DATA_ROOT:?set absolute DATA_ROOT}/binance']
+    volumes:
+      - '${DATA_ROOT:?set absolute DATA_ROOT}/binance:/data'
+      - /var/run/docker.sock:/var/run/docker.sock
+      - supervisor_locks:/var/lib/collector-locks
+  bybit:
+    <<: *supervisor
+    command: [python, /app/step2/01_collector/01_collect.py, cluster, --exchange, bybit, --output, /data, --host-output, '${DATA_ROOT:?set absolute DATA_ROOT}/bybit']
+    volumes:
+      - '${DATA_ROOT:?set absolute DATA_ROOT}/bybit:/data'
+      - /var/run/docker.sock:/var/run/docker.sock
+      - supervisor_locks:/var/lib/collector-locks
+  okx:
+    <<: *supervisor
+    command: [python, /app/step2/01_collector/01_collect.py, cluster, --exchange, okx, --output, /data, --host-output, '${DATA_ROOT:?set absolute DATA_ROOT}/okx']
+    volumes:
+      - '${DATA_ROOT:?set absolute DATA_ROOT}/okx:/data'
+      - /var/run/docker.sock:/var/run/docker.sock
+      - supervisor_locks:/var/lib/collector-locks
+  coinbase:
+    <<: *supervisor
+    command: [python, /app/step2/01_collector/01_collect.py, cluster, --exchange, coinbase, --output, /data, --host-output, '${DATA_ROOT:?set absolute DATA_ROOT}/coinbase']
+    volumes:
+      - '${DATA_ROOT:?set absolute DATA_ROOT}/coinbase:/data'
+      - /var/run/docker.sock:/var/run/docker.sock
+      - supervisor_locks:/var/lib/collector-locks
+  upbit:
+    <<: *supervisor
+    command: [python, /app/step2/01_collector/01_collect.py, cluster, --exchange, upbit, --output, /data, --host-output, '${DATA_ROOT:?set absolute DATA_ROOT}/upbit']
+    volumes:
+      - '${DATA_ROOT:?set absolute DATA_ROOT}/upbit:/data'
+      - /var/run/docker.sock:/var/run/docker.sock
+      - supervisor_locks:/var/lib/collector-locks
+
+# 舊主管與候選共用核心檔鎖；行情仍保存於各自的資料掛載。
+volumes:
+  supervisor_locks:

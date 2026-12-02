@@ -2,6 +2,14 @@
 
 本檔適用於 `tardis_sample/step2/` 及其子目錄。
 
+處理某個階段時，同時閱讀該目錄的工作指引。跨階段變更按資料流核對上下游的輸入、輸出及驗收條件。
+
+- [01 原始採集](01_collector/agent.md) 涵蓋訂閱、副本、落盤與交付給 02 的封段證據。
+- [02 Tardis 正規化](02_normalize_tardis/agent.md) 涵蓋即時批次、雙 run 重播、上游映射核對與品質報告。
+- [03 參考資料對帳](03_compare/agent.md) 涵蓋現貨與期貨逐 channel 統計、雙向差異抽樣及修正驗收。
+
+提供 server 指令時，註明執行目錄、適用的程式版本及輸入輸出路徑。Ubuntu 22.04 的範例可用 Bash 與 Python 3.10 標準庫查 JSON、SQLite，無需安裝 `jq`。使用者只要求指令時，提供可直接執行的命令。回報驗證時區分本機固定資料測試與 server 實際批次的結果。
+
 ## 三階段邊界
 
 - `01_collector/01_collect.py` 與 `01_collector/collectors/` 只負責原始採集、原文保存、來源識別、連線管理、REST 排程及採集日誌。
@@ -9,9 +17,9 @@
 - `02_normalize_tardis/02_normalize_tardis.py` 與各交易所 mapper 才負責訂單簿重建、欄位映射、狀態合併與正規化去重；只讀已保存的原始資料。
 - `03_compare/03_compare_tardis.py` 只負責與參考資料對帳。三階段程式名稱、輸出目錄及執行方式必須分開。
 
-## Supervisor 副本整合例外
+## 01 副本整合例外
 
-使用者已授權第 01 階段的 supervisor 消除可辨識的同一原生事件副本、拆分部分重疊批次，以及保存缺口與內容衝突。這不授權建立 L2、過濾成交類別或合併 ticker／markPrice／OI。只有 supervisor 的 JSONL 是長期基準；worker 未確認緩衝必須保留，確認後清理。無可靠序號的來源不得宣稱已證明零缺失。
+使用者已授權第 01 階段的固定 A/B 合併器及舊 supervisor 消除可辨識的同一原生事件副本、拆分部分重疊批次，以及保存缺口與內容衝突。這不授權建立 L2、過濾成交類別或合併 ticker／markPrice／OI。固定 A/B 以已驗證的 channel JSONL 與目錄收據作長期基準，舊 supervisor 使用已提交的 raw JSONL。worker 未確認緩衝必須保留，歸檔驗證後清理。無可靠序號的來源不得宣稱已證明零缺失。
 
 ## 每次修改正規化前，必須重新核對 GitHub
 

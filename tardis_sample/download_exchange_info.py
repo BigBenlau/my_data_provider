@@ -15,6 +15,12 @@ from urllib.request import Request, urlopen
 
 from download_csv import EXCHANGE_CONFIG
 
+try:
+    from tardis_dev import DEFAULT_ENDPOINT
+except ImportError:
+    # 此腳本也可使用標準庫單獨執行。
+    DEFAULT_ENDPOINT = 'https://api.tardis.dev/v1'
+
 OUTPUT_DIR = Path(__file__).resolve().parent / 'exchange_info'
 
 
@@ -68,7 +74,8 @@ def verify(original, filtered, symbols):
 
 
 def download_one(exchange, symbols, output_dir, timeout=60):
-    url = f'https://api.tardis.dev/v1/exchanges/{exchange}'
+    # 讀取與 v3 get_exchange_details 相同的端點，保留原始回應供 parse_json 檢查重複鍵。
+    url = f'{DEFAULT_ENDPOINT}/exchanges/{exchange}'
     request = Request(url, headers={'Accept': 'application/json', 'User-Agent': 'market-data-metadata/1.0'})
     with urlopen(request, timeout=timeout) as response:
         original = parse_json(response.read())

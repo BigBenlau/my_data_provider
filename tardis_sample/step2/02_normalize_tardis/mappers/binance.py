@@ -4,7 +4,7 @@ import base64
 from collections import Counter
 from decimal import Decimal
 import json
-from common import BBO, TYPES, dec, micros
+from common import BBO, TYPES, dec, encode, micros
 from common.protocol import validate
 from ..normalization import BookError, Side, invalid_payload
 
@@ -12,6 +12,7 @@ class Book:
     """單一 snapshot 世代的 Binance L2 狀態，包含快照前增量緩存及序號接合。"""
     def __init__(self,market,limit=20000):
         # 初始化兩邊訂單簿、緩存上限、最後更新序號與同步狀態。
+        # last 未設定代表尚無快照，此時只累積帶接收時間及單位的增量。
         self.market=market; self.limit=limit; self.buffer=[]; self.bids=Side(True); self.asks=Side(False)
         self.last=None; self.synced=False; self.bounds=None
     def snapshot(self,d,local,unit):
@@ -21,9 +22,14 @@ class Book:
         self.bounds=(min(self.bids.values),max(self.asks.values))
         buffered,self.buffer=self.buffer,[]
         for update,received,u in buffered: self.update(update,received,u)
-        if self.synced: return self.quote(micros(d['T'],unit) if 'T' in d else local,local)
+        # 用 lastUpdateId 當接合點；遇到空邊就拒絕快照，成功銜接才可回傳一檔。
+        if self.synced:
+            row = self.quote(micros(d['T'],unit) if 'T' in d else local,local)
+            row['receive_time_fallback'] = 'T' not in d
+            return row
     def update(self,d,local,unit):
         # 按 spot 的 U/u 或 futures 的 pu/u 驗證連續性，再套用 delta。
+        # 過期更新跳過，缺口或超過快取上限會拋出 BookError 供上層停止該份簿。
         if self.last is None:
             self.buffer.append((d,local,unit))
             if len(self.buffer)>self.limit: raise BookError('buffer_overflow')
@@ -43,6 +49,7 @@ class Book:
         return self.quote(micros(d['E'],unit),local)
     def quote(self,t,local):
         # 僅從已知有效買賣盤產生 BBO；交叉盤或價格越界時報錯。
+        # 以快照涵蓋的最差價為可信邊界，最佳價落在界外就無法推知真正的一檔。
         bid,bq=self.bids.best(); ask,aq=self.asks.best()
         if bid>=ask: raise BookError('crossed_book')
         if bid<self.bounds[0] or ask>self.bounds[1]: raise BookError('snapshot_coverage')
@@ -53,18 +60,22 @@ class BookEngine:
     """離線重播同一個 WS session 的目前與候選快照，完成接合才換代。"""
     def __init__(self,market,limit=20000):
         # 建立目前／候選 book 容器與最近一次序號問題紀錄。
+        # current 供現行報價，pending 在等待新快照接合期間獨立維護。
         self.market=market; self.limit=limit; self.current=None; self.pending=None; self.generation=None
         self.issue=None
     def begin(self,generation):
         # 啟動指定 generation 的候選快照，保留仍有效的目前 book。
+        # generation 將請求與稍後回應配對，避免遲到的舊快照覆寫新候選。
         self.pending=Book(self.market,self.limit); self.generation=generation
     def promote(self,row):
         # 候選 book 同步成功後才取代目前 book，避免快照更新造成假空窗。
+        # 回傳新簿接合時的那一列，後續增量會直接套用到新的 current。
         if self.pending and self.pending.synced:
             self.current,self.pending=self.pending,None
             return row
     def snapshot(self,d,local,unit,generation):
         # 只接受相符 generation 的快照；候選失敗不破壞目前有效 book。
+        # 遲到回應跳過，有效世代交給候選簿重播緩存增量。
         if self.pending is None or generation!=self.generation: return None
         try: return self.promote(self.pending.snapshot(d,local,unit))
         except BookError:
@@ -78,16 +89,71 @@ class BookEngine:
         if self.pending:
             try: promoted=self.promote(self.pending.update(d,local,unit))
             except BookError as e: self.issue=str(e); self.pending=None
+        # 優先回傳剛接合的新報價，否則回傳仍有效的現行簿結果。
         return promoted or row
+
+class TradeVersions:
+    """以磁碟保存不同成交內容與首次出處，可跨兩個交接 worker 的重播狀態共用。"""
+    fields = ('timestamp','side','price','amount')
+
+    def __init__(self, db):
+        # 交接時各側可各輸出相同版本一次，由既有 CSV 合併規則選擇接收時間。
+        self.db = db
+        db.execute('CREATE TABLE IF NOT EXISTS trade_origins(path TEXT UNIQUE,run_id TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS trade_versions(market,symbol,id,content,origin INTEGER,seq INTEGER,'
+                   'scope INTEGER,PRIMARY KEY(market,symbol,id,content)) WITHOUT ROWID')
+        self.origin, self.scope, self.warn = None, 0, None
+
+    def bind(self, root, run_id, scope, warn):
+        # 同一個 run 只保存一次路徑與身分，數百萬筆成交只需保存整數外鍵。
+        path = str(root)
+        self.db.execute('INSERT OR IGNORE INTO trade_origins VALUES(?,?)',(path,run_id))
+        self.origin = self.db.execute('SELECT rowid FROM trade_origins WHERE path=?',(path,)).fetchone()[0]
+        self.scope, self.warn = int(scope), warn
+
+    def detail(self, content, origin, seq):
+        # 品質報告保留衝突兩側的原始序號與 run，可逐筆查回 JSONL。
+        row = self.db.execute('SELECT path,run_id FROM trade_origins WHERE rowid=?',(origin,)).fetchone()
+        return dict(run=row[0],run_id=row[1],seq=seq,values=dict(zip(self.fields,json.loads(content))))
+
+    def accept(self, record, row, issues):
+        # 相同 ID 僅在事件時間、方向及標準化價量全部相同時判作副本。
+        key = record['exchange'],record['symbol'],row['id']
+        content = json.dumps([row[k] if k in ('timestamp','side') else encode(row[k]) for k in self.fields],separators=(',',':'))
+        seq = record.get('seq')
+        found = self.db.execute('SELECT scope FROM trade_versions WHERE market=? AND symbol=? AND id=? AND content=?',
+                                (*key,content)).fetchone()
+        if found:
+            if found[0] == self.scope:
+                issues['duplicate_trades'] += 1
+                return False
+            self.db.execute('UPDATE trade_versions SET scope=? WHERE market=? AND symbol=? AND id=? AND content=?',
+                            (self.scope,*key,content))
+            return True
+        prior = self.db.execute('SELECT content,origin,seq FROM trade_versions WHERE market=? AND symbol=? AND id=? LIMIT 1',key).fetchone()
+        self.db.execute('INSERT INTO trade_versions VALUES(?,?,?,?,?,?,?)',(*key,content,self.origin,seq,self.scope))
+        if prior:
+            issues['trade_id_conflict'] += 1
+            if self.warn:
+                before, after = self.detail(*prior), self.detail(content,self.origin,seq)
+                changed = [k for k in self.fields if before['values'][k] != after['values'][k]]
+                self.warn(dict(reason='trade_id_conflict',run=after['run'],exchange=key[0],symbol=key[1],trade_id=key[2],
+                               changed_fields=changed,previous=before,current=after))
+        return True
+
 
 class Mapper:
     """依固定 Tardis 規則維護每個市場／商品的 book、ticker 與交易去重狀態。"""
     family = 'binance'
     types = TYPES
+    spot_channels = frozenset(('trade', 'bookTicker', 'depth', 'depthSnapshot'))
+    channels = {'binance': spot_channels,
+                'binance-futures': spot_channels | {'forceOrder', 'ticker', 'markPrice@1s', 'openInterest'}}
     limitations = ()
     def __init__(self,db):
         # 建立磁碟 SQLite trade ID 索引與可重置的行情狀態，控制長期重播記憶體用量。
-        self.db=db;db.execute('CREATE TABLE IF NOT EXISTS seen (exchange TEXT,symbol TEXT,id TEXT,PRIMARY KEY(exchange,symbol,id)) WITHOUT ROWID')
+        self.db = db
+        self.trades = TradeVersions(db)
         self.books={};self.tickers={};self.sessions={};self.previous_bbo={};self.issues=Counter()
         self.depth_history={}
         db.execute('''CREATE TABLE IF NOT EXISTS depth_history (market, symbol, slot INTEGER, serial INTEGER, received INTEGER,
@@ -97,14 +163,31 @@ class Mapper:
     def reset(self):
         # 跨 run 重置 book／ticker/session，但保留跨 run 的交易 ID 去重索引。
         self.books.clear();self.tickers.clear();self.sessions.clear();self.previous_bbo.clear()
+        # 缺口兩側須各自暖機，成交去重則繼續使用同一份 SQLite 資料表。
         if self.depth_history:
             self.db.execute('DELETE FROM depth_history')
             self.depth_history.clear()
+    def invalidate_source(self, market, symbol, channel):
+        # 成交及獨立一檔不使用深度狀態；多來源 ticker 與深度快照各自暖機。
+        if channel.startswith('depth'):
+            for pair in list(self.books):
+                if pair[0] == market and (not symbol or pair[1] == symbol):
+                    self.books.pop(pair)
+                    self.sessions.pop(pair, None)
+                    self.previous_bbo.pop(pair, None)
+                    self.depth_history.pop(pair, None)
+                    self.db.execute('DELETE FROM depth_history WHERE market=? AND symbol=?',pair)
+        if channel in ('ticker','markPrice@1s','openInterest'):
+            for pair in list(self.tickers):
+                if pair[0] == market and (not symbol or pair[1] == symbol):
+                    self.tickers.pop(pair)
+
     def depth_engine(self, record):
         # 每次 session 變更都捨棄舊訂單簿；記憶體只保留每個商品的目前狀態。
         if not record['channel'].startswith('depth'):
             return None
         pair = record['exchange'], record['symbol']
+        # 以市場與商品找簿，換線時同步清除上一條線的最佳價比較基準。
         if self.sessions.get(pair) != record['session']:
             self.books[pair] = BookEngine(pair[0])
             self.sessions[pair] = record['session']
@@ -119,6 +202,7 @@ class Mapper:
         # 控制事件只改變可信狀態；斷線或快照缺口期間不產生合併後的行情列。
         pair = record['exchange'], record['symbol']
         event, channel = record['event'], record['channel']
+        # 快照開始建立候選；連線結束清空對應的簿或衍生品狀態，等待下一筆來源資料。
         if engine is not None:
             if event == 'snapshot_begin':
                 engine.begin(record['generation'])
@@ -139,12 +223,9 @@ class Mapper:
             self.issues['off_book_trades'] += 1
             return None
         tid = str(data['t'])
-        identity = record['exchange'], record['symbol'], tid
-        if not self.db.execute('INSERT OR IGNORE INTO seen VALUES (?,?,?)', identity).rowcount:
-            self.issues['duplicate_trades'] += 1
-            return None
-        return dict(id=tid, side='sell' if data['m'] else 'buy', price=dec(data['p']),
-                    amount=dec(data['q']), timestamp=micros(data['T'], record.get('time_unit', 'ms')))
+        row = dict(id=tid, side='sell' if data['m'] else 'buy', price=dec(data['p']),
+                   amount=dec(data['q']), timestamp=micros(data['T'], record.get('time_unit', 'ms')))
+        return row if self.trades.accept(record,row,self.issues) else None
 
     def quote(self, record, data, engine):
         # 對應上游深度一檔、間隔零的輸出條件；本地另保留嚴格接合檢查。
@@ -157,6 +238,7 @@ class Mapper:
             row = engine.update(data, local, unit)
             if engine.issue:
                 self.issues[engine.issue] += 1
+        # 快照和增量都交給同一個 engine，只有一檔的價格或數量改變才傳給 CSV。
         if row:
             pair = record['exchange'], record['symbol']
             state = tuple(row[k] for k in BBO)
@@ -175,6 +257,7 @@ class Mapper:
                              str(data['u']), record['raw'], record.get('encoding') == 'base64', record['kind'] == 'ws'))
             self.depth_history[pair] = serial + 1
             return
+        # 快照以 request_started_us 找回候選所需的增量，歷史被覆寫時記錄超限。
         started = record['request_started_us']
         engine.begin(record['generation'])
         if serial >= engine.limit:
@@ -190,6 +273,7 @@ class Mapper:
         # 只排序符合請求時間的輕量序號；同 u 沿用提交順序，一次還原一筆原文。
         entries = self.db.execute('SELECT update_id,serial,slot FROM depth_history '
                                   'WHERE market=? AND symbol=? AND received>=?', (*pair, started))
+        # u 在 SQLite 內是字串；比較前先轉整數，避免把 100 排在 99 前面。
         order = sorted((int(update), serial, slot) for update, serial, slot in entries)
         for _, _, slot in order:
             raw, encoded, wrapped, local, unit = self.db.execute(
@@ -214,12 +298,17 @@ class Mapper:
                 updates['index_price'] = dec(data['i'])
             if data.get('r', '') != '' and data.get('T', 0) != 0:
                 updates.update(funding_rate=dec(data['r']), funding_timestamp=micros(data['T'], 'ms'))
+        # ticker 提供最新價、markPrice 提供標記價等欄位，OI 只更新未平倉量；欄位變更才回傳整列。
         if channel != 'openInterest':
-            state['timestamp'] = max(state.get('timestamp', 0), micros(data['E'], unit))
+            stamp = micros(data['E'], unit)
+            if stamp>=state.get('timestamp',0):
+                state['receive_time_fallback'] = False
+            state['timestamp'] = max(state.get('timestamp', 0),stamp)
         changed = any(state.get(k) != value for k, value in updates.items())
         state.update(updates)
         if changed:
-            state.setdefault('timestamp', record['local_timestamp'])
+            if 'timestamp' not in state:
+                state.update(timestamp=record['local_timestamp'],receive_time_fallback=True)
             return dict(state)
         return None
 
@@ -228,9 +317,11 @@ class Mapper:
         channel, unit = record['channel'], record.get('time_unit', 'ms')
         if channel == 'trade':
             return 'trades', self.trade(record, data)
+        # bookTicker 使用原生一檔，quotes 來自深度簿；清算只接受 FILLED。
         if channel == 'bookTicker':
             timestamp = micros(data['E'], unit) if 'E' in data else record['local_timestamp']
-            return 'book_ticker', dict(zip(BBO, [dec(data[k]) for k in ('A', 'a', 'b', 'B')]), timestamp=timestamp)
+            return 'book_ticker', dict(zip(BBO, [dec(data[k]) for k in ('A', 'a', 'b', 'B')]),
+                                       timestamp=timestamp, receive_time_fallback='E' not in data)
         if engine is not None:
             return 'quotes', self.quote(record, data, engine)
         if channel == 'forceOrder':
@@ -245,11 +336,14 @@ class Mapper:
 
     def consume(self, record):
         # 按原始接收順序重播，將協議解碼、生命週期與各類映射分開處理。
+        # 先辨認封裝與來源，再補上市場、商品和接收時間，回傳帶目標表名的列。
         if record.get('legacy_schema') and record['kind'] in ('message', 'data'):
             kind = 'rest' if record['channel'] in ('depthSnapshot', 'openInterest') else 'ws'
             record = dict(record, kind=kind, generation=-1)
         market, symbol, channel = record['exchange'], record['symbol'], record['channel']
-        if market not in TYPES or not symbol:
+        # 完整增量深度可帶訂閱頻率；部分深度及其他行情不能重設訂單簿或產生跨市場的列。
+        source = 'depth' if channel.startswith('depth@') else channel
+        if not symbol or source not in self.channels.get(market, ()):
             return []
         engine = self.depth_engine(record)
         if record['kind'] == 'event':
@@ -265,6 +359,9 @@ class Mapper:
                     return []
                 data = data['data']
             validate(data, channel, symbol)
+            defer = getattr(self,'defer_depth',None)
+            if defer and source=='depth' and record['kind']=='ws' and defer(record,data,engine):
+                return []
             target, row = self.map_payload(record, data, engine)
             if row is not None:
                 return [(target, dict(row, exchange=market, symbol=symbol,

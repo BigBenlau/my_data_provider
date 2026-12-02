@@ -14,12 +14,12 @@ from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 import test_redundancy as f
 
-cold = importlib.import_module('01_collector.cold')
-retention = importlib.import_module('01_collector.retention')
-rotation = importlib.import_module('01_collector.ws_rotation')
+cold = importlib.import_module('01_collector.storage.archive.cold')
+retention = importlib.import_module('01_collector.storage.archive.retention')
+rotation = importlib.import_module('01_collector.runtime.network.ws_rotation')
 segments = importlib.import_module('common.segments')
 norm = importlib.import_module('02_normalize_tardis.normalization')
-transport = importlib.import_module('01_collector.transport')
+transport = importlib.import_module('01_collector.runtime.network.transport')
 
 
 class StorageTests(unittest.TestCase):
@@ -49,6 +49,26 @@ class StorageTests(unittest.TestCase):
         mapper = importlib.import_module('02_normalize_tardis.mappers.bybit').Mapper(sqlite3.connect(':memory:'))
         published = [r for row in rows for r in mapper.consume(row)]
         self.assertEqual(len(published),1)
+
+    def test_coinbase_ticker_variant_from_two_workers(self):
+        # 兩份只差滾動成交量的原文必須留在 01，02 只發布相同序號的一檔一次。
+        data = dict(type='ticker', product_id='BTC-USD', sequence=123, best_bid='5',
+                    time='2026-11-28T12:00:00.123456Z', volume_24h='100')
+        item = dict(f.event(), exchange='coinbase', symbol='BTC-USD', channel='ticker', raw=json.dumps(data))
+        f.send(self.store, 'a', [item])
+        second = dict(item, raw=json.dumps(dict(data, volume_24h='101')), local_timestamp=item['local_timestamp']+1)
+        f.send(self.store, 'b', [second])
+        self.store.seal()
+        self.manifest(item['local_timestamp'])
+        rows = list(f.read_records(self.root))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]['conflict_category'], 'rolling_statistics_variant')
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        mapper = norm.mapper_for('coinbase')(db)
+        published = [row for envelope in rows for _, row in mapper.consume(envelope)]
+        self.assertEqual([r['local_timestamp'] for r in published], [item['local_timestamp']])
+        self.assertEqual(mapper.issues['duplicate_coinbase_ticker_variants'], 1)
 
     def test_exact_types_precision_and_sibling_overlap(self):
         # 任意巢狀欄位保留數字精度、型別及陣列順序，忽略同批其他成交。
@@ -118,7 +138,7 @@ class StorageTests(unittest.TestCase):
         # 五家同一份 A/B 輸入重播兩次，比對正式 JSONL 與各原生 channel CSV。
         fixed = 1704067200000000
         families = [('binance','binance-futures','trade','BTCUSDT'),('bybit','bybit','publicTrade','BTCUSDT'),
-                    ('coinbase','coinbase','matches','BTC-USD'),('okx','okex','trades','BTC-USDT'),
+                    ('coinbase','coinbase','matches','BTC-USD'),('okx','okex','trades-all','BTC-USDT'),
                     ('upbit','upbit','trade','KRW-BTC')]
         for family,market,channel,symbol in families:
             _,native=f.RuntimeTests.fixture(self,market,42)
@@ -327,7 +347,7 @@ class RotationTests(unittest.TestCase):
 class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_worker_spool_pauses_only_prevention(self):
         # 舊事故正在補交，仍須把現役群組交給排程器處理緊急與超齡換線。
-        supervisor=importlib.import_module('01_collector.supervisor').Supervisor
+        supervisor=importlib.import_module('01_collector.runtime.supervisor').Supervisor
         callback=object()
         target=SimpleNamespace(state=dict(retiring=None,candidate=None),storage_holds=lambda:{'old'},
                                in_trial=lambda:False,monitor=SimpleNamespace(backlogged=False),output_fault=None,
@@ -373,7 +393,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
 
     async def exchange(self,port):
         # 只加速十分鐘排程，原始收訊、IPC、三路證據及十秒觀察均走正式路徑。
-        supervisor=importlib.import_module('01_collector.supervisor').Supervisor
+        supervisor=importlib.import_module('01_collector.runtime.supervisor').Supervisor
         value,feed=f.RuntimeTests.settings(self,'binance-futures',port)
         value['redundancy'].update(candidate_timeout=35,verify_seconds=10)
         with tempfile.TemporaryDirectory() as root, patch.object(f.adapter('binance-futures'),'feeds',return_value=[feed]):

@@ -13,6 +13,7 @@ from .normalization import DEFAULT_BATCH_SIZE, REFERENCE_MAPPER, mapper_for, rep
 
 def positive(value):
     # 工作程序和提交批量至少為一。
+    # 把命令列字串轉成正整數，無效值交由 argparse 顯示參數錯誤。
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError('expected a positive integer')
@@ -21,6 +22,7 @@ def positive(value):
 
 def paths_for(paths, families):
     # 單家沿用原本路徑；多家可傳共同父目錄，或依交易所順序逐一指定。
+    # 依選取交易所把輸入或輸出路徑配成固定順序，避免子程序拿錯批次。
     if len(paths) == len(families):
         return [path.resolve() for path in paths]
     if len(paths) == 1:
@@ -30,28 +32,33 @@ def paths_for(paths, families):
 
 def make_jobs(args):
     # 預先檢查重複交易所及輸出衝突，避免一個批次被執行兩次。
+    # 回傳每個交易所對應的來源和目的地，供主程序分派工作。
     families = args.exchange
     if len(families) != len(set(families)):
         raise ValueError('duplicate exchange')
     sources = paths_for(args.input, families)
     outputs = paths_for(args.output, families)
-    if len(set(sources)) != len(sources):
+    previous = paths_for(args.previous_input, families) if args.previous_input else [None] * len(families)
+    inputs = sources + [p for p in previous if p is not None]
+    if len(set(inputs)) != len(inputs):
         raise ValueError('each exchange needs its own input directory')
     for index, output in enumerate(outputs):
         if output.exists():
             raise ValueError(f'output directory already exists: {output}')
         if any(output.is_relative_to(other) or other.is_relative_to(output) for other in outputs[:index]):
             raise ValueError('exchange output directories overlap')
-    return list(zip(families, sources, outputs))
+    return list(zip(families, sources, outputs, previous))
 
 
 def run_child(job, args):
     # 每家使用當前 Python 啟動一次；只回傳小摘要，退出程序即可回收整個位址空間。
-    family, source, output = job
+    # 子程序各自建立報告，父程序根據退出狀態彙整是否有市場失敗。
+    family, source, output, previous = job
     script = Path(__file__).with_name('02_normalize_tardis.py')
     command = [sys.executable, str(script), '--exchange', family, '--input', str(source), '--output', str(output),
                '--batch-size', str(args.batch_size), '--worker-summary']
-    for flag, value in (('--start-us', args.start_us), ('--end-us', args.end_us), ('--date', args.date)):
+    for flag, value in (('--start-us', args.start_us), ('--end-us', args.end_us), ('--date', args.date),
+                        ('--previous-input', previous)):
         if value is not None:
             command.extend([flag, str(value)])
     if args.recover:
@@ -64,10 +71,12 @@ def run_child(job, args):
 
 def main():
     # 同一組可省略的事件時間窗同時適用每個交易所，單家保留舊的 stdout 結構。
+    # 解析交易所、時間窗與並行數，再依市場數目選擇執行方式。
     configure_logging()
     parser = argparse.ArgumentParser(description='原始 JSONL 離線轉換為 Tardis CSV')
     parser.add_argument('--exchange', required=True, action='extend', nargs='+', choices=sorted(REFERENCE_MAPPER))
     parser.add_argument('--input', required=True, action='extend', nargs='+', type=Path)
+    parser.add_argument('--previous-input', action='extend', nargs='+', type=Path, help='交接前已停止的同交易所 run')
     parser.add_argument('--output', required=True, action='extend', nargs='+', type=Path)
     parser.add_argument('--jobs', type=positive, default=2, help='多家交易所同時執行的程序上限（預設 2）')
     parser.add_argument('--batch-size', type=positive, default=DEFAULT_BATCH_SIZE, help='每批提交的原始紀錄數')
@@ -83,9 +92,10 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     if len(jobs) == 1:
-        family, source, output = jobs[0]
+        family, source, output, previous = jobs[0]
         result = replay(mapper_for(family), source, output, args.recover, args.start_us, args.end_us, args.date,
-                        batch_size=args.batch_size, result='compact' if args.worker_summary else 'console')
+                        batch_size=args.batch_size, result='compact' if args.worker_summary else 'console',
+                        previous_input=previous)
         if args.worker_summary:
             print(json.dumps(result))
         return

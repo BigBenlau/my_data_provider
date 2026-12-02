@@ -11,6 +11,7 @@ EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 def iso_time(value):
     # 保留六位微秒，以整數時間差換算 epoch，並相容 Python 3.10。
+    # 不足六位的小數秒右補零，超過六位截短；無時區的時間會報錯。
     if value is None:
         return None
     value = re.sub(r'\.(\d+)', lambda m: '.' + m[1][:6].ljust(6, '0'), value)
@@ -32,6 +33,7 @@ class Mapper(NativeMapper):
         if kind == 'last_match':
             return
         ts = iso_time(obj.get('time'))
+        # match.side 是 maker 方向，成交列取其反向；原生 ticker 則直接提供一檔。
         if kind == 'match':
             if ts is None:
                 raise ValueError('missing trade timestamp')
@@ -40,10 +42,33 @@ class Mapper(NativeMapper):
         elif kind == 'ticker':
             fields = ('best_bid', 'best_bid_size', 'best_ask', 'best_ask_size')
             bid, bq, ask, aq = (dec(obj[k]) if k in obj else None for k in fields)
+            if record.get('merged') and obj.get('sequence') is not None and ts is not None and ts >= 0:
+                identity = (obj['sequence'], ts, bid, bq, ask, aq)
+                if self.seen_ticker_variant(key, record, identity):
+                    return
             timestamp = record['local_timestamp'] if ts is None or ts < 0 else ts
-            yield 'book_ticker', best_row(timestamp, (bid, bq), (ask, aq))
+            yield 'book_ticker', dict(best_row(timestamp,(bid,bq),(ask,aq)),receive_time_fallback=ts is None or ts<0)
         elif kind in ('snapshot', 'l2update'):
-            yield 'quotes', self.depth(key, record, obj, ts)
+            row = self.depth(key, record, obj, ts)
+            if row is not None and kind=='snapshot' and (ts is None or ts<0):
+                row['receive_time_fallback'] = True
+            yield 'quotes', row
+
+    def seen_ticker_variant(self, key, record, identity):
+        # 僅消除 supervisor 已識別的滾動統計變體，並要求此商品在本次重播已產生相同原生序號、時間與一檔。
+        if key not in self.channels:
+            self.channels[key] = OrderedDict()
+        recent = self.channels[key]
+        if identity in recent:
+            recent.move_to_end(identity)
+            if record.get('conflict_category') == 'rolling_statistics_variant':
+                self.issues['duplicate_coinbase_ticker_variants'] += 1
+                return True
+        recent[identity] = None
+        # 只記近期 4096 個身分。跨 session、缺口及極遲到副本保守保留。
+        if len(recent) > 4096:
+            recent.popitem(last=False)
+        return False
 
     def depth(self, key, record, obj, ts):
         # 各條 level2_batch 可有不同批次邊界，各自從快照建簿，不能混套兩路增量。
@@ -51,6 +76,7 @@ class Mapper(NativeMapper):
         sessions = state.setdefault('sources', OrderedDict())
         source = record.get('source_session') or record.get('session')
         snapshot = obj['type'] == 'snapshot'
+        # 每商品保存最近使用的最多三份來源簿，跨來源只接受時間向前的報價。
         if source not in sessions:
             if not snapshot:
                 self.issues['depth_before_snapshot'] += 1
@@ -84,6 +110,7 @@ class Mapper(NativeMapper):
     @staticmethod
     def snapshot_levels(levels):
         # 上游略過快照內負數或非數值的數量。
+        # 回傳可套用的價量對，讓單一無效數量不致使整份快照失效。
         result = []
         for price, size in levels:
             try:

@@ -22,9 +22,9 @@ from common import ProtocolError, SCHEMAS, atomic_json, dec, utc
 from common.protocol import validate
 from common.raw_reader import read_records
 
-transport = importlib.import_module('01_collector.transport')
+transport = importlib.import_module('01_collector.runtime.network.transport')
 configuration, feeds, Budget = transport.configuration, transport.feeds, transport.Budget
-raw_writer = importlib.import_module('01_collector.raw')
+raw_writer = importlib.import_module('01_collector.storage.raw')
 Writer, StorageError, ChannelCSV = raw_writer.Writer, raw_writer.StorageError, raw_writer.ChannelCSV
 CHANNELS, channel_row, export_channels = raw_writer.CHANNELS, raw_writer.channel_row, raw_writer.export_channels
 Collector = importlib.import_module("01_collector.collectors.binance").Collector
@@ -325,8 +325,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['raw'] for r in records if r['kind']=='ws'],originals)
         self.assertFalse(any(r.get('event')=='book_synced' for r in records))
 
-    async def test_snapshot_health_requires_recent_response(self):
-        # 尚未回應或已過期的快照必須列為採集異常，不能因深度連線存在就健康。
+    async def test_snapshot_health_follows_configured_refresh(self):
+        # 按需快照只在初始化時等待；若啟用定期刷新則過期後仍須回報異常。
         collector=Collector(configuration(),self.root,self.writer,None)
         feed={'exchange':'binance-futures','symbol':'BTCUSDT','channel':'depth@0ms','time_unit':'ms'}
         collector.context(feed)
@@ -336,7 +336,26 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         collector.valid(snapshot_feed,NOW)
         self.assertTrue(collector.health()['feeds'][name]['healthy'])
         collector.stat(snapshot_feed)['last_valid_mono']=time.monotonic()-400
+        self.assertTrue(collector.health()['feeds'][name]['healthy'])
+        collector.config['snapshot_interval']=300
         self.assertFalse(collector.health()['feeds'][name]['healthy'])
+        collector.valid(snapshot_feed,NOW)
+        collector.context(feed)
+        self.assertFalse(collector.health()['feeds'][name]['healthy'])
+
+    async def test_stale_initial_snapshot_requests_another(self):
+        # 遲於深度的 REST 回應保留為原始輸入，單路採集必須重新要求可以接合的快照。
+        collector = Collector(configuration(), self.root, self.writer, None)
+        feed = dict(exchange='binance', symbol='BTCUSDT', channel='depth@100ms', time_unit='us')
+        ctx = collector.context(feed)
+        future = asyncio.get_running_loop().create_future()
+        future.set_result((snapshot(100), None))
+        ctx.update(candidate=future, snapshot_start_u=101, snapshot_needed=False)
+        collector.completed(feed, 's', ctx, {future})
+        self.assertTrue(ctx['snapshot_needed'])
+        self.assertIsNone(ctx['last_snapshot'])
+        collector.rest_policy.check_snapshot(snapshot(101), 101)
+
     async def test_local_ws_raw_snapshots_and_oi(self):
         # 以本機 WS/REST 驗證定期原始快照與 OI 採集，不在採集端建立訂單簿。
         from aiohttp import web,ClientSession
@@ -704,8 +723,8 @@ class OtherMarketIntegrationTests(unittest.IsolatedAsyncioTestCase):
     cases={
         'bybit': ('publicTrade',{'topic':'publicTrade.BTCUSDT','data':[{'s':'BTCUSDT','p':'1.00'}]}),
         'bybit-spot': ('publicTrade',{'topic':'publicTrade.BTCUSDT','data':[{'s':'BTCUSDT','p':'1.00'}]}),
-        'okex': ('trades',{'arg':{'channel':'trades','instId':'BTC-USDT'},'data':[{'px':'1.00'}]}),
-        'okex-swap': ('trades',{'arg':{'channel':'trades','instId':'BTC-USDT-SWAP'},'data':[{'px':'1.00'}]}),
+        'okex': ('trades-all',{'arg':{'channel':'trades-all','instId':'BTC-USDT'},'data':[{'px':'1.00'}]}),
+        'okex-swap': ('trades-all',{'arg':{'channel':'trades-all','instId':'BTC-USDT-SWAP'},'data':[{'px':'1.00'}]}),
         'coinbase': ('matches',{'type':'last_match','product_id':'BTC-USD','price':'1.00'}),
         'upbit': ('trade',{'type':'trade','code':'KRW-BTC','trade_price':1})}
 

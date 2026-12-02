@@ -1,8 +1,12 @@
 # 02 離線重播與 Tardis 正規化
 
-輸入是 01 的交易所批次根目錄，內有 `manifest.json` 和 JSONL 分段。整批重播使用已停止並排空的批次。指定 `--date` 時可讀取仍在採集的 supervisor 批次。選擇該家的 mapper 後，02 依提交順序重播、重建訂單簿與行情狀態，按事件時間的 UTC 日期寫出 Tardis CSV。可直接從 JSONL 開始，略過原生 channel CSV 匯出。[Step2 總覽](../README.md) · [01 採集](../01_collector/README.md)
+輸入是 01 的交易所批次根目錄，內有 `manifest.json` 和 JSONL 分段。整批重播使用已停止並排空的批次。指定 `--date` 或 `--end-us` 時可讀取仍在採集且達到封段水位的 v3 批次。選擇該家的 mapper 後，02 依提交順序重播、重建訂單簿與行情狀態，按事件時間的 UTC 日期寫出 Tardis CSV。可直接從 JSONL 開始，略過原生 channel CSV 匯出。[Step2 總覽](../README.md) · [01 採集](../01_collector/README.md)
+
+可攜的 channel 歸檔會在建立輸出前核實 `manifest.run_id`。若熱盤分卷或目錄不可讀，02 查找已綁定的同 run 冷盤，按成員收據與摘要驗證。成功回讀和確實缺序分別記錄。只有歷史 raw 的輸入會標記 `archive_identity=unverified_raw`。Binance 成交以市場、商品及 ID 對應事件時間、方向、價、量。完全相同的版本只輸出一次，衝突版本各留一列，`trade_id_conflict` 列出兩側 run、seq、值與差異欄位。兩個交接 run 也採用此規則。[歸檔身分](../common/channel_archive.py) · [成交版本](mappers/binance.py)
 
 ## 執行正規化
+
+同一個 `--input` 入口支援歷史 raw、schema v3 混合封段、新的市場／原生 channel 歸檔及兩者共存的轉存中批次。指定交易所 run 根目錄。對新歸檔，02 使用 `archive/catalog.sqlite` 找到已確認的 gzip 成員，核對壓縮摘要，逐行歸併回全 run 的原始 `seq`。UTC 接收日決定 01 的儲存位置，Tardis 事件時間決定 02 的 CSV 日期。單個成員缺失或損壞時，報告會記錄具體歸檔路徑及缺少的序號區間，其他可讀資料繼續重播。固定 A/B 仍運行時，`--date` 需要兩席的已合併邊界都達到目標日末加 120 秒。整批重播可使用已收尾的 `manifest.json` 及完整 `archive/` 備份。[輸入讀取](replay_input.py) · [分卷重播](../common/channel_archive.py)
 
 從 Git 專案根目錄開啟 Bash，將 `RUN_ID` 和 `DATA_ROOT` 設為要處理的 01 批次。以下用主機 Python 單獨處理 Bybit。[Python 依賴](../requirements.txt)
 
@@ -15,7 +19,7 @@ python3 02_normalize_tardis/02_normalize_tardis.py --exchange "$EXCHANGE" \
   --input "$DATA_ROOT/$EXCHANGE" --output "$PWD/02_normalize_tardis/output/$RUN_ID/$EXCHANGE"
 ```
 
-每家交易所的輸出目錄須尚未存在。同一份原文要再跑一次，請另選輸出目錄。若 01 啟用了冷盤，主機的 `COLD_ROOT` 須指向同一顆磁碟的掛載路徑，`--input` 仍指向熱盤的批次。[跨盤重播](../01_collector/DOCKER_DEPLOYMENT.md#選用第二顆本機磁碟)
+每家交易所的輸出目錄須尚未存在。同一份原文要再跑一次，請另選輸出目錄。若 01 啟用了冷盤，主機的 `COLD_ROOT` 須指向同一顆磁碟的掛載路徑，`--input` 仍指向熱盤的批次。[跨盤重播](../01_collector/deploy/DOCKER_DEPLOYMENT.md#選用第二顆本機磁碟)
 
 ### 多家並行與時間窗
 
@@ -38,6 +42,39 @@ python3 02_normalize_tardis/02_normalize_tardis.py \
 ```
 
 `--jobs` 預設為 2，設為 1 可讓多家依序使用同一份記憶體預算。每家都有獨立程序、成交去重索引及報告。父程序在所有工作結束後輸出各家的狀態，若有工作失敗會傳回非零結束碼。
+
+### 升級交接後合併兩個 run
+
+將已停止的舊 run 傳給 `--previous-input`，接手的新 run 傳給 `--input`。兩者皆指向含 `manifest.json` 的交易所目錄。兩個 run 各讀一次 raw，各用自己的快照、ticker 狀態和成交索引。採集已停止時，省略時間參數即可處理全部歷史，也可選用 `--start-us`／`--end-us` 限定輸出。新 supervisor 仍在採集時，使用 `--date` 選擇已結束的 UTC 事件日，讀取啟動重播時已封存的分段。
+
+02 依交易所、市場、商品、表格和 UTC 日合併 CSV。事件時間相同時，逐欄比較正規化結果，僅略過 `local_timestamp` 的差異。相同列跨 run 一對一配對，保留舊列原有的接收時間。例如舊 run 有兩筆相同清算、新 run 有三筆，合併後有三筆。任一側獨有的列、同時間不同成交 ID、不同價量或不同 ticker 狀態都保留。對以本機接收時間代替事件時間的行情，兩邊映射出的 `timestamp` 若不同，兩列都會保留。
+
+每份每日 CSV 的比對範圍取自實際輸出列的事件時間。交集內按事件時間排列，同時間依舊 run、新 run 和各自的出現順序寫出。交集外保留各來源的列序。新 run 的 CSV 在輸出目錄內暫存，只有當前處理檔案的交集需要磁碟比對索引。逐檔完成後釋放工作檔案。
+
+`normalization_report.json` 的 `run_merge` 記錄兩個來源路徑和各自讀入的 raw 筆數。`previous_rows`、`current_rows` 是各自正規化後的列數，`matched_rows` 是配對省下的列數，`output_rows = previous_rows + current_rows - matched_rows`。來源缺段與損壞紀錄另見 `recovery_warnings`。
+
+以下為五家 server 升級後的指令。在已更新 02 的專案根目錄用 Bash 執行。交接時保存的 `<交易所>.old-supervisor` 含舊容器 ID，可從該容器的 `/data` bind mount 取得舊資料位置。若舊容器已移除，直接將五個舊 run 的實際目錄依相同次序填入 `old_dirs`。
+
+```bash
+(
+  set -eu
+  stage="$PWD/tardis_sample/step2"
+  id=20261126T185011Z-56fefbff
+  day=2026-11-26
+  new="$stage/01_collector/output/raw/$id"
+  exchanges=(binance bybit okx coinbase upbit)
+  old_dirs=()
+  for ex in "${exchanges[@]}"; do
+    container=$(cat "$new/$ex.old-supervisor")
+    old=$(docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/data") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' "$container")
+    test -n "$old" && test -f "$old/manifest.json" || { echo "找不到 $ex 舊 run 的 manifest" >&2; exit 1; }
+    old_dirs+=("$old")
+  done
+  python3 "$stage/02_normalize_tardis/02_normalize_tardis.py" \
+    --exchange "${exchanges[@]}" --previous-input "${old_dirs[@]}" --input "$new" \
+    --date "$day" --jobs 2 --output "$stage/02_normalize_tardis/output/handover-$id/$day"
+)
+```
 
 ### 採集期間處理前一天
 
@@ -78,11 +115,19 @@ docker run --rm --network none \
 |---|---|
 | `binance` | 現貨及期貨皆有 trades、quotes、book_ticker。期貨另有 derivative_ticker、liquidations。 |
 | `bybit` | 現貨及線性永續皆有 trades、quotes、book_ticker。永續另有 derivative_ticker、liquidations。 |
-| `okx` | 現貨及永續皆有 trades、quotes、book_ticker。永續另有 derivative_ticker。成交取自聚合 trades。現有永續來源缺少指數價與清算。 |
+| `okx` | 現貨及永續皆有 trades、quotes、book_ticker。新版採集以 trades-all 提供逐筆成交。永續另有 liquidations 及含 index_price 的 derivative_ticker。舊 run 的 trades 按原有聚合粒度重播，未採集的欄位或清算無法回填。 |
 | `coinbase` | matches、level2_batch、ticker 分別產生 trades、quotes、book_ticker。level2_batch 的合批會影響可觀察的報價變更次數。 |
 | `upbit` | trade 產生 trades，orderbook 的完整快照產生 quotes。 |
 
-Binance 以 REST 深度快照銜接 WS 深度增量，遇到序號缺口後等待新快照。Bybit、OKX 和 Coinbase 各自區分原生最優買賣報價與由 L2 推導的 quotes。依預設四個商品採集 Binance 現貨及期貨，每個事件日期可對應 32 組 Tardis CSV。各家的原生欄位、成交方向、時間與快照規則見 [交易所 mapper](mappers/) 及 [上游原碼核對紀錄](reference/README.md)。
+Binance 以 REST 深度快照銜接 WS 深度增量。若前序晚抵達，先保留超前增量，再以現貨 U/u 或期貨 pu 接回；無法銜接時由後續快照恢復。Bybit、OKX 和 Coinbase 各自區分原生最優買賣報價與由 L2 推導的 quotes。依預設四個商品採集 Binance 現貨及期貨，每個事件日期可對應 32 組 Tardis CSV。各家的原生欄位、成交方向、時間與快照規則見 [交易所 mapper](mappers/) 及 [上游原碼核對紀錄](reference/README.md)。
+
+## 事件日、延遲與來源覆蓋
+
+運行中的固定 A/B 批次可使用 `--date`，也可指定有結束時間的事件窗。當兩席的持久合併水位都達到結束時間加 120 秒，02 固定已封的序號上限。兩分鐘用於等待收訊，整個固定前綴仍按原始 seq 預熱。已停止的 run 可直接全量或分窗重播。舊 supervisor 的 `live_coverage=legacy_sealed_prefix` 只證明當次已封前綴。01 的原文依 UTC 接收日，02 的 Tardis CSV 依映射後事件日，另保留原接收時間。
+
+當日或日內重播若讀到超過等待期的較早事件，會用同一批輸入及封段上限重算受影響日期。日內修訂只到本次截止時刻，成功後才在本次輸出發布 `revisions/YYYY-MM-DD/`，原批次仍可追溯。`late_event_days` 與 `revisions` 記錄受影響日期。報告的 `inputs[].expected_sources` 記下當次商品與原生 channel，`raw_source_counts` 依接收日計算原文，`receive_time_fallbacks` 記錄已知以接收時鐘定時的列。
+
+Bybit 的兩路深度先按原 seq 串流寫入磁碟暫存，逐商品、頻道與 session 處理。順序正常時沿用 seq，發現倒序時依原生時間及更新 ID 重放。磁碟空間取決於該 run 的原生深度量。Binance、OKX 及 Coinbase 的待接深度增量也有各自的銜接條件。快照或缺環到達後依原生條件銜接，缺起點、跨 session 或被更新快照覆蓋的範圍寫入警告。熱盤成員讀取失敗時，02 會查已綁定、同 run 且收據相符的冷盤成員，按摘要驗證成功後記錄 `recovered_from_cold`。已知遺失的歸檔成員只重置其市場、商品、原生頻道所依賴的狀態；舊目錄缺少商品明細時按頻道處理，無法辨認來源的缺口則重新暖機。
 
 ## 時間窗與復原
 
