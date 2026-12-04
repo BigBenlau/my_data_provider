@@ -320,8 +320,8 @@ class Mapper:
         # bookTicker 使用原生一檔，quotes 來自深度簿；清算只接受 FILLED。
         if channel == 'bookTicker':
             timestamp = micros(data['E'], unit) if 'E' in data else record['local_timestamp']
-            return 'book_ticker', dict(zip(BBO, [dec(data[k]) for k in ('A', 'a', 'b', 'B')]),
-                                       timestamp=timestamp, receive_time_fallback='E' not in data)
+            return 'book_ticker', dict(ask_amount=data['A'], ask_price=data['a'], bid_price=data['b'],
+                                       bid_amount=data['B'], timestamp=timestamp, receive_time_fallback='E' not in data)
         if engine is not None:
             return 'quotes', self.quote(record, data, engine)
         if channel == 'forceOrder':
@@ -358,7 +358,7 @@ class Mapper:
                 if not isinstance(data, dict) or data.get('stream') != f'{symbol.lower()}@{channel}':
                     return []
                 data = data['data']
-            validate(data, channel, symbol)
+            data = validate(data, channel, symbol, normalize_book_ticker=True)
             defer = getattr(self,'defer_depth',None)
             if defer and source=='depth' and record['kind']=='ws' and defer(record,data,engine):
                 return []

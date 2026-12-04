@@ -57,6 +57,8 @@ def run_child(job, args):
     script = Path(__file__).with_name('02_normalize_tardis.py')
     command = [sys.executable, str(script), '--exchange', family, '--input', str(source), '--output', str(output),
                '--batch-size', str(args.batch_size), '--worker-summary']
+    if family == 'binance':
+        command.extend(['--binance-workers', str(args.binance_workers)])
     for flag, value in (('--start-us', args.start_us), ('--end-us', args.end_us), ('--date', args.date),
                         ('--previous-input', previous)):
         if value is not None:
@@ -79,6 +81,7 @@ def main():
     parser.add_argument('--previous-input', action='extend', nargs='+', type=Path, help='交接前已停止的同交易所 run')
     parser.add_argument('--output', required=True, action='extend', nargs='+', type=Path)
     parser.add_argument('--jobs', type=positive, default=2, help='多家交易所同時執行的程序上限（預設 2）')
+    parser.add_argument('--binance-workers', type=positive, default=1, help='每個 Binance 重播的商品處理程序數（預設 1）')
     parser.add_argument('--batch-size', type=positive, default=DEFAULT_BATCH_SIZE, help='每批提交的原始紀錄數')
     parser.add_argument('--recover', action='store_true')
     parser.add_argument('--date', type=utc_day, help='UTC 事件日期 YYYY-MM-DD，可處理採集中的已封段範圍')
@@ -89,13 +92,15 @@ def main():
     try:
         time_window(args.start_us, args.end_us, args.date)
         jobs = make_jobs(args)
+        if args.binance_workers > 1 and 'binance' not in args.exchange:
+            raise ValueError('--binance-workers requires Binance in --exchange')
     except ValueError as exc:
         parser.error(str(exc))
     if len(jobs) == 1:
         family, source, output, previous = jobs[0]
         result = replay(mapper_for(family), source, output, args.recover, args.start_us, args.end_us, args.date,
                         batch_size=args.batch_size, result='compact' if args.worker_summary else 'console',
-                        previous_input=previous)
+                        previous_input=previous, binance_workers=args.binance_workers)
         if args.worker_summary:
             print(json.dumps(result))
         return

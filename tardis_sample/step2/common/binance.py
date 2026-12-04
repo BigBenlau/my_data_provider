@@ -3,7 +3,7 @@ from decimal import InvalidOperation
 from . import ProtocolError, dec
 
 
-def validate(data, channel, symbol):
+def validate(data, channel, symbol, *, normalize_book_ticker=False):
     # 檢查 Binance 必要欄位、商品與數值；驗證失敗也不刪除已保存的原文。
     if not isinstance(data,dict): raise ProtocolError('payload is not object')
     try:
@@ -21,8 +21,11 @@ def validate(data, channel, symbol):
                 for p,q in levels:
                     if dec(p)<=0 or dec(q)<0: raise ProtocolError('invalid level')
         elif channel=='bookTicker':
-            for k in ('a','A','b','B'): dec(d[k])
+            ask_price, ask_amount = dec(d['a']), dec(d['A'])
+            bid_price, bid_amount = dec(d['b']), dec(d['B'])
             int(d['u'])
+            if normalize_book_ticker:
+                return dict(d, a=ask_price, A=ask_amount, b=bid_price, B=bid_amount)
         elif channel=='trade':
             for k in ('t','T'): int(d[k])
             for k in ('p','q'): dec(d[k])

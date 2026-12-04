@@ -1,5 +1,20 @@
 # Tardis 原碼核對紀錄
 
+## 2026-12-04 Binance 一檔與多程序重播
+
+本次從 GitHub 解析 master 為 `4e98c599026c2b40c36dbee9679fe03d830dddef`，重新下載下列四個原檔並核對 SHA-256 與本地參考檔。
+
+| 原檔 | SHA-256 |
+|---|---|
+| [binance.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/binance.ts) | `819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e` |
+| [mapper.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/computable/booksnapshot.ts) | `f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/orderbook.ts) | `960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576` |
+
+上游原生一檔每筆映射 A/a/b/B，事件時鐘取 E，缺 E 時使用接收時間。本地持續要求四個有限價量及有效更新序號 u，使用 Decimal 保存十進位精度。本次把協議驗證得到的四個 Decimal 直接交給映射。UTC 檔名重用同日的格式化結果，接收時間及事件時間各自判定日期。[協議檢查](../../common/binance.py) · [Binance 映射](../mappers/binance.py) · [時間窗與 CSV](../normalization.py)
+
+上游快照重設兩側價位，簿就緒後才套用增量，零間隔報價在一檔變動時產生。衍生品 ticker 在欄位變動時產生，現有事件時間取較新者。本地另核對 Binance 快照世代、增量序號接合與缺段失效，成交索引保留來源及內容衝突。各市場及商品在單一 worker 內依提交順序使用相同的簿及 ticker 實作。跨來源交接仍按既有規則配對列及保留接收時間。[深度接合](../books/binance.py) · [商品分工](../binance_workers.py) · [交接配對](../handover.py)
+
 ## 2026-12-03 成交衝突與來源身分
 
 重新抓取的九個上游檔逐位元組符合下表 SHA-256，commit 為 `9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5`。Binance 原生 `@trade` 的事件時間 T、主動方向 m、價量 p/q、成交 ID t 及場外過濾沿用上游。本地針對 A/B 與 run 交接去除完全一致的成交版本，保留同 ID 不同內容，並在品質報告列出兩側來源。 [BinanceTradesMapper](https://github.com/tardis-dev/tardis-node/blob/9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5/src/mappers/binance.ts#L57-L101)

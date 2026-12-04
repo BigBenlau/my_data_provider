@@ -107,7 +107,7 @@ def source_members(db, name):
                       'ORDER BY path,start',(name,)).fetchall()
 
 
-def member_lines(directory, member, precheck=False):
+def member_lines(directory, member, precheck=False, *, decoded=False):
     # 逐行驗證欄位、序號及原文摘要，單一成員內允許跨頻道序號間隙。
     path, start, size, count, digest, compressed = member
     base = directory.resolve()
@@ -122,28 +122,30 @@ def member_lines(directory, member, precheck=False):
         window = MemberRange(raw, start, size)
         with gzip.GzipFile(fileobj=window, mode='rb') as stream:
             for line in stream:
-                seq = json.loads(line)['seq']
+                record = json.loads(line)
+                seq = record['seq']
                 if type(seq) is not int or seq <= previous or not line.endswith(b'\n'):
                     raise ValueError(f'invalid sequence or truncated line in {path}')
                 seen += 1
                 previous = seq
                 actual.update(line)
-                yield seq, line
+                yield seq, record if decoded else line
     if seen != count or actual.hexdigest() != digest:
         raise OSError(f'channel archive count/SHA-256 mismatch: {path}')
 
 
-def verified_member(directory, member):
+def verified_member(directory, member, *, decoded=False):
     # 冷盤恢復只有在整個成員通過壓縮及原文摘要後才可交付第一列。
     with TemporaryFile() as verified:
         for _,line in member_lines(directory,member,precheck=True):
             verified.write(line)
         verified.seek(0)
         for line in verified:
-            yield json.loads(line)['seq'],line
+            record = json.loads(line)
+            yield record['seq'], record if decoded else line
 
 
-def merged_lines(directory, members, warn=None, fallback=None, recovered=None, verify_first=False, extra_receipts=None):
+def merged_lines(directory, members, warn=None, fallback=None, recovered=None, verify_first=False, extra_receipts=None, *, decoded=False):
     # 一次只打開同一原始封段用到的來源，各頻道目前一行參與歸併。
     def readable(member):
         # 任一頻道損壞時，02 仍可處理其他頻道並由原始序號定位缺失。
@@ -151,7 +153,10 @@ def merged_lines(directory, members, warn=None, fallback=None, recovered=None, v
         last = 0
         try:
             receipt_path = (extra_receipts or {}).get(member)
-            source = verified_member(directory,member) if verify_first or receipt_path else member_lines(directory,member,precheck=warn is not None)
+            if verify_first or receipt_path:
+                source = verified_member(directory, member, decoded=decoded)
+            else:
+                source = member_lines(directory, member, precheck=warn is not None, decoded=decoded)
             for seq,line in source:
                 last = seq
                 yield seq,line
@@ -164,7 +169,7 @@ def merged_lines(directory, members, warn=None, fallback=None, recovered=None, v
             try:
                 other = fallback(member)
                 if other is not None:
-                    for seq,line in verified_member(other,member):
+                    for seq,line in verified_member(other,member,decoded=decoded):
                         if seq>last:
                             yield seq,line
                     if recovered:
@@ -251,7 +256,7 @@ def supplement_members(root, name, run_id, receipt, members):
     return members,{}
 
 
-def archived_segment(root, name, warn=None, recovered=None, run_id=None, receipt=None):
+def archived_segment(root, name, warn=None, recovered=None, run_id=None, receipt=None, *, decoded=False):
     # 目錄與實體分卷分開驗證，熱盤可以用同一 run 的冷盤收據還原。
     root = Path(root)
     path = archive_db(root)
@@ -277,4 +282,5 @@ def archived_segment(root, name, warn=None, recovered=None, run_id=None, receipt
         # 先用已驗收據核對可用熱分卷，再檢查已綁定的冷盤成員。
         alternate = cold_archive(root,name,member,run_id,receipt)
         return alternate[0] if alternate else None
-    return closing(merged_lines(path.parent,members,warn,fallback if recovered else None,recovered,cold_receipt or bool(warn and not receipt),extra))
+    return closing(merged_lines(path.parent,members,warn,fallback if recovered else None,recovered,
+                                cold_receipt or bool(warn and not receipt),extra,decoded=decoded))

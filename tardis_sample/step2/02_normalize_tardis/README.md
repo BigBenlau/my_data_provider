@@ -23,6 +23,18 @@ python3 02_normalize_tardis/02_normalize_tardis.py --exchange "$EXCHANGE" \
 
 ### 多家並行與時間窗
 
+Binance 可在同一次重播使用多個 CPU。以下命令適用於有 `--binance-workers` 的版本，從 server 的 `tardis_sample/step2/` 執行。`INPUT` 指向 Binance 的 01 run 或多個 Binance run 的父目錄，`OUT` 指向本次新的 Binance 輸出目錄，`DAY` 是 UTC 事件日期。
+
+```bash
+python3 02_normalize_tardis/02_normalize_tardis.py \
+  --exchange binance --binance-workers 4 --date "$DAY" \
+  --input "$INPUT" --output "$OUT"
+```
+
+`--binance-workers` 預設 1。設為 2 或以上時，主程序驗證封段與全域序號，按市場及商品分批交給 worker。已有商品筆數收據時先分配流量最大的商品，舊 raw 以實際讀到的批次估計。同一商品的成交、深度、快照及 ticker 固定由同一席位處理。每個 run 結束時可從 `normalization_worker_complete` 查看各席的 raw 筆數及 CSV 列數。增加程序的效益取決於商品流量與讀盤吞吐量。`--date` 仍從 run 起點重建狀態。
+
+五家一起執行時可同時指定 `--jobs 5 --binance-workers 4`。`--jobs` 控制並行交易所數，`--binance-workers` 控制 Binance 額外的商品處理程序數。運行中的 01 合併器應繼續使用該 run 啟動時的程式或容器映像，升級後的 02 可從獨立 checkout 讀取原 run。
+
 從 `tardis_sample/step2` 執行下例，每家只重播一次。程式讀取 `$DATA_ROOT/<交易所>`，各自寫入 `$OUT_ROOT/<交易所>`。省略時間參數會重播所有已停止批次的資料。
 
 ```bash

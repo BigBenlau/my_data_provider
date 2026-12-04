@@ -1,8 +1,10 @@
 """將長批次的清單、逐檔計數與完整缺失明細保存在暫存磁碟索引。"""
 from collections import Counter
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 
 from common import LOG, utc
 from common.source_coverage import expected_sources, DAY_US, MARGIN_US
@@ -121,18 +123,33 @@ class ReplayJournal:
             return
         day = utc(stamp)
         self.revision_days.add(day)
-        self.db.execute('INSERT INTO late_days VALUES(?,?,?,?,?,?,1) ON CONFLICT DO UPDATE SET '
-                        'first_received_us=min(first_received_us,excluded.first_received_us),'
-                        'last_received_us=max(last_received_us,excluded.last_received_us),n=n+1',
-                        (day,row['exchange'],row['symbol'],target,local,local))
+        self.save_late([(day,row['exchange'],row['symbol'],target,local,local,1)])
+
+    def save_late(self, rows):
+        # 同日同來源可由多個 run 或工作批次反覆觀察，保留完整接收範圍。
+        self.db.executemany('INSERT INTO late_days VALUES(?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET '
+                            'first_received_us=min(first_received_us,excluded.first_received_us),'
+                            'last_received_us=max(last_received_us,excluded.last_received_us),n=n+excluded.n', rows)
 
     def save_counts(self, pending, *, incoming=False):
         # 跨批累加同一 CSV，包括接收次序較晚但事件日較早的行情。
-        # 合併同一路徑的列數及事件時間上下界，供報告列出實際輸出範圍。
+        self.save_file_rows(((path, *stats) for path, stats in pending.items()), incoming)
+
+    def save_file_rows(self, rows, incoming):
+        # 共用單程序及分區統計的加總與時間上下界。
         table = 'incoming_files' if incoming else 'files'
         self.db.executemany(f'''INSERT INTO {table} VALUES (?,?,?,?) ON CONFLICT(path) DO UPDATE SET
-            count=count+excluded.count, low=min(low,excluded.low), high=max(high,excluded.high)''',
-            ((path, *stats) for path, stats in pending.items()))
+            count=count+excluded.count, low=min(low,excluded.low), high=max(high,excluded.high)''', rows)
+
+    def import_partition(self, path, incoming):
+        # 子程序各自擁有唯一商品，串流併入統計。跨 run 同檔及遲到日須繼續累加。
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as source:
+            self.save_file_rows(source.execute('SELECT * FROM files'), incoming)
+            for table in ('source_counts', 'time_fallbacks'):
+                self.db.executemany(f'INSERT INTO {table} VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
+                                    source.execute(f'SELECT * FROM {table}'))
+            self.save_late(source.execute('SELECT * FROM late_days'))
+            self.revision_days.update(day for day, in source.execute('SELECT DISTINCT day FROM late_days'))
 
     def sections(self, summary=False):
         # 每個元素是單筆已編碼的 JSON；寫報告與輸出 CLI 摘要都毋須載入全部路徑。
@@ -145,7 +162,7 @@ class ReplayJournal:
             counts = self.db.execute('SELECT run,day,market,symbol,channel,n FROM source_counts ORDER BY run,day,market,symbol,channel')
             yield 'raw_source_counts', '[', (json.dumps(dict(run=r,receive_date=utc(d*DAY_US),exchange=m,symbol=s,
                                                             channel=c,rows=n)) for r,d,m,s,c,n in counts)
-            fallbacks = self.db.execute('SELECT run,day,market,symbol,target,n FROM time_fallbacks')
+            fallbacks = self.db.execute('SELECT run,day,market,symbol,target,n FROM time_fallbacks ORDER BY run,day,market,symbol,target')
             yield 'receive_time_fallbacks', '[', (json.dumps(dict(run=r,date=d,exchange=m,symbol=s,type=t,rows=n))
                                                   for r,d,m,s,t,n in fallbacks)
             late = self.db.execute('SELECT day,market,symbol,target,last_received_us,n FROM late_days ORDER BY day,market,symbol,target')

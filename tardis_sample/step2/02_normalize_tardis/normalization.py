@@ -1,10 +1,11 @@
 """第 02 階段共用的離線重播、版本追蹤、價位索引與 CSV 輸出。"""
 from collections import Counter, OrderedDict
-from contextlib import closing
+from contextlib import closing, ExitStack
 import csv
 import hashlib
 import heapq
 from datetime import datetime, timezone
+from functools import lru_cache
 from importlib import import_module
 import json
 import os
@@ -12,11 +13,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import sqlite3
 import sys
-from common import SCHEMAS, LOG, STEP2_ROOT, atomic_json, dec, encode, utc
+from common import SCHEMAS, LOG, STEP2_ROOT, atomic_json, dec, encode
 from common.raw_reader import read_runs, check_count
 from common.segments import utc_day
 from common.source_coverage import DAY_US, MARGIN_US
 from .books.binance import BinanceBooks
+from .binance_workers import BinanceWorkers, OrderedReplayRequired
 from .books.bybit import BybitBooks
 from .books.pending import PendingBooks
 from .handover import merge_outputs
@@ -36,15 +38,18 @@ def reference_metadata(family):
              'src/computable/booksnapshot.ts', 'src/orderbook.ts']
     if family in ('upbit', 'coinbase'):
         paths.append('src/handy.ts')
-    sources = {Path(p).name: {'url': f'https://github.com/tardis-dev/tardis-node/blob/{COMMIT}/{p}',
+    commit = '4e98c599026c2b40c36dbee9679fe03d830dddef' if family == 'binance' else COMMIT
+    sources = {Path(p).name: {'url': f'https://github.com/tardis-dev/tardis-node/blob/{commit}/{p}',
                               'sha256': digest(root / 'reference' / Path(p).name)} for p in paths}
     local = [root / '02_normalize_tardis.py', root / 'normalization.py', root / 'replay_cli.py',
              root / 'handover.py', *(root / 'books').glob('*.py'), root / 'replay_input.py', root / 'replay_report.py',
              root / 'mappers' / f'{family}.py',
              *(STEP2_ROOT / 'common').glob('*.py')]
-    if family != 'binance':
+    if family == 'binance':
+        local.append(root / 'binance_workers.py')
+    else:
         local.append(root / 'market_mapping.py')
-    return {'commit': COMMIT, 'reviewed_on': '2026-12-03', 'sources': sources,
+    return {'commit': commit, 'reviewed_on': '2026-12-04' if family == 'binance' else '2026-12-03', 'sources': sources,
             'comparison_notes': str((root / 'reference' / 'README.md').relative_to(STEP2_ROOT)),
             'policy': 'tardis_mapping_with_strict_local_book_checks',
             'implementation_sha256': {str(p.relative_to(STEP2_ROOT)): digest(p) for p in sorted(local)}}
@@ -139,9 +144,9 @@ class Output:
             if len(self.open) >= 40:
                 self.open.popitem(last=False)[1][0].close()
             handle = (self.root / rel).open('a', newline='', encoding='utf-8')
-            self.open[rel] = handle, csv.DictWriter(handle, fieldnames=SCHEMAS[target])
+            self.open[rel] = handle, csv.writer(handle)
         self.open.move_to_end(rel)
-        self.open[rel][1].writerow({k: encode(row.get(k)) for k in SCHEMAS[target]})
+        self.open[rel][1].writerow([encode(row.get(k)) for k in SCHEMAS[target]])
         count, low, high = self.pending.get(rel, (0, timestamp, timestamp))
         self.pending[rel] = count + 1, min(low, timestamp), max(high, timestamp)
         self.total += 1
@@ -183,7 +188,18 @@ def in_window(timestamp, start, end):
     return (start is None or start <= timestamp) and (end is None or timestamp < end)
 
 
-def replay_run(root, manifest, mapper, writer, options, report):
+@lru_cache(maxsize=128)
+def format_day(day):
+    # 同一 UTC 日的檔名只格式化一次，保留原有年份格式。
+    return day.strftime('%Y-%m-%d')
+
+
+def replay_day(us):
+    # 沿用原來的微秒換算與可接受的日期範圍，包括跨午夜的接收與事件時間。
+    return format_day(datetime.fromtimestamp(us / 1e6, timezone.utc).date())
+
+
+def replay_run(root, manifest, mapper, writer, options, report, workers=None):
     # 每批只提交去重及報告索引，保留兩批邊界上的有效行情狀態。
     # 同一輸入批次的書簿與 ticker 持續暖機，時間窗只影響最後是否寫列。
     recover, start, end, batch_size = options
@@ -203,7 +219,10 @@ def replay_run(root, manifest, mapper, writer, options, report):
         reader.reset, reader.invalidate_source = engine.reset, engine.invalidate
     mapper.on_invalid = reader.invalid_payload
     try:
-        count = consume_run(reader, engine, writer, start, end, batch_size, report)
+        if workers is None:
+            count = consume_run(reader, engine, writer, start, end, batch_size, report)
+        else:
+            count = workers.consume(reader, mapper, writer, start, end, batch_size, report)
         engine.reset()
     finally:
         mapper.on_invalid = None
@@ -257,7 +276,7 @@ def consume_record(record, mapper, writer, reader, start, end):
     local = record['local_timestamp']
     if symbol and market and in_window(local, start, end):
         try:
-            local_day = utc(local)
+            local_day = replay_day(local)
         except (OverflowError, ValueError, OSError) as exc:
             reader.record_issue('invalid local_timestamp',record,**reader.position,detail=str(exc))
             return
@@ -278,7 +297,7 @@ def write_rows(rows, writer, reader, start, end):
             continue
         if in_window(row['timestamp'], start, end):
             try:
-                event_day = utc(row['timestamp'])
+                event_day = replay_day(row['timestamp'])
             except (OverflowError, ValueError, OSError) as exc:
                 reader.issue('invalid event timestamp', **reader.position, detail=str(exc))
                 continue
@@ -356,12 +375,15 @@ def plan_inputs(journal, mapper, source, previous, recover, day, end):
                 ignored_field='local_timestamp', preferred_copy='previous', matched_rows=0)
 
 
-def replay(mapper_class, source, output, recover=False, start=None, end=None, day=None, *, batch_size=DEFAULT_BATCH_SIZE, result='full', previous_input=None, _frozen=None):
+def replay(mapper_class, source, output, recover=False, start=None, end=None, day=None, *, batch_size=DEFAULT_BATCH_SIZE, result='full', previous_input=None, binance_workers=1, _frozen=None, _revision=False, _warnings=()):
     # 使用磁碟暫存索引；只有需要完整回傳物件的 Python 呼叫端載入最終 JSON。
     # 配置 writer、mapper 與重播報告共用的工作資料庫，完成後釋放暫存資源。
+    requested_window = recover, start, end, day
     start, end = time_window(start, end, day)
     if batch_size < 1:
         raise ValueError('batch size must be positive')
+    if binance_workers < 1 or (binance_workers > 1 and mapper_class.family != 'binance'):
+        raise ValueError('binance_workers must be positive and applies only to Binance')
     with closing(sqlite3.connect('')) as scratch:
         journal = ReplayJournal(scratch)
         if _frozen is None:
@@ -370,6 +392,8 @@ def replay(mapper_class, source, output, recover=False, start=None, end=None, da
             source_runs, merge = _frozen
             journal.plan(source_runs(), handover=bool(merge))
             merge = dict(merge) if merge else None
+            for warning in _warnings:
+                journal.append(warning)
         output = Path(output)
         report = dict(status='running', family=mapper_class.family, mapper_reference=reference_metadata(mapper_class.family),
                       source_limitations=mapper_class.limitations, raw_records=0, utc_date=day, start_us=start, end_us=end,
@@ -377,13 +401,20 @@ def replay(mapper_class, source, output, recover=False, start=None, end=None, da
                       note='Replay completion and source coverage are assessed separately. See inputs and source_limitations.')
         if merge:
             report['run_merge'] = merge
+        if mapper_class.family == 'binance':
+            report['binance_workers'] = binance_workers
         output.mkdir(parents=True, exist_ok=False)
         path = output / 'normalization_report.json'
         atomic_json(path, dict(report, inputs=[], recovery_warnings=[]))
         LOG.info('event=normalization_started exchange=%s pid=%s input=%s output=%s', mapper_class.family, os.getpid(), source, output)
         writer = Output(output, mapper_class.types, journal)
-        frozen = (journal.runs, dict(merge) if merge else None) if _frozen is None else None
-        process_runs(mapper_class, writer, (recover, start, end, batch_size), report, path, frozen)
+        plan = (journal.runs, dict(merge) if merge else None)
+        initial_warnings = journal.warning_count
+        try:
+            process_runs(mapper_class, writer, (recover, start, end, batch_size), report, path, None if _revision else plan)
+        except OrderedReplayRequired:
+            warnings = (json.loads(v) for v, in scratch.execute('SELECT payload FROM warnings ORDER BY rowid LIMIT ?', (initial_warnings,)))
+            return retry_in_order(mapper_class, output, requested_window, batch_size, result, plan, _revision, warnings)
         fields = {key: report[key] for key in ('status', 'data_quality')}
         if result == 'console':
             journal.dump(sys.stdout, fields, summary=True)
@@ -393,7 +424,26 @@ def replay(mapper_class, source, output, recover=False, start=None, end=None, da
         return dict(fields, raw_records=report['raw_records'], csv_rows=writer.total, output=str(output))
 
 
-def replay_sources(mapper_class, runs, writer, options, report, issues):
+def retry_in_order(mapper_class, output, window, batch_size, result, plan, revision, warnings):
+    # 罕見的跨商品重置須在精確序號生效。在全新目錄以原封段上限重播成功後才替換此次失敗輸出。
+    LOG.warning('event=normalization_retry_ordered output=%s reason=global_mapper_reset', output)
+    with TemporaryDirectory(dir=output.parent) as staging:
+        retry = Path(staging) / 'ordered'
+        recovered = replay(mapper_class, None, retry, *window, batch_size=batch_size, result=result,
+                           _frozen=plan, _revision=revision, _warnings=warnings)
+        previous = Path(staging) / 'incomplete'
+        output.rename(previous)
+        try:
+            retry.rename(output)
+        except OSError:
+            previous.rename(output)
+            raise
+        if result != 'full':
+            recovered['output'] = str(output)
+        return recovered
+
+
+def replay_sources(mapper_class, runs, writer, options, report, issues, workers=None):
     # 同一組重播共享成交索引，完成後釋放磁碟和檔案控制代碼，再開始下一個來源。
     index = writer.root / '.dedup.sqlite'
     try:
@@ -404,7 +454,7 @@ def replay_sources(mapper_class, runs, writer, options, report, issues):
                 mapper.trades = type(mapper.trades)(writer.journal.db)
             try:
                 for root, manifest in runs:
-                    replay_run(root, manifest, mapper, writer, options, report)
+                    replay_run(root, manifest, mapper, writer, options, report, workers)
             finally:
                 issues.update(mapper.issues)
                 writer.close()
@@ -412,15 +462,15 @@ def replay_sources(mapper_class, runs, writer, options, report, issues):
         index.unlink(missing_ok=True)
 
 
-def replay_pair(mapper_class, writer, options, report, issues):
+def replay_pair(mapper_class, writer, options, report, issues, workers=None):
     # 各 run 只讀一次 raw，使用獨立簿、ticker 和成交索引，再合併兩邊的正規化列。
     previous, current = writer.journal.runs()
-    replay_sources(mapper_class, [previous], writer, options, report, issues)
+    replay_sources(mapper_class, [previous], writer, options, report, issues, workers)
     merge = report['run_merge']
     merge.update(previous_rows=writer.total, previous_raw_records=report['raw_records'])
     with TemporaryDirectory(dir=writer.root) as staging:
         incoming = Output(Path(staging), mapper_class.types, writer.journal, incoming=True)
-        replay_sources(mapper_class, [current], incoming, options, report, issues)
+        replay_sources(mapper_class, [current], incoming, options, report, issues, workers)
         merge.update(current_rows=incoming.total, current_raw_records=report['raw_records'] - merge['previous_raw_records'])
         merge_outputs(writer, incoming, merge)
         if writer.total != merge['previous_rows'] + incoming.total - merge['matched_rows']:
@@ -440,7 +490,7 @@ def publish_revisions(mapper, journal, output, options, frozen):
             start,day_end = time_window(None,None,day)
             end = min(day_end,options[2])
             replay(mapper,None,dest,recover=options[0],start=start,end=end,batch_size=options[3],
-                   result='compact',_frozen=frozen)
+                   result='compact',binance_workers=options[4],_frozen=frozen,_revision=True)
             dest.rename(versions / day)
         revisions[day] = f'revisions/{day}'
     return revisions
@@ -452,12 +502,18 @@ def process_runs(mapper_class, writer, options, report, path, frozen):
     journal = writer.journal
     issues = Counter()
     try:
-        if 'run_merge' in report:
-            replay_pair(mapper_class, writer, options, report, issues)
-        else:
-            replay_sources(mapper_class, journal.runs(), writer, options, report, issues)
+        count = report.get('binance_workers', 1)
+        with ExitStack() as stack:
+            workers = None
+            if count > 1:
+                workspace = stack.enter_context(TemporaryDirectory(dir=writer.root))
+                workers = BinanceWorkers(count, workspace)
+            if 'run_merge' in report:
+                replay_pair(mapper_class, writer, options, report, issues, workers)
+            else:
+                replay_sources(mapper_class, journal.runs(), writer, options, report, issues, workers)
         if frozen is not None and journal.revision_days:
-            report['revisions'] = publish_revisions(mapper_class, journal, writer.root, options, frozen)
+            report['revisions'] = publish_revisions(mapper_class, journal, writer.root, (*options, count), frozen)
         report['status'] = 'completed_with_warnings' if journal.warning_count else 'complete'
     except BaseException as exc:
         report.update(status='failed', error=f'{type(exc).__name__}: {exc}')

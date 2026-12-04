@@ -170,7 +170,7 @@ def open_raw(path, receipt):
         raise
 
 
-def open_sealed(root, name, warn=None, recovered=None, run_id=None, receipt=None, rejected=None):
+def open_sealed(root, name, warn=None, recovered=None, run_id=None, receipt=None, rejected=None, *, decoded_archive=False):
     # 封段在開檔前可能被壓縮或搬移，重試涵蓋這兩次合法的位置變更。
     for attempt in range(3):
         try:
@@ -180,7 +180,7 @@ def open_sealed(root, name, warn=None, recovered=None, run_id=None, receipt=None
             if rejected and not isinstance(exc,FileNotFoundError):
                 rejected(str(exc))
             try:
-                return archived_segment(root, name, warn, recovered, run_id, receipt)
+                return archived_segment(root, name, warn, recovered, run_id, receipt, decoded=decoded_archive)
             except FileNotFoundError:
                 if not isinstance(exc, FileNotFoundError) or attempt == 2:
                     raise exc

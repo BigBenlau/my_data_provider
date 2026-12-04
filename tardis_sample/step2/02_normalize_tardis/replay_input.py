@@ -141,8 +141,8 @@ def open_input(root, name, merged, warn=None, recovered=None, run_id=None, recei
     if merged and not name.endswith('.part'):
         try:
             if archive_only:
-                return archived_segment(root,name,warn,recovered,run_id,receipt)
-            return open_sealed(root, name, warn, recovered, run_id, receipt, rejected)
+                return archived_segment(root,name,warn,recovered,run_id,receipt,decoded=True)
+            return open_sealed(root, name, warn, recovered, run_id, receipt, rejected, decoded_archive=True)
         except sqlite3.DatabaseError as exc:
             raise OSError(f'cannot verify source catalog: {exc}') from exc
     path = root / 'raw' / name
@@ -152,9 +152,13 @@ def open_input(root, name, merged, warn=None, recovered=None, run_id=None, recei
 def parse_record(line, require_newline):
     # 逐行解碼讓錯誤的 UTF-8 或 JSON 不會吞掉後面的完整紀錄。
     # 解析後驗證 seq 為合法正整數，供缺口偵測與排序使用。
-    if require_newline and not line.endswith(b'\n'):
-        raise ValueError('incomplete JSONL line')
-    record = json.loads(line)
+    if isinstance(line, dict):
+        # 歸檔端已用同一行的原始位元組驗證換行與摘要，直接沿用剛解碼的封裝。
+        record = line
+    else:
+        if require_newline and not line.endswith(b'\n'):
+            raise ValueError('incomplete JSONL line')
+        record = json.loads(line)
     if not isinstance(record, dict) or type(record.get('seq')) is not int or not 0 < record['seq'] <= 2**63-1:
         raise ValueError('missing or invalid seq')
     return record
