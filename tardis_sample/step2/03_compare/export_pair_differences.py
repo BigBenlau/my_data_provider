@@ -96,7 +96,7 @@ def inputs_and_window(args, cache, report):
     spans = scope.intervals(series,start,end) if series in scope.spans or scope.basis=='configured' else [(scope.start,scope.end)]
     if not spans and args.sample is None:
         raise ValueError('no configured interval for this series and window')
-    refs = compare.References(ref,cache,compare.read_csv,compare.SCHEMAS)
+    refs = compare.References(ref,cache,compare.read_rows,compare.SCHEMAS,time_fields=(2,3))
     paths, missing = refs.selection(key,spans)
     inputs = dict(ours=own.get(key),tardis=paths)
     if args.sample is None and not all(inputs.values()):

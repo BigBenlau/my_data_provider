@@ -7,23 +7,29 @@
 1. **輸入層級。** 以 server 的 `tardis_sample/step2/` 為工作目錄。`--ours` 指向 02 **單家交易所的輸出根**，其下才是市場目錄。例如檔案在 `.../binance/binance/book_ticker/日期_BTCUSDT.csv` 時，根是第一層 `.../binance`。`--tardis` 指向參考資料共同根，使用專案的 `tardis_sample/download_csv.py` 下載時為 `../datasets`。若缺參考檔，查下載腳本的 `FROM_DATE`、排他的 `TO_DATE`、商品、類型與下載執行結果。[下載腳本](../../download_csv.py)
 2. **相同基準。** 用 `(市場, channel, UTC 日期, symbol)` 對檔，按事件時間取 `[start, end)`。兩側可分別使用 `.csv`、`.csv.gz`，並核對表頭與欄位順序。同一側同一鍵有兩份檔案會報錯。保存兩側輸入路徑、程式版本及 UTC 窗口，每次比對指定新的結果目錄。
 3. **列全範圍。** 按當次採集設定及參考下載清單列出應有的市場／商品／channel，再核對報告。新版從 02 報告的當次設定建立每個市場、商品及目標表的生效時窗，兩側均缺也列為 `missing_both`。檢查 `assessment`、`local_evidence`、`native_channels` 與兩側的 `exists`、`rows`。舊資料無設定時會標示 `observed_instruments_only`，只能列出觀測過的商品。`75d910ba` 的 03 只遍歷本地檔案，解讀舊報告須補做這項檢查。
-4. **五家的全部 channel。** 以五個單家輸入各跑一次，03 會自動遍歷該家現貨及期貨的支援類型。若並行，每家各用一個程序與輸出目錄。每項結果從該家的 `comparison.json` 讀取，先確認實際 `results` 範圍與窗口。
+4. **五家的全部 channel。** 以五個單家輸入各跑一次，03 會自動遍歷該家現貨及期貨的支援類型。每家使用獨立輸出目錄。CLI 預設 4 個 worker，可用 `--jobs` 調整同時處理的市場、商品、channel、UTC 事件日組合數。每項結果從該家的 `comparison.json` 讀取，先確認實際 `results` 範圍與窗口。
+5. **book_ticker 記憶體。** `--book-ticker-max-keys` 預設為 1000000，按每個 worker 的本地與參考兩側相異事件鍵數相加。到達額度會把累計的次數分批寫入該組專用的暫存 SQLite。同時增加額度與 worker 數會增加總記憶體需求。日誌 `event=book_ticker_timing` 的 `load_seconds` 包含讀檔、計數與讀取期間的分批寫入，`summary_seconds` 包含最後彙總，`spilled=True` 表示該組使用了磁碟暫存。
 
-例如比較五家同一天的全部 channel，可在 server 的 `step2/` 執行下例。`OURS_ROOT` 為 02 該次批次中五家的共同父目錄，`REPORT_ROOT` 為這次 03 結果父目錄。`START_UTC`、`END_UTC` 分別設為當日及次日的 UTC 午夜（含 `Z`）。以下逐家執行，失敗時保留已完成報告。
+在 server 的 `step2/` 直接執行下例，預設使用批次 `run002+1126`、Binance、2026-11-28 UTC 整日及 `../datasets`。這些值集中在比對程式檔頭。[每日設定](03_compare_tardis.py)
+
+```bash
+python3 03_compare/03_compare_tardis.py
+```
+
+換日期或交易所時用 `--date`、`--exchange` 覆寫。程式從批次的 `daily/<日期>/<交易所>` 與 `sample-<日期>-*/<交易所>` 查找具有 02 報告的目錄。設定的 `PREFERRED_SAMPLE` 屬於該日時優先使用，其餘日期選取唯一符合的目錄。有多份可用 `--ours` 指定。每次執行的報告位於 `03_compare/output/<批次>/<起始事件日>/<交易所>/<UTC 啟動時間>/comparison.json`。指定 `--output` 可使用自己的新目錄。
+
+比較五家同一天的全部 channel 時可逐家執行。
 
 ```bash
 (
-  set -eu
+  set -e
   for ex in binance bybit okx coinbase upbit; do
-    python3 03_compare/03_compare_tardis.py \
-      --require-normalization-report --ours "${OURS_ROOT:?請先設定 02 批次目錄}/$ex" --tardis ../datasets \
-      --start "${START_UTC:?請先設定起點}" --end "${END_UTC:?請先設定終點}" \
-      --output "${REPORT_ROOT:?請先設定本次 03 報告目錄}/$ex"
+    python3 03_compare/03_compare_tardis.py --exchange "$ex" --date 2026-11-28
   done
 )
 ```
 
-03 接受狀態為 `complete` 或 `completed_with_warnings` 的 02 批次。排程命令要求正式報告，單獨比較歷史 CSV 時可省略這個選項。核對 `comparison.json.upstream` 中的警告數、原因、缺失序號筆數、重播區間及各 run 的提交上限。逐列的 `exchange` 或 `symbol` 和檔案身分不符時，該組會產生 `invalid_input`、來源側、路徑、行號與期望／實際值。市場彙總的 `invalid_pairs` 列出被排除的組數。相鄰檔的事件日仍可與檔名日期不同。[報告與身分核對](03_compare_tardis.py)
+自動選取輸入時，03 要求狀態為 `complete` 或 `completed_with_warnings` 的 02 報告。指定 `--ours` 時也可加 `--require-normalization-report` 要求正式報告，單獨比較歷史 CSV 時可省略這個選項。核對 `comparison.json.upstream` 中的警告數、原因、缺失序號筆數、重播區間及各 run 的提交上限。逐列的 `exchange` 或 `symbol` 和檔案身分不符時，該組會產生 `invalid_input`、來源側、路徑、行號與期望／實際值。市場彙總的 `invalid_pairs` 列出被排除的組數。相鄰檔的事件日仍可與檔名日期不同。[報告與身分核對](03_compare_tardis.py)
 
 ## 每次報告的統計口徑
 
@@ -39,7 +45,7 @@
 
 ## 跨 UTC 日對帳
 
-03 與單商品差異匯出都按列內的 `timestamp` 取左閉右開事件窗。參考檔按名義接收日尋找，額外核對前後 120 秒涉及的日期；缺檔以 `missing_reference_receive_dates` 標示。每個相關商品的既有參考檔初次會串流建立日期索引，之後按檔案版本重用，同一檔中晚數日才收到的事件也會回到原事件日。主對帳預設快取在輸出父目錄 `.tardis-event-days.sqlite`，兩個工具都能用 `--reference-index` 指定共用位置。
+03 與單商品差異匯出都按列內的 `timestamp` 取左閉右開事件窗。參考檔按名義接收日尋找，額外核對前後 120 秒涉及的日期；缺檔以 `missing_reference_receive_dates` 標示。每個相關商品的既有參考檔初次會串流建立日期索引，之後按檔案版本重用，同一檔中晚數日才收到的事件也會回到原事件日。主對帳自動建立輸出時，各次執行共用 `REPORT_ROOT/.tardis-event-days.sqlite`。明確指定 `--output` 時，索引預設位於該目錄的父目錄。兩個工具都能用 `--reference-index` 指定共用位置。
 
 02 已發布的舊日修訂會在 03 的新輸出中另行比對。只有參考端收到延遲列、而舊日的本地結果不在本次輸入時，可用 `--local-history` 指定舊日 02 輸出根或其按日排列的父目錄。報告的 `needs_local_history` 表示該日等待可覆蓋的本地版本。若新 run 只含舊日遲到資料，`needs_combined_replay` 會列出新舊來源，須將兩個原始 run 交給 02 重播後再比對。日內版本用 `compared_to_cutoff` 列出本版的截止時刻。`coverage_by_market_type` 列出實際匹配數、參考分母及覆蓋未定項數；來源使用接收時鐘時，對照報告中的回退計數及 BBO 狀態覆蓋。
 

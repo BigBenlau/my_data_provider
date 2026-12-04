@@ -1,7 +1,9 @@
 """依事件時間選擇本地及參考輸入，保留每個 UTC 日兩側來源的覆蓋證據。"""
 from collections import Counter, defaultdict
 from contextlib import closing
+from functools import cache
 import json
+from operator import itemgetter
 from pathlib import Path
 import sqlite3
 
@@ -173,9 +175,10 @@ def signature(path):
 
 
 class References:
-    def __init__(self, files, cache, read_csv, schemas):
+    def __init__(self, files, cache, read_csv, schemas, *, time_fields=('timestamp', 'local_timestamp')):
         # 快取每個已掃描檔案實際含有的事件日，之後能發現延遲數天才出現的列。
         self.files, self.cache, self.read_csv, self.schemas = files,cache,read_csv,schemas
+        self.time_values = itemgetter(*time_fields)
         self.by_series = defaultdict(list)
         for (m,t,d,s),path in files.items():
             self.by_series[m,t,s].append((d,path))
@@ -201,6 +204,12 @@ class References:
                 self.unknown_event_days[path] = True
             return summary
         summary = {}
+
+        @cache
+        def day_name(number):
+            # 同一檔內的每個 UTC 日只轉一次字串，跨日事件及遲到接收日各自分組。
+            return utc(number * DAY_US)
+
         def record_error(detail, row):
             # 錯誤身分列只用時間歸屬受影響日期；連日期也無法辨認時隔離該商品的同類型資料。
             self.invalid.setdefault(path,dict(detail,side='tardis'))
@@ -209,13 +218,15 @@ class References:
                 summary.setdefault(day,{})
             except (ValueError,TypeError,OSError,OverflowError):
                 self.unknown_event_days[path] = True
+        # 表頭與身分由讀取器核對，事件日索引只取兩個時間欄。
         for item in self.read_csv(path,self.schemas[target],invalid=record_error):
-            stamp, local = int(item['timestamp']), int(item['local_timestamp'])
+            stamp, local = self.time_values(item)
+            stamp, local = int(stamp), int(local)
             day = stamp//DAY_US
-            key = utc(day*DAY_US)
+            key = day_name(day)
             receipts = summary.setdefault(key,{})
             if local-stamp>=MARGIN_US and (local//DAY_US==day or local>=(day+1)*DAY_US+MARGIN_US):
-                received_day = utc(local)
+                received_day = day_name(local // DAY_US)
                 a,b,t = receipts.get(received_day,(local,local,stamp))
                 receipts[received_day] = [min(a,local),max(b,local),min(t,stamp)]
         if signature(path) != sig:
