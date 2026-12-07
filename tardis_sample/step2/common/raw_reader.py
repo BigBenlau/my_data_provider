@@ -64,6 +64,10 @@ def read_records(run,recover=False,warnings=None):
 def read_merged_records(run, recover=False, warnings=None):
     # 第三版以提交偏移識別有效尾端；不把未提交的完整 JSON 行誤當正式資料。
     expected = 1; root = Path(run); committed = None
+    manifest = json.loads((root/'manifest.json').read_bytes())
+    if manifest.get('continuous'):
+        yield from continuous_records(root,manifest)
+        return
     if recover and (root / '_state' / 'merge.sqlite').exists():
         import sqlite3
         db = sqlite3.connect(f'file:{root / "_state" / "merge.sqlite"}?mode=ro', uri=True)
@@ -84,6 +88,53 @@ def read_merged_records(run, recover=False, warnings=None):
                 expected += 1; yield record
 
 
+def continuous_snapshot(root, manifest, day, through_us):
+    # 唯讀固定入口只認已發布的時間與序號，不從仍在寫入的工作庫推估重播範圍。
+    from .channel_archive import archive_db, read_catalog
+    from datetime import datetime, timezone
+    from .source_coverage import DAY_US, MARGIN_US
+    if day and through_us is None:
+        through_us = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp()*1e6) + DAY_US + MARGIN_US
+    with read_catalog(archive_db(root),manifest['run_id']) as db:
+        if through_us is not None:
+            proof = db.execute('SELECT seq,through_us FROM verified WHERE through_us>=? ORDER BY through_us,seq LIMIT 1',
+                               (through_us,)).fetchone()
+        else:
+            proof = db.execute('SELECT seq,through_us FROM verified ORDER BY seq DESC LIMIT 1').fetchone()
+        if not proof:
+            raise ValueError('requested receive margin still has unmerged worker input; retry after buffered merge')
+        seq,boundary = proof
+        if seq and not db.execute('SELECT 1 FROM sources WHERE last=? AND cleaned=1',(seq,)).fetchone():
+            raise ValueError(f'{root}: verified watermark exceeds archive catalog')
+    manifest.update(sealed_through_seq=seq,verified_receive_through_us=boundary,
+                    requested_receive_through_us=through_us if through_us is not None else boundary)
+
+
+def continuous_records(root, manifest, end=None):
+    # 所有直接讀取原文的工具和 02 一樣，忽略暫存段並還原歷史引用。
+    from .channel_archive import archive_db, read_catalog
+    from .legacy_archive import continuous_segment
+    continuous_snapshot(root,manifest,None,None)
+    high = manifest['sealed_through_seq']
+    if end is not None:
+        high = min(end,high)
+    expected = 1
+    while expected<=high:
+        with read_catalog(archive_db(root),manifest['run_id']) as db:
+            part = db.execute('SELECT name,first,last,digest FROM sources WHERE first=? AND last<=?',(expected,high)).fetchone()
+        if not part:
+            raise ValueError(f'{root}: missing verified source at {expected}')
+        with continuous_segment(root,manifest,part[0],part[1:]) as records:
+            for row in records:
+                record = row if isinstance(row,dict) else json.loads(row)
+                if record['seq']!=expected:
+                    raise ValueError(f'{root}: continuous sequence mismatch at {expected}')
+                expected += 1
+                yield record
+        if expected!=part[2]+1:
+            raise ValueError(f'{root}: truncated source at {expected}')
+
+
 def read_runs(source, recover=False, warnings=None, live_day=None, *, through_us=None):
     # 全批次需停止採集；指定日期的主管批次可從已封存範圍唯讀重播。
     source=Path(source); warnings=warnings if warnings is not None else []
@@ -93,7 +144,11 @@ def read_runs(source, recover=False, warnings=None, live_day=None, *, through_us
         manifest=json.loads((root/'manifest.json').read_text())
         if manifest.get('schema_version') not in (2, 3) and manifest.get('raw_schema_version')!=1:
             raise ValueError(f'unsupported raw schema: {root}')
-        if manifest['status'] == 'running' and (live_day or through_us) and manifest.get('schema_version') == 3:
+        if manifest.get('archive_id'):
+            raise ValueError(f'{root}: capture cohort, select output/raw/merged/{manifest["config"]["family"]}')
+        if manifest.get('continuous'):
+            continuous_snapshot(root,manifest,live_day,through_us)
+        elif manifest['status'] == 'running' and (live_day or through_us) and manifest.get('schema_version') == 3:
             # 每日重播固定已封存序號，不取得採集鎖，也不開啟尚在寫入的尾段。
             from . import utc
             fixed = manifest.get('capture_mode') == 'sealed_workers'
@@ -120,6 +175,10 @@ def check_count(root, manifest, count, recover, warnings):
 def snapshot_records(root, end):
     # 從第一筆預熱狀態，固定末端可讓長時間重播忽略後續新增的封段。
     expected = 1
+    manifest = json.loads((root/'manifest.json').read_bytes())
+    if manifest.get('continuous'):
+        yield from continuous_records(root,manifest,end)
+        return
     for name, first, last in catalog_entries(root.resolve(), 0, None, limit=end):
         if first != expected:
             raise ValueError('sealed snapshot sequence mismatch')

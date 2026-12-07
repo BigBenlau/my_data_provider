@@ -18,7 +18,6 @@ CREATE TABLE IF NOT EXISTS protected_seq(seq INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS handovers(feed INTEGER,started REAL,ended REAL,token TEXT,PRIMARY KEY(token,feed));
 CREATE INDEX IF NOT EXISTS handover_range ON handovers(feed,started,ended);
 CREATE INDEX IF NOT EXISTS gap_range ON gaps(feed,start_u,end_u) WHERE resolved<>1;
-CREATE TABLE IF NOT EXISTS cold_gap_retry(gap INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS dirty_gaps(gap INTEGER PRIMARY KEY);
 CREATE TRIGGER IF NOT EXISTS new_gap AFTER INSERT ON gaps BEGIN
  INSERT OR IGNORE INTO dirty_gaps VALUES(new.rowid); END;

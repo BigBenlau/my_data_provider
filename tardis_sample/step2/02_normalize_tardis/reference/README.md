@@ -1,5 +1,21 @@
 # Tardis 原碼核對紀錄
 
+## 2026-12-07 固定歸檔入口與跨批重播
+
+重新核對 GitHub commit `4e98c599026c2b40c36dbee9679fe03d830dddef` 的九份原碼，內容與本地檔逐位元組相同。Binance 成交使用 T、t、m 及 p/q，接收時間另列。一檔以 E 為事件時間，缺 E 時回退至接收時間。歸檔去重只在 Binance trade 比較時排除 data.E。五家沿用各自快照、增量接合、最佳價量觸發與 ticker 合併規則。固定入口先凍結已驗證的正式序號，跨採集批次不額外重設 mapper。接收日期分檔與 CSV 事件日期獨立。[輸入驗證](../replay_input.py) · [原文引用](../../common/legacy_archive.py) · [報告及映射](../normalization.py) · [Binance](../mappers/binance.py)
+
+| 原檔 | SHA-256 |
+|---|---|
+| [binance.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/binance.ts) | `819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e` |
+| [bybit.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/bybit.ts) | `1c2f4d1aace0bc22b4d5203031eb59c1d159596b269bbcf3eedc87ca0fa7617f` |
+| [okex.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/okex.ts) | `89cca5ab9fb87fed5238a83fe0f7777678c26e424969813a6204a1ffbc6432d0` |
+| [coinbase.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/coinbase.ts) | `a1ca942e3e1a50279f11221d931e14d412c234e3fc5c5b45d61698b790142edf` |
+| [upbit.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/upbit.ts) | `42e41efa1a6a426d0974c5205d669d1b6a3f52f0f693e9bc89dc62424c2212ac` |
+| [mapper.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/computable/booksnapshot.ts) | `f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/orderbook.ts) | `960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576` |
+| [handy.ts](https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/handy.ts) | `17c69e74ccdd15dc95495cab0c3dc50fa74b80c51837d84ada2017aadf855d4a` |
+
 ## 2026-12-04 Binance 一檔與多程序重播
 
 本次從 GitHub 解析 master 為 `4e98c599026c2b40c36dbee9679fe03d830dddef`，重新下載下列四個原檔並核對 SHA-256 與本地參考檔。

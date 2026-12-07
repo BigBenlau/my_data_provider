@@ -1,49 +1,18 @@
 """固定 A/B 獨立收集；短分段在兩個 worker 之外做跨副本合併。"""
 import asyncio
 from copy import deepcopy
-from contextlib import contextmanager
-import fcntl
 import json
 from pathlib import Path
 import signal
 import time
 
 from common import LOG
-from .leadership import read, publish
+from .state import exclusive, initialize_run, read, publish
 from .network.capture_probe import apply_order
-from .redundancy import group_config, identity
-from .supervisor import new_run_id
+from .redundancy import group_config
 from .worker import Worker
 from ..storage.segments.worker import resume_watermark, seal_worker
 from ..storage.archive.channels import directory
-
-
-@contextmanager
-def exclusive(path, wait=False, shared=False):
-    # 單次角色互斥只保護該角色，收數、讀檔及合併使用不同的鎖。
-    with path.open('a') as lock:
-        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        fcntl.flock(lock, mode | (0 if wait else fcntl.LOCK_NB))
-        yield
-
-
-def initialize_run(root, config, image):
-    # 兩個固定席位共用同一份設定與 run ID，啟動競爭不會覆寫 manifest。
-    directory(root/'_state')
-    expected = identity(config,image)
-    with exclusive(root/'_state'/'capture-init.lock',wait=True):
-        path = root/'manifest.json'
-        if path.exists():
-            value = json.loads(path.read_text())
-            if value.get('capture_mode') != 'sealed_workers' or value.get('identity') != expected:
-                raise ValueError('incompatible capture run; select a new output directory')
-            if value['status'] != 'running':
-                raise ValueError('capture run finalized; select a new output directory')
-        else:
-            publish(path,dict(schema_version=3,archive_layout_version=1,capture_mode='sealed_workers',
-                              dedup_rule_version=2,run_id=new_run_id(),started_us=time.time_ns()//1000,
-                              config=config,identity=expected,status='running',outputs=['raw_jsonl']))
-        publish(root/'_state'/'config.json',config)
 
 
 class Capture(Worker):
@@ -117,14 +86,16 @@ class Capture(Worker):
 async def capture(args):
     # 每個席位可獨立重新啟動；同時啟動兩個同名席位會在寫入前拒絕。
     root = Path(args.output).resolve()
+    if read(root/'manifest.json').get('continuous'):
+        raise ValueError('capture requires a worker directory, not the continuous archive')
     config = group_config(args.exchange,args.config)
     directory(root/'_state')
     folder = root/'workers'/args.slot
     directory(folder)
     with exclusive(root/'.collector.lock',shared=True), exclusive(folder/'capture.lock'):
-        initialize_run(root,config,args.image)
+        initialize_run(root,config)
         with exclusive(root/'_state'/'capture-init.lock',wait=True):
-            worker = Capture(root,config,args.slot,args.image)
+            worker = Capture(root,config,args.slot)
         worker.folder, worker.seal_lock = folder, asyncio.Lock()
         worker.run_id = json.loads((root/'manifest.json').read_bytes())['run_id']
         try:
@@ -137,12 +108,9 @@ async def capture(args):
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT,signal.SIGTERM):
             loop.add_signal_handler(sig,worker.stop.set)
-        timer = loop.call_later(args.duration,worker.stop.set) if args.duration else None
         try:
             await worker.execute()
         finally:
-            if timer:
-                timer.cancel()
             for sig in (signal.SIGINT,signal.SIGTERM):
                 loop.remove_signal_handler(sig)
     return 0

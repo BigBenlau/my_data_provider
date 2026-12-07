@@ -1,13 +1,14 @@
 """副本協議工具：批次拆分與原生事件識別；不建立價位狀態。"""
 import hashlib
 import json
+from datetime import datetime
 from decimal import Decimal
 from common.protocol import decode
 from ..network.transport import adapter
 from ...storage.raw import json_text
 
 
-RULE_VERSION = 2
+RULE_VERSION = 3
 
 
 def native_text(value):
@@ -40,6 +41,29 @@ def native_hash(value):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def trade_clock(record, value):
+    # 缺乏可信成交時鐘時仍按原生 ID 正常歸檔，不因診斷欄位拒絕整批。
+    try:
+        return native_clock(record,value)
+    except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
+        return None
+
+
+def native_clock(record, value):
+    # 遲到告警只採用真正的成交時鐘，排除重連快照及 Coinbase 的歷史 last_match。
+    channel = record['channel']
+    if record['exchange'] in ('binance','binance-futures') and channel=='trade':
+        return value['t'],int(value['T'])*(1 if record.get('time_unit')=='us' else 1000)
+    if channel=='publicTrade':
+        return value['i'],int(value['T'])*1000
+    if channel in ('trades','trades-all') and 'tradeId' in value:
+        return value['tradeId'],int(value['ts'])*1000
+    if channel=='matches' and value.get('type')=='match':
+        return value['trade_id'],int(datetime.fromisoformat(value['time'].replace('Z','+00:00')).timestamp()*1e6)
+    if record['exchange']=='upbit' and channel=='trade' and value.get('stream_type')!='SNAPSHOT' and value.get('trade_timestamp'):
+        return value['sequential_id'],int(value['trade_timestamp'])*1000
+
+
 def atoms(record):
     # 只讓真實行情進入正式輸出；控制訊息由 worker 日誌處理。
     # 將一份接收封裝拆為可比較的原生事件，附上來源身分、摘要及可用的序號資訊。
@@ -68,13 +92,17 @@ def atoms(record):
         if split:
             item.update(raw=json_text(native), encoding='utf8',
                         batch_split_version=1, batch_index=index, batch_size=len(values))
-        result.append(dict(record=item, ident=native_hash(ident), digest=native_hash(native),
-                           strong=strong, marker=marker, snapshot=snapshot, variant=variant_signature(record, native)))
+        variant = variant_signature(record, native)
+        trade = market in ('binance', 'binance-futures') and channel == 'trade'
+        digest = variant['digest'] if trade else native_hash(native)
+        result.append(dict(record=item, ident=native_hash(ident), digest=digest, strong=strong,
+                           marker=marker, snapshot=snapshot, variant=None if trade else variant,
+                           trade_clock=trade_clock(record,value) if not snapshot else None))
     return result
 
 
 def variant_signature(record, native):
-    # 差異分類只作診斷；不改原文、去重鍵或嚴格交接條件。
+    # 僅 Binance trade 使用去除 E 的摘要去重；其他頻道仍只用來分類差異。
     # 依市場與頻道挑出變體的比較欄位，以辨識內容相同但發布時間有異的訊息。
     market, channel = record['exchange'], record['channel']
     rule = adapter(market).variant_fields.get((market, channel))

@@ -1,25 +1,27 @@
 # 02 離線重播與 Tardis 正規化
 
-輸入是 01 的交易所批次根目錄，內有 `manifest.json` 和 JSONL 分段。整批重播使用已停止並排空的批次。指定 `--date` 或 `--end-us` 時可讀取仍在採集且達到封段水位的 v3 批次。選擇該家的 mapper 後，02 依提交順序重播、重建訂單簿與行情狀態，按事件時間的 UTC 日期寫出 Tardis CSV。可直接從 JSONL 開始，略過原生 channel CSV 匯出。[Step2 總覽](../README.md) · [01 採集](../01_collector/README.md)
+日常輸入為 `01_collector/output/raw/merged/<交易所>/`。每個交易所只讀一條跨批次的正式 `seq`，A/B 交接不重設訂單簿與 ticker。從 `archive/catalog.sqlite` 凍結已驗證的序號和接收時間水位，排除未驗證的 raw、worker 及 spool。運行中省略時窗即可重播當下已驗證的前綴。選擇 `--date` 或 `--end-us` 時，確認完成右界後 120 秒的輸入。會重播前置歷史以暖機，來源統計在事件窗前後各加 120 秒，CSV 以 UTC 事件時間分日。[Step2 總覽](../README.md) · [01 採集](../01_collector/README.md)
 
-可攜的 channel 歸檔會在建立輸出前核實 `manifest.run_id`。若熱盤分卷或目錄不可讀，02 查找已綁定的同 run 冷盤，按成員收據與摘要驗證。成功回讀和確實缺序分別記錄。只有歷史 raw 的輸入會標記 `archive_identity=unverified_raw`。Binance 成交以市場、商品及 ID 對應事件時間、方向、價、量。完全相同的版本只輸出一次，衝突版本各留一列，`trade_id_conflict` 列出兩側 run、seq、值與差異欄位。兩個交接 run 也採用此規則。[歸檔身分](../common/channel_archive.py) · [成交版本](mappers/binance.py)
+首次從舊版升級的 `manifest.predecessor` 指向原批次。02 會核對原身分、成員範圍與摘要，依 `archive_ref` 和必要的 `raw_patch` 還原最早原文。保留被引用的舊批次相對位置。固定入口已包括舊前綴及兩側重疊，不再另傳 `--previous-input`。此參數仍適用於兩個獨立的舊版 run。
+
+可攜的每日或逐頻道歸檔會在建立輸出前核實 `manifest.run_id`。歷史雙盤批次若主盤分卷或目錄不可讀，02 查找已綁定的同 run 冷盤，按成員收據與摘要驗證。成功回讀和確實缺序分別記錄。只有歷史 raw 的輸入會標記 `archive_identity=unverified_raw`。Binance 成交以市場、商品及 ID 對應事件時間、方向、價、量。完全相同的版本只輸出一次，衝突版本各留一列，`trade_id_conflict` 列出兩側 run、seq、值與差異欄位。兩個交接 run 也採用此規則。[歸檔身分](../common/channel_archive.py) · [成交版本](mappers/binance.py)
 
 ## 執行正規化
 
-同一個 `--input` 入口支援歷史 raw、schema v3 混合封段、新的市場／原生 channel 歸檔及兩者共存的轉存中批次。指定交易所 run 根目錄。對新歸檔，02 使用 `archive/catalog.sqlite` 找到已確認的 gzip 成員，核對壓縮摘要，逐行歸併回全 run 的原始 `seq`。UTC 接收日決定 01 的儲存位置，Tardis 事件時間決定 02 的 CSV 日期。單個成員缺失或損壞時，報告會記錄具體歸檔路徑及缺少的序號區間，其他可讀資料繼續重播。固定 A/B 仍運行時，`--date` 需要兩席的已合併邊界都達到目標日末加 120 秒。整批重播可使用已收尾的 `manifest.json` 及完整 `archive/` 備份。[輸入讀取](replay_input.py) · [分卷重播](../common/channel_archive.py)
+同一個 `--input` 入口支援歷史 raw、schema v3 混合封段、歷史逐市場／頻道歸檔及新版每日混合 JSONL.gz，也支援轉存中的批次。指定交易所 run 根目錄。對新歸檔，02 使用 `archive/catalog.sqlite` 找到已確認的 gzip 成員，核對壓縮摘要，逐行歸併回全 run 的原始 `seq`。UTC 接收日決定 01 的儲存位置，Tardis 事件時間決定 02 的 CSV 日期。單個成員缺失或損壞時，報告會記錄具體歸檔路徑及缺少的序號區間，其他可讀資料繼續重播。固定 A/B 仍運行時，`--date` 需要兩席的已合併邊界都達到目標日末加 120 秒。整批重播可使用已收尾的 `manifest.json` 及完整 `archive/` 備份。[輸入讀取](replay_input.py) · [分卷重播](../common/channel_archive.py)
 
-從 Git 專案根目錄開啟 Bash，將 `RUN_ID` 和 `DATA_ROOT` 設為要處理的 01 批次。以下用主機 Python 單獨處理 Bybit。[Python 依賴](../requirements.txt)
+從 Git 專案根目錄開啟 Bash，設定固定歸檔入口。以下用主機 Python 單獨處理 Bybit。[Python 依賴](../requirements.txt)
 
 ```bash
 cd tardis_sample/step2
-export RUN_ID=run-001
+export RUN_ID=merged
 export DATA_ROOT="$PWD/01_collector/output/raw/$RUN_ID"
 EXCHANGE=bybit
 python3 02_normalize_tardis/02_normalize_tardis.py --exchange "$EXCHANGE" \
   --input "$DATA_ROOT/$EXCHANGE" --output "$PWD/02_normalize_tardis/output/$RUN_ID/$EXCHANGE"
 ```
 
-每家交易所的輸出目錄須尚未存在。同一份原文要再跑一次，請另選輸出目錄。若 01 啟用了冷盤，主機的 `COLD_ROOT` 須指向同一顆磁碟的掛載路徑，`--input` 仍指向熱盤的批次。[跨盤重播](../01_collector/deploy/DOCKER_DEPLOYMENT.md#選用第二顆本機磁碟)
+每家交易所的輸出目錄須尚未存在。同一份原文要再跑一次，請另選輸出目錄。讀取有副盤的歷史批次時，`COLD_ROOT` 可指向該批既有的備份掛載。[歷史歸檔讀取](../common/channel_archive.py)
 
 ### 多家並行與時間窗
 
@@ -35,7 +37,7 @@ python3 02_normalize_tardis/02_normalize_tardis.py \
 
 五家一起執行時可同時指定 `--jobs 5 --binance-workers 4`。`--jobs` 控制並行交易所數，`--binance-workers` 控制 Binance 額外的商品處理程序數。運行中的 01 合併器應繼續使用該 run 啟動時的程式或容器映像，升級後的 02 可從獨立 checkout 讀取原 run。
 
-從 `tardis_sample/step2` 執行下例，每家只重播一次。程式讀取 `$DATA_ROOT/<交易所>`，各自寫入 `$OUT_ROOT/<交易所>`。省略時間參數會重播所有已停止批次的資料。
+從 `tardis_sample/step2` 執行下例，每家只重播一次。程式讀取 `$DATA_ROOT/<交易所>`，各自寫入 `$OUT_ROOT/<交易所>`。省略時間參數會重播固定入口的全部已驗證資料，或指定的已停止舊批次。
 
 ```bash
 OUT_ROOT="$PWD/02_normalize_tardis/output/${RUN_ID}-full"
@@ -57,7 +59,7 @@ python3 02_normalize_tardis/02_normalize_tardis.py \
 
 ### 升級交接後合併兩個 run
 
-將已停止的舊 run 傳給 `--previous-input`，接手的新 run 傳給 `--input`。兩者皆指向含 `manifest.json` 的交易所目錄。兩個 run 各讀一次 raw，各用自己的快照、ticker 狀態和成交索引。採集已停止時，省略時間參數即可處理全部歷史，也可選用 `--start-us`／`--end-us` 限定輸出。新 supervisor 仍在採集時，使用 `--date` 選擇已結束的 UTC 事件日，讀取啟動重播時已封存的分段。
+將已停止的舊 run 傳給 `--previous-input`，接手的新 run 傳給 `--input`。兩者皆指向含 `manifest.json` 的交易所目錄。兩個 run 各讀一次 raw，各用自己的快照、ticker 狀態和成交索引。採集已停止時，省略時間參數即可處理全部歷史，也可選用 `--start-us`／`--end-us` 限定輸出。接手的 A/B 批次仍在採集時，使用 `--date` 選擇已結束的 UTC 事件日，讀取啟動重播時已封存的分段。
 
 02 依交易所、市場、商品、表格和 UTC 日合併 CSV。事件時間相同時，逐欄比較正規化結果，僅略過 `local_timestamp` 的差異。相同列跨 run 一對一配對，保留舊列原有的接收時間。例如舊 run 有兩筆相同清算、新 run 有三筆，合併後有三筆。任一側獨有的列、同時間不同成交 ID、不同價量或不同 ticker 狀態都保留。對以本機接收時間代替事件時間的行情，兩邊映射出的 `timestamp` 若不同，兩列都會保留。
 
@@ -65,35 +67,24 @@ python3 02_normalize_tardis/02_normalize_tardis.py \
 
 `normalization_report.json` 的 `run_merge` 記錄兩個來源路徑和各自讀入的 raw 筆數。`previous_rows`、`current_rows` 是各自正規化後的列數，`matched_rows` 是配對省下的列數，`output_rows = previous_rows + current_rows - matched_rows`。來源缺段與損壞紀錄另見 `recovery_warnings`。
 
-以下為五家 server 升級後的指令。在已更新 02 的專案根目錄用 Bash 執行。交接時保存的 `<交易所>.old-supervisor` 含舊容器 ID，可從該容器的 `/data` bind mount 取得舊資料位置。若舊容器已移除，直接將五個舊 run 的實際目錄依相同次序填入 `old_dirs`。
+從 Step2 目錄執行，將 `PREVIOUS` 和 `CURRENT` 指向兩批的共同父目錄。以下處理五家，各自保留完整的來源與重疊範圍。
 
 ```bash
-(
-  set -eu
-  stage="$PWD/tardis_sample/step2"
-  id=20261126T185011Z-56fefbff
-  day=2026-11-26
-  new="$stage/01_collector/output/raw/$id"
-  exchanges=(binance bybit okx coinbase upbit)
-  old_dirs=()
-  for ex in "${exchanges[@]}"; do
-    container=$(cat "$new/$ex.old-supervisor")
-    old=$(docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/data") (eq .Type "bind")}}{{.Source}}{{end}}{{end}}' "$container")
-    test -n "$old" && test -f "$old/manifest.json" || { echo "找不到 $ex 舊 run 的 manifest" >&2; exit 1; }
-    old_dirs+=("$old")
-  done
-  python3 "$stage/02_normalize_tardis/02_normalize_tardis.py" \
-    --exchange "${exchanges[@]}" --previous-input "${old_dirs[@]}" --input "$new" \
-    --date "$day" --jobs 2 --output "$stage/02_normalize_tardis/output/handover-$id/$day"
-)
+PREVIOUS="$PWD/01_collector/output/raw/<前批>"
+CURRENT="$PWD/01_collector/output/raw/<後批>"
+DEST="$PWD/02_normalize_tardis/output/<新輸出目錄>"
+for ex in binance bybit okx coinbase upbit; do
+  python3 02_normalize_tardis/02_normalize_tardis.py --exchange "$ex" \
+    --previous-input "$PREVIOUS/$ex" --input "$CURRENT/$ex" --output "$DEST/$ex" || break
+done
 ```
 
 ### 採集期間處理前一天
 
-在 `tardis_sample/step2` 下執行。將 `RUN_ID` 換成實際批次並選擇交易所。下例會寫出前一個 **UTC 事件日** 的 Tardis CSV。
+在 `tardis_sample/step2` 下執行。選擇交易所即可。下例會寫出前一個 **UTC 事件日** 的 Tardis CSV。
 
 ```bash
-RUN_ID=run-001
+RUN_ID=merged
 EXCHANGE=binance
 DAY=$(python3 -c 'from datetime import datetime, timedelta, timezone; print(datetime.now(timezone.utc).date() - timedelta(days=1))')
 python3 02_normalize_tardis/02_normalize_tardis.py --exchange "$EXCHANGE" --date "$DAY" \
@@ -101,25 +92,28 @@ python3 02_normalize_tardis/02_normalize_tardis.py --exchange "$EXCHANGE" --date
   --output "02_normalize_tardis/output/$RUN_ID/$EXCHANGE/$DAY"
 ```
 
-02 會在啟動時固定已封存的末筆 `seq`，記錄在 `normalization_report.json` 的 `inputs[].sealed_through_seq`。它從批次起點重播到該序號，使用午夜前的快照、深度及 ticker 狀態，只輸出指定事件日。耗時取決於要預熱的歷史長度。`--input` 請指定交易所批次根目錄，以便跨日期和熱冷盤讀取。01 原生 CSV 的分日依接收時間，因此午夜附近同一筆成交可落在不同的 01 和 02 日期。
+02 會在啟動時固定已封存的末筆 `seq`，記錄在 `normalization_report.json` 的 `inputs[].sealed_through_seq`。它從歸檔起點重播到該序號，使用午夜前的快照、深度及 ticker 狀態，只輸出指定事件日。耗時取決於要預熱的歷史長度。`--input` 請指定交易所批次根目錄，以便讀取跨日歸檔。01 原生 JSONL 的分日依接收時間，因此午夜附近同一筆成交可落在不同的 01 和 02 日期。
 
 稍後才封存、但事件時間屬於該日的行情，可在新輸出目錄重跑以納入。執行期間的即時批次支援已過去的 UTC 日期；若尚有該日期範圍的開放分段，等封段後再執行。`--date` 與 `--start-us`／`--end-us` 擇一使用。
 
 ### 使用 Docker 處理多家交易所
 
-使用包含目前 02 程式的 `market-collector:local` 映像，將所有交易所的共同父目錄掛載一次。若已處理部分交易所，可只列出其餘待處理的名稱。[共用映像建置步驟](../01_collector/README.md#啟動採集)
+使用當前採集批次的共用映像，唯讀掛載完整 raw 根目錄，讓首次升級前的歷史引用仍可解析。若已處理部分交易所，可只列出其餘待處理的名稱。[共用映像建置步驟](../01_collector/deploy/DOCKER_DEPLOYMENT.md#啟動)
 
 ```bash
+RAW="$PWD/01_collector/output/raw"
+BATCH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$RAW/.active-run.json")"
+IMAGE="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r.get("image") or r["project"]+"-collector")' "$BATCH/release.json")"
 OUT_ROOT="$PWD/02_normalize_tardis/output/${RUN_ID}-docker"
 mkdir -p "$OUT_ROOT"
 docker run --rm --network none \
-  --mount "type=bind,source=$DATA_ROOT,target=/input,readonly" \
+  --mount "type=bind,source=$RAW,target=/input,readonly" \
   --mount "type=bind,source=$OUT_ROOT,target=/output" \
-  market-collector:local python /app/step2/02_normalize_tardis/02_normalize_tardis.py \
-  --exchange binance bybit okx coinbase upbit --jobs 2 --input /input --output /output
+  "$IMAGE" python /app/step2/02_normalize_tardis/02_normalize_tardis.py \
+  --exchange binance bybit okx coinbase upbit --jobs 2 --input /input/merged --output /output
 ```
 
-各家分別使用 named volume 時，將各掛載點設為 `/input/binance`、`/input/bybit` 等，使各目錄都能找到對應的 manifest。原文跨熱冷盤時，在 `docker run` 加入 `--mount "type=bind,source=$COLD_ROOT,target=/cold,readonly" -e COLD_ROOT=/cold`。
+各家分別使用 named volume 時，將各掛載點設為 `/input/merged/binance`、`/input/merged/bybit` 等，使各目錄都能找到對應的 manifest。讀取歷史跨盤備份時，在 `docker run` 加入 `--mount "type=bind,source=$COLD_ROOT,target=/cold,readonly" -e COLD_ROOT=/cold`。
 
 ## 各交易所的輸出
 

@@ -21,16 +21,12 @@ configured_feeds = importlib.import_module("01_collector.runtime.redundancy").co
 feed_groups = importlib.import_module("01_collector.runtime.redundancy").feed_groups
 Spool = importlib.import_module("01_collector.storage.delivery").Spool
 MergeStore = importlib.import_module("01_collector.storage.delivery").MergeStore
-read_packet = importlib.import_module("01_collector.storage.delivery").read_packet
-write_packet = importlib.import_module("01_collector.storage.delivery").write_packet
 atoms = importlib.import_module("01_collector.runtime.replicas.replica_protocol").atoms
 classify_group = importlib.import_module("01_collector.runtime.replicas.replica_protocol").classify_group
 subscription = importlib.import_module("01_collector.runtime.replicas.replica_protocol").subscription
 Monitor = importlib.import_module("01_collector.runtime.replicas.replica_monitor").Monitor
 Schedule = importlib.import_module("01_collector.runtime.network.rest_schedule").Schedule
-Exporter = importlib.import_module("01_collector.storage.channel_export").Exporter
 from common.raw_reader import read_records
-export_channels = importlib.import_module("01_collector.storage.raw").export_channels
 StorageError = importlib.import_module("01_collector.storage.raw").StorageError
 
 
@@ -53,9 +49,17 @@ def event(channel='trade', number=1, market='binance-futures', local=None):
                 local_timestamp=local or time.time_ns() // 1000, raw=json.dumps({'stream': 'btcusdt@' + channel, 'data': payload}))
 
 
+def pending(spool):
+    # 只檢查 SQLite 已落盤而尚待封段的原文。
+    return [dict(seq=n,record=json.loads(row)) for n,row in spool.db.execute('SELECT seq,payload FROM items ORDER BY seq')]
+
+
 def send(store, worker, records, start=1):
     # 輸入序號屬於 worker；每筆行情原生 ID 另行保存，不混用兩者。
-    return store.ingest(worker, [dict(seq=n, record=r) for n, r in enumerate(records, start)])
+    merge = importlib.import_module('01_collector.storage.segments.merge')
+    store.db.executescript(merge.SCHEMA)
+    store.ingest_ordered([(worker,dict(r,delivery_sequence=n)) for n,r in enumerate(records,start)])
+    return store.cursor(worker)
 
 
 class MergeTests(unittest.TestCase):
@@ -131,24 +135,6 @@ class MergeTests(unittest.TestCase):
         with self.store.db: self.store.db.execute('UPDATE gaps SET created=0 WHERE resolved=0')
         self.assertEqual(monitor.resolve_gaps(), ['binance-futures/BTCUSDT/depth@0ms'])
 
-    def test_csv_replay_recovery_and_utc_day(self):
-        # CSV 游標失敗後截回偏移；跨 UTC 日及離線重播得到同一位元組。
-        started = 1704067199000000; self.config['market_settings'] = {'binance-futures': {'symbols': ['BTCUSDT'], 'channels': ['trade', 'forceOrder']}}
-        self.config['markets'] = ['binance-futures']
-        send(self.store, 'a', [event(local=started), event(number=2, local=started + 2000000)])
-        self.store.seal(); self.manifest(started)
-        target = self.root / 'export'
-        first = Exporter(self.root, target).run()
-        self.assertEqual(first, dict(seq=2, rows=2, files=4))
-        # 上次同步過的輸出若有未提交尾端，也要復原既有的位元組。
-        path = next(target.rglob('trade.csv.gz'))
-        with path.open('ab') as handle: handle.write(b'uncommitted')
-        self.assertEqual(Exporter(self.root, target).run(), first)
-        out = self.root / 'replay'; export_channels(self.root, out)
-        for path in target.rglob('*.csv.gz'):
-            plain = out / self.root.name / 'channels' / path.relative_to(target).with_suffix('')
-            self.assertEqual(gzip.decompress(path.read_bytes()), plain.read_bytes())
-        self.assertEqual(len(list(target.rglob('forceOrder.csv.gz'))), 2)
 
     def manifest(self, started):
         # 建立 reader 所需的封存資訊，不替實際資料完整性背書。
@@ -165,11 +151,11 @@ class SpoolTests(unittest.TestCase):
             options = dict(DEFAULTS, min_free_gib=.00001, flush_seconds=.001)
             spool = Spool(root, options); spool.emit(event()); spool.close(); spool.db.close()
             spool = Spool(root, options)
-            self.assertEqual(spool.pending()[0]['seq'], 1)
+            self.assertEqual(pending(spool)[0]['seq'], 1)
             with self.assertRaises(ValueError): spool.acknowledge(2)
-            spool.acknowledge(1); self.assertEqual(spool.pending(), [])
+            spool.acknowledge(1); self.assertEqual(pending(spool), [])
             spool.emit(event(number=2)); spool.close()
-            self.assertEqual(spool.pending()[0]['seq'], 2); spool.db.close()
+            self.assertEqual(pending(spool)[0]['seq'], 2); spool.db.close()
 
     def test_capacity_and_disk_failure_stop(self):
         # 容量不足或寫入錯誤不得假 ACK 或清掉舊資料。
@@ -247,22 +233,10 @@ class AdapterTests(unittest.TestCase):
             self.assertTrue(matches, family)
             self.assertEqual(classify_group(groups[0], {'op': 'pong'})[0], 'control')
 
-    def test_target_channels_and_archived_csv(self):
-        # 現貨只訂閱三種目標輸出的來源，舊原文仍可匯出原生 CSV。
-        raw = importlib.import_module('01_collector.storage.raw')
-        for market in ('okex', 'bybit-spot'):
-            self.assertNotIn('tickers', adapter(market).channels(market))
-            self.assertTrue(raw.known_channel(market, 'tickers'))
-        cfg = group_config('okx')
-        groups = feed_groups(cfg)
-        for group in groups:
-            f = group['feeds'][0]
-            path = '/business' if f['channel'] == 'trades-all' else '/public'
-            self.assertTrue(all(u.endswith(path) for u in group['urls']))
-        group = next(g for g in groups if g['feeds'][0]['channel'] == 'index-tickers')
-        arg = subscription(group)['args'][0]
-        self.assertEqual(arg['instId'], group['feeds'][0]['symbol'].removesuffix('-SWAP'))
-        self.assertEqual(classify_group(group, dict(event='subscribe', arg=arg)), ('ack', group['feeds']))
+    def test_target_channels_match_fixed_capture(self):
+        # 舊資料裡的其他頻道不可進入新訂閱清單。
+        self.assertEqual(set(group_config('upbit')['market_settings']['upbit']['channels']), {'trade','orderbook'})
+        self.assertIn('trades-all',group_config('okx')['market_settings']['okex']['channels'])
 
     def test_okx_market_wide_liquidations(self):
         # 一個主管副本只訂閱一次 SWAP，混合封包只保留選定商品並標記每條連線首包。
@@ -301,11 +275,11 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(adapter('coinbase').replica_identity('level2_batch', {'type': 'l2update', 'time': 't'}, {})[1])
 
     def test_runtime_identity_excludes_worker_id(self):
-        # A/B/C 共用設定及程式版本；可修改 runtime 身分但不可更動採集雜湊。
-        value = config(); identities = [identity(value, 'sha256:image') for _ in range(3)]
-        self.assertEqual(identities[0], identities[1]); self.assertEqual(identities[1], identities[2])
-        other = dict(value, config_hash='different')
-        self.assertNotEqual(identity(other, 'sha256:image'), identities[0])
+        # A/B 共用設定及程式版本，設定不同時不得接續同一批次。
+        value = config()
+        self.assertEqual(identity(value), identity(dict(value)))
+        other = dict(value, rest_timeout=value['rest_timeout']+1)
+        self.assertNotEqual(identity(other), identity(value))
 
     def test_connection_rate_limit_is_shared_between_workers(self):
         # OKX 的每秒上限跨市場與副本共用，不能只限制五分鐘總量。
@@ -358,11 +332,6 @@ class CapacityTests(unittest.TestCase):
             summary = {r['channel']: r for r in a.capacity_summary()}
             self.assertEqual(summary['openInterest']['symbols'], 501)
             self.assertEqual(summary['openInterest']['interval'], oi)
-            Supervisor = importlib.import_module("01_collector.runtime.supervisor").Supervisor
-            from types import SimpleNamespace
-            target = SimpleNamespace(config=value, schedule=a, capacity_state=None)
-            with self.assertLogs('market-data', level='WARNING') as logs: Supervisor.capacity_log(target)
-            self.assertTrue(any('effective_s=60' in line and 'symbols=501' in line for line in logs.output))
             self.assertLessEqual(501 * 60 / oi + 501 * 20 * 60 / depth, 1200 * .7)
             self.assertEqual(a.db.execute('SELECT count(*) FROM jobs').fetchone()[0], 1003)
             first = a.claim('a'); second = b.claim('b'); self.assertNotEqual(first['id'], second['id'])
@@ -407,18 +376,6 @@ class HandoverTests(unittest.TestCase):
     """安全交接只能依目前 session 的實際共同資料。"""
     setUp = MergeTests.setUp
     tearDown = MergeTests.tearDown
-    def test_verified_candidate_and_silent_candidate(self):
-        # 至少三個共同事件加觀察時間；靜默候選不會取代舊路。
-        self.config['market_settings'] = {'binance-futures': {'symbols': ['BTCUSDT'], 'channels': ['trade']}}
-        self.config['markets'] = ['binance-futures']; monitor = Monitor(self.store, self.config)
-        since = time.time() - 11
-        for worker in ('a', 'b', 'c'):
-            send(self.store, worker, [event(number=n) for n in range(1, 4)])
-            monitor.status(worker, dict(feeds={'binance-futures/BTCUSDT/trade': dict(connected=True, subscribed=True, session='s')}))
-        self.assertTrue(monitor.verify('c', ['a', 'b'], since)[0])
-        self.assertFalse(monitor.verify('d', ['a', 'b'], since)[0])
-        monitor.status('c', dict(feeds={'binance-futures/BTCUSDT/trade': dict(connected=True, subscribed=True, session='new')}))
-        self.assertFalse(monitor.verify('c', ['a', 'b'], since)[0])
 
     def test_both_sessions_reconnect_does_not_hide_gap(self):
         # 兩路都換 session 後仍以合併序號發現未覆蓋範圍。
@@ -444,240 +401,28 @@ class HandoverTests(unittest.TestCase):
         self.assertGreater(mapper.issues['sequence_gap'], 0); db.close()
 
 
-class DockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
-    """容器 API 的映像與命令一致性可在沒有 daemon 時先做固定驗證。"""
-    async def test_adopted_stopped_worker_is_not_restarted_after_storage_exit(self):
-        # 容器已建立但主管未登記即崩潰時，重新接管須保留其退出狀態與容器日誌。
-        module = importlib.import_module("01_collector.deploy.container_runtime")
-        with tempfile.TemporaryDirectory() as root:
-            (Path(root) / '_state').mkdir()
-            value = config(); runtime = module.Runtime(root, value, 'docker', 'tag')
-            runtime.image = 'sha256:shared'
-            info = dict(Id='container', Image=runtime.image, State=dict(Running=False, ExitCode=74),
-                        Config=dict(Labels={'collector.group': value['config_hash'], 'collector.worker': 'a'}))
-            runtime.api = AsyncMock(return_value=info)
-            with self.assertRaises(module.WorkerStorageFailure):
-                await runtime.start('a')
-            self.assertEqual(runtime.api.await_count, 1)
-            self.assertEqual(json.loads(runtime.path.read_text())['a']['name'], runtime.prefix + 'a')
-
-    async def test_only_worker_storage_exit_is_isolated(self):
-        # Docker 的 74 只標記該副本，普通崩潰仍可重啟，映像不符仍拒絕接管。
-        module = importlib.import_module("01_collector.deploy.container_runtime")
-        with tempfile.TemporaryDirectory() as root:
-            runtime = module.Runtime(root, config(), 'docker', 'tag')
-            runtime.image = 'sha256:shared'
-            runtime.entries['a'] = dict(name='collector-fixture', image=runtime.image)
-            info = dict(Id='container', Image=runtime.image, State=dict(Running=False, ExitCode=74))
-            runtime.api = AsyncMock(return_value=info)
-            with self.assertRaisesRegex(module.WorkerStorageFailure, 'collector-fixture.*74'):
-                await runtime.alive('a')
-            info['State'].update(Running=True, Restarting=True)
-            with self.assertRaises(module.WorkerStorageFailure):
-                await runtime.alive('a')
-            info['State'].update(Running=False, Restarting=False, ExitCode=1)
-            self.assertFalse(await runtime.alive('a'))
-            info['State'].update(Running=True, ExitCode=0)
-            info['RestartCount'] = 1
-            with self.assertRaisesRegex(module.WorkerFailure, 'unexpected Docker restart'):
-                await runtime.alive('a')
-            info['Image'] = 'sha256:other'
-            with self.assertRaises(ValueError):
-                await runtime.alive('a')
-
-    async def test_worker_names_and_exchange_labels(self):
-        # 五家使用同一映像，容器名稱能區分交易所、資料批次與同批次的多個副本。
-        Runtime = importlib.import_module("01_collector.deploy.container_runtime").Runtime
-        names = set()
-        with tempfile.TemporaryDirectory() as root:
-            for family in ('binance', 'bybit', 'okx', 'coinbase', 'upbit'):
-                value = config(family)
-                for batch in ('run-001', 'run-002'):
-                    runtime = Runtime(Path(root) / batch, value, 'docker', 'market-collector:local')
-                    runtime.image = 'sha256:shared'
-                    for worker in ('abcd12345678', 'bcde23456789'):
-                        runtime.api = AsyncMock(return_value={})
-                        await runtime.start_container(worker)
-                        name = runtime.entries[worker]['name']
-                        self.assertRegex(name, f'^collector-{family}-[0-9a-f]{{6}}-{worker}$')
-                        self.assertNotIn(name, names)
-                        names.add(name)
-                        method, path, body = runtime.api.await_args_list[1].args
-                        self.assertEqual((method, path), ('POST', '/containers/create?name=' + name))
-                        self.assertEqual(body['Labels'], {'collector.exchange': family,
-                                         'collector.group': value['config_hash'], 'collector.worker': worker})
-                        self.assertEqual(body['Image'], runtime.image)
-                        self.assertEqual(body['Cmd'], runtime.command(worker, '/data'))
-
-    async def test_resume_registered_legacy_name(self):
-        # 從磁碟讀取舊名稱，已啟動的副本直接接管，已停止的只啟動同一個容器。
-        Runtime = importlib.import_module("01_collector.deploy.container_runtime").Runtime
-        with tempfile.TemporaryDirectory() as root:
-            worker, legacy, image = 'a', 'collector-01234567-abcdef-a', 'sha256:shared'
-            state = Path(root) / '_state'
-            state.mkdir()
-            atomic_json(state / 'runtime.json', {worker: {'name': legacy, 'image': image}})
-            value = config()
-            labels = {'collector.group': value['config_hash'], 'collector.worker': worker}
-            for running in (True, False):
-                runtime = Runtime(root, value, 'docker', 'tag')
-                runtime.image = image
-                info = dict(Id='container', Image=image, Config=dict(Labels=labels), State=dict(Running=running))
-                runtime.api = AsyncMock(side_effect=[info, None])
-                await runtime.start_container(worker)
-                paths = [call.args[1] for call in runtime.api.await_args_list]
-                expected = ['/containers/' + legacy + '/json']
-                if not running:
-                    expected.append('/containers/' + legacy + '/start')
-                self.assertEqual(paths, expected)
-                self.assertEqual(runtime.entries[worker]['name'], legacy)
-
-    async def test_missing_legacy_container_uses_new_name(self):
-        # 已登記的舊容器若已消失，先查新名稱才建立，重試時可接管已建立的容器。
-        Runtime = importlib.import_module("01_collector.deploy.container_runtime").Runtime
-        with tempfile.TemporaryDirectory() as root:
-            value = config('okx')
-            runtime = Runtime(root, value, 'docker', 'tag')
-            runtime.image = 'sha256:shared'
-            worker, legacy = '123456789abc', 'collector-01234567-abcdef-123456789abc'
-            name = runtime.prefix + worker
-            labels = {'collector.group': value['config_hash'], 'collector.worker': worker}
-            found = dict(Id='container', Image=runtime.image, Config=dict(Labels=labels), State=dict(Running=True))
-            for existing in ({}, found):
-                runtime.entries[worker] = dict(name=legacy, image=runtime.image)
-                runtime.api = AsyncMock(side_effect=[{}, existing, {}, {}])
-                await runtime.start_container(worker)
-                paths = [call.args[1] for call in runtime.api.await_args_list]
-                expected = ['/containers/' + legacy + '/json', '/containers/' + name + '/json']
-                if not existing:
-                    expected.extend(['/containers/create?name=' + name, '/containers/' + name + '/start'])
-                self.assertEqual(paths, expected)
-                self.assertEqual(runtime.entries[worker]['name'], name)
-
-    async def test_image_mismatch_refused_and_same_entrypoint(self):
-        # 不同映像的既有容器不可接管；所有 worker 只改執行期名稱。
-        Runtime = importlib.import_module("01_collector.deploy.container_runtime").Runtime
-        with tempfile.TemporaryDirectory() as root:
-            value = config(); runtime = Runtime(root, value, 'docker', 'tag')
-            runtime.image = 'sha256:expected'
-            runtime.api = AsyncMock(return_value={'Id': 'container', 'Image': 'sha256:other'})
-            with self.assertRaises(ValueError): await runtime.start_container('a')
-            left = runtime.command('a', '/data'); right = runtime.command('b', '/data')
-            self.assertEqual(left[2], '/app/step2/01_collector/01_collect.py')
-            self.assertEqual([x for x in left if x != 'a'], [x for x in right if x != 'b'])
 
 
-class LocalRuntime:
-    """測試直接啟動真正 Worker，只替換容器程序管理。"""
-    def __init__(self, root, value):
-        # 所有副本仍使用同一個 Worker 類別與同一份採集設定。
-        self.root = root; self.config = value; self.image = 'fixture-image'; self.tasks = {}; self.entries = self.tasks
-
-    async def alive(self, worker):
-        # 回報真實非同步任務狀態，不使用固定的健康答案。
-        return worker in self.tasks and not self.tasks[worker].done()
-
-    async def start(self, worker):
-        # 生命週期與交付都走正式程式，只有外部行情使用固定伺服器。
-        Worker = importlib.import_module("01_collector.runtime.worker").Worker
-        instance = Worker(self.root, self.config, worker, self.image)
-        self.tasks[worker] = asyncio.create_task(instance.execute())
-
-    async def quiesce(self, worker):
-        # 模擬確認舊容器已退出，再允許對其磁碟佇列補交。
-        await self.stop(worker)
-
-    async def stop(self, worker):
-        # 測試結束回收所有任務並揭露失敗，不留下背景採集。
-        task = self.tasks.get(worker)
-        if not task: return
-        if not task.done(): task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     """真正 Unix IPC、收訊與 supervisor 重啟的整合測試。"""
-    async def test_shutdown_commits_outbox_before_final_report(self):
-        # 模擬輸出暫時失敗，停止報告必須包含後續完成封存的行情。
-        manager = importlib.import_module('01_collector.runtime.supervisor')
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            value = config()
-            supervisor = manager.Supervisor(root, value, LocalRuntime(root, value))
-            cold = root / 'cold-fixture'
-            cold.mkdir()
-            (root / '_spool').mkdir()
-            (root / '_state' / 'obsolete.drain').touch()
-            (root / '_state' / 'obsolete.spool-ok.json').touch()
-            try:
-                with patch.object(supervisor.store, 'flush', side_effect=OSError('disk unavailable')):
-                    self.assertIsNone(supervisor.commit_batch('test', [dict(seq=1, record=event())]))
-                # 用隔離的測試目錄模擬已驗證的冷盤，只同步最終 manifest。
-                with patch.object(supervisor.store.cold, 'binding', {'fixture': True}), patch.object(manager, 'volume', return_value=cold):
-                    await supervisor.finish_shutdown()
-                manifest = json.loads((root / 'manifest.json').read_text())
-                self.assertEqual(manifest['status'], 'stopped')
-                self.assertEqual(manifest['raw_records'], 1)
-                self.assertEqual(len(list(read_records(root))), 1)
-                self.assertFalse(list((root / 'raw').rglob('*.part')))
-                self.assertFalse((root / '_spool').exists())
-                self.assertFalse(list((root / '_state').glob('obsolete.*')))
-                self.assertTrue((root / '_state' / 'merge.sqlite').is_file())
-                self.assertEqual(manifest['health_at_stop']['wal_checkpoint_deferred'], [])
-                self.assertEqual(list(cold.iterdir()), [cold / 'manifest.json'])
-                self.assertEqual(json.loads((cold / 'manifest.json').read_text()), manifest)
-            finally:
-                supervisor.store.close(); supervisor.schedule.close()
 
-    async def test_storage_exit_replaces_worker_and_replays_durable_spool(self):
-        # 一路退出 74 時另一路仍透過實際 IPC 交付；啟動新的副本並保留事故及補交證據。
-        module = importlib.import_module("01_collector.runtime.supervisor")
-        runner, port = await self.start_fixture()
-        try:
-            with tempfile.TemporaryDirectory() as root:
-                value, feed = self.settings('binance-futures', port)
-                runtime = LocalRuntime(root, value)
-                original_alive = runtime.alive
-                async def alive(worker):
-                    # 故障副本由容器狀態回報，另一條使用真正的 worker 與行情伺服器。
-                    if worker == 'failed':
-                        raise module.WorkerFailure('worker=failed exit_code=74')
-                    return await original_alive(worker)
-                runtime.alive = alive
-                spool = Spool(Path(root) / '_spool' / 'failed', value['redundancy'])
-                spool.emit(event()); spool.close(); spool.db.close()
-                with patch.object(adapter('binance-futures'), 'feeds', return_value=[feed]):
-                    supervisor = module.Supervisor(root, value, runtime)
-                    supervisor.state.update(active=['failed', 'healthy'], last_rotation=0)
-                    await supervisor.serve(2.2)
-                    incident = supervisor.state['storage_incidents']['failed']
-                    self.assertFalse(supervisor.stop.is_set())
-                    self.assertGreater(supervisor.store.cursor('healthy'), 0)
-                    self.assertGreater(supervisor.store.cursor(incident['replacement']), 0)
-                    self.assertEqual(supervisor.store.cursor('failed'), 1)
-                    self.assertNotIn('failed', runtime.tasks)
-                    self.assertIn('recovered_us', incident)
-                    self.assertFalse((Path(root) / '_spool' / 'failed').exists())
-                    supervisor.store.close(); supervisor.schedule.close()
-                report = json.loads((Path(root) / 'status.json').read_text())
-                self.assertFalse(report['storage_blocked_workers'])
-                self.assertIn('failed', report['storage_incidents'])
-                resumed = module.Supervisor(root, value, runtime)
-                self.assertFalse(resumed.storage_holds())
-                resumed.store.close(); resumed.schedule.close()
-        finally:
-            await runner.cleanup()
 
     async def test_rest_resources_follow_selected_channels(self):
         # 同一個 worker 入口應按實際訂閱配置 REST，包含 Binance 僅訂閱 WS 的情形。
-        Worker = importlib.import_module("01_collector.runtime.worker").Worker
+        capture = importlib.import_module('01_collector.runtime.capture')
         for family, market, channels, polls in [('bybit', 'bybit', ['publicTrade'], 0),
                                                ('binance', 'binance-futures', ['trade'], 0),
                                                ('binance', 'binance-futures', ['trade', 'openInterest'], 2)]:
             with tempfile.TemporaryDirectory() as root:
                 value = config(family)
                 value['market_settings'] = {market: dict(symbols=['BTCUSDT'], channels=channels)}
-                worker = Worker(root, value, 'test', 'fixture')
+                worker = capture.Capture(root, value, 'A')
+                worker.folder = Path(root)/'workers/A'
+                worker.folder.mkdir(parents=True)
+                worker.run_id, worker.published_boundary = 'fixture', 0
+                worker.seal_lock = asyncio.Lock()
                 worker.stop.set()
                 with patch.object(worker, 'rest_loop', new_callable=AsyncMock) as loop:
                     await worker.execute()
@@ -732,43 +477,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
         return runner, site._server.sockets[0].getsockname()[1]
 
-    async def test_five_markets_dual_workers_and_candidate_rejection(self):
-        # 五個 adapter 共用同一實際框架，單路斷線及失格候選不停止另一條。
-        Supervisor = importlib.import_module("01_collector.runtime.supervisor").Supervisor
-        runner, port = await self.start_fixture()
-        try:
-            for market in ('binance-futures', 'bybit', 'okex', 'coinbase', 'upbit'):
-                with tempfile.TemporaryDirectory() as root:
-                    value, feed = self.settings(market, port); runtime = LocalRuntime(root, value)
-                    with patch.object(adapter(market), 'feeds', return_value=[feed]):
-                        supervisor = Supervisor(root, value, runtime)
-                        supervisor.state['last_rotation'] = 0
-                        await supervisor.serve(.7)
-                    supervisor.store.close(); supervisor.schedule.close()
-                    rows = list(read_records(root)); self.assertGreater(len(rows), 5, market)
-                    self.assertEqual(len(rows), len({atoms(r)[0]['ident'] for r in rows}), market)
-                    self.assertFalse((Path(root) / '_spool').exists())
-                    self.assertFalse((Path(root) / '_state' / 'ingest.sock').exists())
-        finally: await runner.cleanup()
 
-    async def test_supervisor_restart_workers_buffer_then_replay(self):
-        # 主管停止服務時 worker 繼續落盤；新主管接管後消除重送並清理緩衝。
-        Supervisor = importlib.import_module("01_collector.runtime.supervisor").Supervisor
-        runner, port = await self.start_fixture()
-        try:
-            with tempfile.TemporaryDirectory() as root:
-                value, feed = self.settings('binance-futures', port); runtime = LocalRuntime(root, value)
-                with patch.object(adapter('binance-futures'), 'feeds', return_value=[feed]):
-                    first = Supervisor(root, value, runtime); task = asyncio.create_task(first.serve())
-                    await asyncio.sleep(.4); task.cancel(); await asyncio.gather(task, return_exceptions=True)
-                    first.store.close(); first.schedule.close()
-                    await asyncio.sleep(.3)
-                    self.assertTrue(all(not t.done() for t in runtime.tasks.values()))
-                    second = Supervisor(root, value, runtime); await second.serve(.5)
-                    second.store.close(); second.schedule.close()
-                    rows = list(read_records(root)); self.assertGreater(len(rows), 20)
-                    self.assertFalse((Path(root) / '_spool').exists())
-        finally: await runner.cleanup()
 
 
 if __name__ == '__main__': unittest.main()

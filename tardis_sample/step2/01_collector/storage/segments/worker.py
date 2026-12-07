@@ -6,7 +6,7 @@ import os
 import sqlite3
 import time
 
-from ...runtime.leadership import publish
+from ...runtime.state import publish
 from ..archive.retention import sync_directory
 
 

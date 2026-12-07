@@ -5,13 +5,13 @@ from pathlib import Path
 import signal
 import uuid
 
-from ..runtime.capture import exclusive
-from ..runtime.leadership import read, publish
+from ..runtime.state import exclusive, read, publish
 from ..runtime.network.transport import adapter, key
 from ..runtime.redundancy import feed_groups
 
 SLOTS = ('A','B')
 SPARSE = {'allLiquidation','forceOrder','liquidation-orders'}
+RECONNECT_GRACE_SECONDS = 60
 
 
 def silence(config, feed):
@@ -25,6 +25,23 @@ def silence(config, feed):
     return limit or config.get('ws_quiet_seconds',120)
 
 
+def feed_snapshot(value, old, written):
+    # 最近一筆在佇列中時，仍可用同一 session 的上一筆確認落盤及收訊時間。
+    session = value.get('session')
+    previous = old if old.get('session') == session else {}
+    seq = value.get('last_delivery') or 0
+    data_us = value.get('last_data_us') or 0
+    durable = previous.get('durable', 0)
+    durable_us = previous.get('durable_us', 0)
+    first = value.get('first_delivery') or 0, value.get('first_data_us') or 0
+    for number, received in (first,(previous.get('seq', 0), previous.get('data_us', 0)), (seq, data_us)):
+        if 0 < number <= written and number >= durable:
+            durable, durable_us = number, received
+    advanced = bool(previous.get('seq') and durable > previous.get('durable', 0))
+    return dict(session=session, seq=seq, data_us=data_us, durable=durable, durable_us=durable_us,
+                progress=advanced, streak=0)
+
+
 def snapshot(state, prev, now, options):
     # 將本次及上次 heartbeat 配對，進入佇列的行情須見寫盤序號才算持久進度。
     written = state.get('written',0)
@@ -35,14 +52,26 @@ def snapshot(state, prev, now, options):
     result = dict(started=state.get('started'),written=written,last_write=last_write,fresh=fresh,stalled=stalled,feeds={})
     for name,value in state.get('feeds',{}).items():
         old = prev.get('feeds',{}).get(name,{}) if same else {}
-        session = value.get('session')
-        seq = value.get('last_delivery') or 0
-        before = old.get('seq',0) if old.get('session')==session else 0
-        durable = max((n for n in (seq,before) if n<=written),default=0)
-        old_durable = old.get('durable',0) if before else 0
-        result['feeds'][name] = dict(session=session,seq=seq,durable=max(durable,old_durable),
-            progress=bool(before and durable>old_durable),streak=0)
+        result['feeds'][name] = feed_snapshot(value, old, written)
     return result
+
+
+def recently_durable(sample, name, now, limit):
+    # 只接受已落盤的行情及其原本接收時間，心跳和控制封包不算進度。
+    feed = sample['feeds'].get(name, {})
+    received = feed.get('durable_us', 0)
+    return (sample['fresh'] and not sample['stalled'] and 0 < feed.get('durable', 0) <= sample['written']
+            and received > 0 and 0 <= now - received/1e6 <= limit)
+
+
+def reconnect_issue(raw, sample, old, now, limit):
+    # 重試握手沿用同一個失聯起點，常態頻道在確認訂閱並有新行情落盤後才結束寬限。
+    confirmed = raw.get('connected') and raw.get('subscribed')
+    since = old.get('unconfirmed_since')
+    if confirmed and (not limit or since is None or sample.get('durable_us', 0) >= since*1e6):
+        return None
+    sample['unconfirmed_since'] = now if since is None else since
+    return 'waiting for durable market data after reconnect' if confirmed else 'disconnected or subscription unconfirmed'
 
 
 def diagnose(config, groups, states, samples, prev, now):
@@ -63,12 +92,23 @@ def diagnose(config, groups, states, samples, prev, now):
                 raw = states[who].get('feeds',{}).get(name,{})
                 s = own['feeds'].get(name,{})
                 p = other['feeds'].get(name,{})
-                if not raw.get('connected') or not raw.get('subscribed'):
-                    issues[who].append(f'{who}/{name}: disconnected or subscription unconfirmed')
+                baseline = prev.get(who,{})
+                old = baseline.get('feeds',{}).get(name,{}) if baseline.get('started') == own['started'] else {}
+                limit = silence(config,feed)
+                problem = reconnect_issue(raw, s, old, now, limit)
+                if problem:
+                    peer_raw = states[peer].get('feeds',{}).get(name,{})
+                    max_age = min(limit, RECONNECT_GRACE_SECONDS) if limit else RECONNECT_GRACE_SECONDS
+                    covered = (peer_raw.get('connected') and peer_raw.get('subscribed')
+                               and recently_durable(other, name, now, max_age))
+                    elapsed = now - s['unconfirmed_since']
+                    if raw and old and covered and 0 <= elapsed < RECONNECT_GRACE_SECONDS:
+                        continue
+                    issues[who].append(f'{who}/{name}: {problem}')
+                    if covered and elapsed >= RECONNECT_GRACE_SECONDS and s.get('session') and not own['stalled']:
+                        choices.append((who, group['id'], name, s['session']))
                     continue
                 age = now-(raw.get('last_data_us') or raw.get('session_started_us') or 0)/1e6
-                limit = silence(config,feed)
-                old = prev.get(who,{}).get('feeds',{}).get(name,{})
                 stuck = s.get('session')==old.get('session') and s.get('seq')==old.get('seq')
                 ahead = stuck and age>=opts['repair_grace_seconds'] and p.get('progress') and other['fresh'] and not other['stalled']
                 s['streak'] = old.get('streak',0)+1 if ahead else 0
@@ -162,23 +202,55 @@ def restart_own(slot, state):
     return True
 
 
-def heartbeat_repair(plan, slot, states, samples, issues, opts, now):
+def covers_slot(groups, config, state, sample, now):
+    # 整席重啟前核對每條 WS 訂閱。稀疏清算可以安靜，常態來源則須有近期持久行情。
+    if (not sample['fresh'] or sample['stalled'] or state.get('draining') or state.get('started') != sample['started']
+            or now - state.get('updated',0) > config['redundancy']['worker_timeout']):
+        return False
+    advancing = False
+    for group in groups.values():
+        for feed in group['feeds']:
+            name = key(feed)
+            raw = state.get('feeds',{}).get(name,{})
+            measured = sample['feeds'].get(name, {})
+            if (not raw.get('connected') or not raw.get('subscribed') or not raw.get('session')
+                    or raw['session'] != measured.get('session')
+                    or measured.get('durable',0) > state.get('written',0)):
+                return False
+            limit = silence(config, feed)
+            if limit is None and 'last_control_us' in raw and now-(raw.get('last_control_us') or 0)/1e6>60:
+                return False
+            if limit and not recently_durable(sample, name, now, limit):
+                return False
+            advancing = advancing or measured.get('progress', False)
+    return advancing
+
+
+def heartbeat_repair(plan, slot, groups, config, states, samples, issues, now):
     # 只有另一席持續收訊落盤、該席連續失聯且無候選線，才要求自己的容器正常退出。
     peer = 'B' if slot=='A' else 'A'
     state = states[slot]
+    opts = config['redundancy']
+    generations = plan.get('restart_generation', {})
+    if isinstance(generations, list):
+        # 已保存的單筆操作也算在該席的重啟次數內。
+        previous_slot, started = generations
+        generations = {previous_slot: started}
     silent = bool(state) and not state.get('draining') and now-state.get('updated',now)>3*opts['worker_timeout']
-    safe_peer = not issues[peer] and any(f['progress'] for f in samples[peer]['feeds'].values())
-    if silent and plan.get('restart_generation')==[slot,state.get('started')]:
+    if silent and slot in generations and generations[slot] == state.get('started'):
         if now>=plan.get('cooldown_until',0):
             msg = f'{slot}: graceful restart unconfirmed; operator attention required'
             if msg not in issues[slot]:
                 issues[slot].append(msg)
             plan['last_result'] = 'restart_unconfirmed'
         return
-    if not silent or not safe_peer or plan.get('trial') or now<plan.get('cooldown_until',0):
+    if not silent or issues[peer] or plan.get('trial') or now<plan.get('cooldown_until',0):
+        return
+    if not covers_slot(groups, config, states[peer], samples[peer], now):
         return
     if restart_own(slot,state):
-        plan.update(restart_generation=[slot,state.get('started')],last_result='requested_graceful_restart',
+        generations[slot] = state['started']
+        plan.update(restart_generation=generations,last_result='requested_graceful_restart',
                     last_worker=slot,cooldown_until=now+opts['candidate_timeout'])
 
 
@@ -208,6 +280,6 @@ def check(root, config, slot, now, repair=False):
                 plan.update(checked=now,samples=current,issues=issues)
             else:
                 current,issues = plan['samples'],plan['issues']
-            heartbeat_repair(plan,slot,states,current,issues,opts,now)
+            heartbeat_repair(plan,slot,groups,config,states,current,issues,now)
             publish(path,plan)
         return [msg for s in ((slot,) if slot else SLOTS) for msg in issues[s]]

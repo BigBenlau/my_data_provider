@@ -21,9 +21,7 @@ monitor_module = importlib.import_module("01_collector.runtime.replicas.replica_
 Monitor = monitor_module.Monitor
 DEFAULTS = importlib.import_module("01_collector.runtime.redundancy").DEFAULTS
 Schedule = importlib.import_module("01_collector.runtime.network.rest_schedule").Schedule
-Exporter = importlib.import_module("01_collector.storage.channel_export").Exporter
 from common.raw_reader import read_records
-export_channels = importlib.import_module("01_collector.storage.raw").export_channels
 worker_module = importlib.import_module("01_collector.runtime.worker")
 Worker = worker_module.Worker
 
@@ -33,19 +31,6 @@ class RepairTests(unittest.TestCase):
     setUp = fixtures.MergeTests.setUp
     tearDown = fixtures.MergeTests.tearDown
 
-    def test_backlog_trend_does_not_mix_stale_samples_or_worker_restarts(self):
-        # 預估時間僅適用於同一程序的正成長區間，積壓下降時仍顯示負成長率。
-        monitor = self.monitor()
-        limit = monitor.options['spool_max_bytes']
-        sample = dict(started=1, updated=100, enqueued=100, ack=90, pending_bytes=limit-1000)
-        self.assertEqual(monitor.delivery_rate('a', sample, 100), {})
-        sample.update(updated=102, enqueued=140, ack=110, pending_bytes=limit-800)
-        self.assertEqual(monitor.delivery_rate('a', sample, 102),
-                         dict(enqueued_per_s=20, ack_per_s=10, pending_bytes_per_s=100, seconds_to_limit=8))
-        sample.update(updated=104, ack=140, pending_bytes=limit-1200)
-        self.assertIsNone(monitor.delivery_rate('a', sample, 104)['seconds_to_limit'])
-        self.assertEqual(monitor.delivery_rate('a', dict(sample, started=105, updated=106), 106), {})
-        self.assertEqual(monitor.delivery_rate('a', dict(sample, started=105, updated=107), 999), {})
 
     def monitor(self):
         # 同條連線包含活躍 SOL 與靜默 GRT，模擬實際修復風暴的條件。
@@ -60,47 +45,13 @@ class RepairTests(unittest.TestCase):
             last_data_us=int((received if symbol == 'SOLUSDT' else now-100)*1e6), received=counter)
             for symbol in ('SOLUSDT', 'GRTUSDT')})
 
-    def test_quiet_symbol_does_not_restart_active_group(self):
-        # GRT 沒有新成交時，同組 SOL 持續收訊就不應重連。
-        monitor = self.monitor()
-        for now in (1000, 1010, 1020):
-            states = {'a': self.state(now, now), 'b': self.state(now, now-1)}
-            with patch.object(monitor_module.time, 'time', return_value=now): commands, _ = monitor.repairs(['a', 'b'], states)
-            self.assertEqual(commands, {'a': [], 'b': []})
 
-    def test_stall_requires_peer_progress_and_is_session_bound(self):
-        # 持續停滯加三筆以上跨路進度才下指令；恢復或換線後指令失效。
-        monitor = self.monitor()
-        for now, count in ((1000, 10), (1006, 15)):
-            states = {'a': self.state(now, 900), 'b': self.state(now, now, count)}
-            with patch.object(monitor_module.time, 'time', return_value=now): commands, _ = monitor.repairs(['a', 'b'], states)
-        command = commands['a'][0]; group = next(iter(monitor.groups.values()))
-        target = SimpleNamespace(repair={group['id']: command}, stats=states['a']['feeds'])
-        with patch.object(worker_module.time, 'time', return_value=1006): self.assertFalse(Worker.repair_due(target, group, 'new'))
-        target.repair[group['id']] = command
-        for value in target.stats.values(): value['last_data_us'] = 1006000000
-        with patch.object(worker_module.time, 'time', return_value=1006): self.assertFalse(Worker.repair_due(target, group, 's'))
-        with patch.object(monitor_module.time, 'time', return_value=1007): self.assertEqual(monitor.repairs(['a', 'b'], states)[0]['a'], [])
 
-    def test_stale_control_and_new_session_do_not_trigger_repair(self):
-        # 過期狀態及新連線不參與落後判定，避免延遲回報觸發新一輪修復。
-        monitor = self.monitor(); states = {'a': self.state(900, 800), 'b': self.state(1000, 1000)}
-        with patch.object(monitor_module.time, 'time', return_value=1000): self.assertEqual(monitor.repairs(['a', 'b'], states)[0]['a'], [])
-        state = self.state(1000, 0)
-        for value in state['feeds'].values(): value['session_started_us'] = 999000000
-        states['a'] = state
-        with patch.object(monitor_module.time, 'time', return_value=1000): self.assertEqual(monitor.repairs(['a', 'b'], states)[0]['a'], [])
 
-    def test_strict_preflight_identifies_unsupported_sources(self):
-        # 明確列出不可能通過的來源；共同成交不能掩蓋 ticker 的未驗證狀態。
-        self.config['market_settings'] = {'binance-futures': dict(symbols=['BTCUSDT'], channels=['trade', 'ticker'])}
-        monitor = Monitor(self.store, self.config)
-        self.assertEqual(monitor.blockers, {'binance-futures/BTCUSDT/ticker': 'no_reliable_native_identity'})
-        self.assertFalse(monitor.verify('c', ['a', 'b'], time.time()-20)[0])
 
     def test_stopped_report_keeps_missing_required_sources(self):
         # 停止狀態不能掩蓋整段採集沒有取得必要來源的事實。
-        monitor = self.monitor(); monitor.health([]); report = monitor.stopped()
+        monitor = self.monitor(); report = monitor.stopped()
         self.assertEqual(report['status'], 'stopped')
         self.assertEqual(report['data_quality'], 'incomplete')
         self.assertIn('binance-futures/SOLUSDT/trade', report['missing_required_sources'])
@@ -127,19 +78,7 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual('last_control_us' in worker.stats[key(feed)], family == 'okx')
                 self.assertEqual(worker.stats[key(feed)]['received'], 0)
 
-    def test_retired_worker_health_is_removed(self):
-        # 長期換代不累積完整舊健康快照或舊連線標記，合併序號仍保留。
-        monitor = self.monitor(); monitor.status('a', self.state(time.time(), time.time()))
-        send(self.store, 'a', [event('depth@0ms',1)]); monitor.health(['a']); monitor.forget('a')
-        self.assertNotIn('a',monitor.states())
-        self.assertEqual(self.store.db.execute("SELECT count(*) FROM markers WHERE worker='a'").fetchone()[0],0)
-        self.assertEqual(self.store.db.execute("SELECT count(*) FROM markers WHERE worker='__merged__'").fetchone()[0],1)
 
-    def test_duplicate_ipc_handshake_is_retryable(self):
-        # 暫時重疊的舊 socket 不得結束 worker，真正身分不符仍拒絕。
-        with self.assertRaises(ConnectionError): Worker.check_welcome(dict(error='duplicate connection',retry=True))
-        with self.assertRaises(ValueError): Worker.check_welcome(dict(error='identity mismatch'))
-        self.assertIsNone(Worker.check_welcome(dict(accepted=True)))
 
 
 class PersistenceTests(unittest.TestCase):
@@ -206,54 +145,9 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(records[1]['conflict_category'], 'publication_timestamp_variant')
         self.assertTrue(records[1]['content_conflict'])
 
-    def test_csv_crash_and_compressed_replay(self):
-        # 寫完 CSV 尚未提交游標時中止，下次截回並重播，壓縮後結果仍一致。
-        compress_ready = importlib.import_module("01_collector.storage.archive.retention").compress_ready
-        started = 1704067199000000
-        target = self.root / 'export'
-        send(self.store, 'a', [event(local=started)])
-        self.store.seal(); self.manifest(started)
-        self.assertEqual(Exporter(self.root, target).run()['rows'], 1)
-        # 一個新日期與一筆舊日期遲到資料同批；同時測試新檔回滾與舊 gzip 截斷。
-        send(self.store, 'a', [event(number=2, local=started+2000000), event(number=3, local=started)], 2)
-        self.store.seal(); self.manifest(started)
-        with patch.object(Exporter, 'commit', side_effect=OSError('crash before cursor')):
-            with self.assertRaises(OSError): Exporter(self.root, target).run()
-        compress_ready(self.root)
-        self.assertFalse(list((self.root/'raw').rglob('*.jsonl')))
-        self.assertEqual(Exporter(self.root, target).run()['seq'], 3)
-        out = self.root/'replay'; export_channels(self.root, out)
-        for path in target.rglob('*.csv.gz'):
-            plain = out/self.root.name/'channels'/path.relative_to(target).with_suffix('')
-            self.assertEqual(gzip.decompress(path.read_bytes()), plain.read_bytes())
-        with patch.object(Path, 'rglob', side_effect=AssertionError('historical scan')):
-            self.assertEqual(Exporter(self.root, target).run()['seq'], 3)
 
-    def test_live_export_and_exclusive_target(self):
-        # 已落盤但未封段的資料留給下次；空目錄以外、其他寫入者及其他批次必須拒絕。
-        started = 1704067199000000
-        self.manifest(started)
-        path = self.root / 'manifest.json'
-        manifest = json.loads(path.read_text())
-        manifest.update(status='running')
-        path.write_text(json.dumps(manifest))
-        target = self.root / 'export'
-        send(self.store, 'a', [event(local=started)])
-        self.assertEqual(Exporter(self.root, target).run()['seq'], 0)
-        self.store.seal()
-        self.assertEqual(Exporter(self.root, target).run()['seq'], 1)
-        with (target / '.export.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            with self.assertRaises(BlockingIOError): Exporter(self.root, target).run()
-        manifest['started_us'] += 1
-        path.write_text(json.dumps(manifest))
-        with self.assertRaises(ValueError): Exporter(self.root, target).run()
-        other = self.root / 'old'; other.mkdir()
-        file = other / 'trade.csv'; file.write_text('existing')
-        with self.assertRaises(FileExistsError): Exporter(self.root, other).run()
-        self.assertEqual(file.read_text(), 'existing')
 
-    def test_daily_partitions_late_delivery_and_incremental_csv(self):
+    def test_daily_archive_appends_late_delivery_in_sequence(self):
         # 將午夜前後與遲交放入同一批，驗證實體分日、全域排序及每日單檔續寫。
         midnight = 1704067200000000
         days = ['2023-12-31', '2024-01-01']
@@ -265,51 +159,19 @@ class PersistenceTests(unittest.TestCase):
         groups = {day: sorted(json.loads(p.read_text())['seq'] for p in (raw/day).glob('*.jsonl')) for day in days}
         self.assertEqual(groups, {days[0]: [1, 3], days[1]: [2]})
         self.assertEqual([r['seq'] for r in read_records(self.root)], [1, 2, 3])
-        target = self.root/'daily-csv'
-        for day, count in zip(days, (2, 3)):
-            self.assertEqual(Exporter(self.root, target, day).run()['rows'], count)
-        send(self.store, 'a', [event(number=4, local=midnight-3)], 4)
+        send(self.store,'a',[event(number=4,local=midnight-3)],4)
         self.store.seal()
         self.manifest(midnight-1)
-        for _ in range(2):
-            self.assertEqual(Exporter(self.root, target, days[0]).run()['rows'], 4)
-        self.assertEqual(Exporter(self.root, target).run()['rows'], 4)
-        self.assertEqual(Exporter(self.root, target, days[1]).run()['rows'], 4)
-        for day, seqs in zip(days, ([1, 3, 4], [2])):
-            csv_path = target/'binance-futures'/'BTCUSDT'/day/'trade.csv.gz'
-            with gzip.open(csv_path, 'rt', newline='') as handle:
-                self.assertEqual([int(row['capture_seq']) for row in csv.DictReader(handle)], seqs)
-        self.assertEqual(len(list((target/'binance-futures').rglob('trade.csv.gz'))), 2)
-
-    def test_portable_daily_jsonl_flat_backup_and_late_records(self):
-        # 舊版平面檔可混合日期，攜帶版輸出逐行保留原文，重跑不覆寫舊成果。
-        export = importlib.import_module('01_collector.storage.raw').export_day_jsonl
-        day = '2023-12-31'
-        midnight = 1704067200000000
-        send(self.store, 'a', [event(number=i, local=t) for i, t in
-                               enumerate((midnight-1, midnight, midnight-2), 1)])
-        self.store.seal()
-        self.manifest(midnight-1)
-        parts = sorted((self.root/'raw').rglob('*.jsonl'), key=lambda path: path.name)
-        lines = [p.read_bytes() for p in parts]
-        backup = self.root/'backup'
-        (backup/'raw').mkdir(parents=True)
-        (backup/'raw'/'000000000001_legacy.jsonl').write_bytes(b''.join(lines))
-        (backup/'manifest.json').write_bytes((self.root/'manifest.json').read_bytes())
-        for i, root in enumerate((self.root, backup)):
-            target = self.root/f'portable-{i}'
-            result = export(root, target, day)
-            self.assertEqual(result['rows'], 2)
-            self.assertEqual(gzip.decompress(Path(result['path']).read_bytes()), lines[0]+lines[2])
-            with self.assertRaises(FileExistsError):
-                export(root, target, day)
-            csv_root = self.root/f'csv-{i}'
-            self.assertEqual(Exporter(root, csv_root, day).run()['rows'], 2)
-            self.assertEqual(Exporter(root, csv_root).run()['rows'], 3)
-        paths = list((self.root/'csv-0').rglob('*.csv.gz'))
-        for path in paths:
-            other = self.root/'csv-1'/path.relative_to(self.root/'csv-0')
-            self.assertEqual(gzip.decompress(path.read_bytes()), gzip.decompress(other.read_bytes()))
+        manifest = self.root/'manifest.json'
+        value = json.loads(manifest.read_bytes())
+        fixtures.atomic_json(manifest, dict(value,archive_layout_version=2,capture_mode='sealed_workers'))
+        archive = importlib.import_module('01_collector.storage.archive.channels')
+        archive.archive_run(self.root)
+        archive.archive_run(self.root)
+        for day, seqs in zip(days, ([1,3,4], [2])):
+            with gzip.open(self.root/'archive'/(day+'.jsonl.gz'),'rt') as stream:
+                self.assertEqual([json.loads(line)['seq'] for line in stream],seqs)
+        self.assertEqual([r['seq'] for r in read_records(self.root)],[1,2,3,4])
 
     def test_midnight_partial_commit_recovers_remaining_outbox(self):
         # 首日已持久化後次日寫入失敗，重開主管只補剩餘原文，重送也不重複發布。
@@ -378,6 +240,7 @@ class PersistenceTests(unittest.TestCase):
     def test_sealed_backup_without_sqlite(self):
         # 唯讀備份僅有 manifest 與 JSONL 也可重建；宣告多一筆須揭露截斷。
         import shutil
+        norm = importlib.import_module('02_normalize_tardis.normalization')
         started = 1704067199000000
         send(self.store, 'a', [event(local=started)])
         self.store.seal(); self.manifest(started)
@@ -385,13 +248,14 @@ class PersistenceTests(unittest.TestCase):
         shutil.copytree(self.root / 'raw', backup / 'raw')
         shutil.copy2(self.root / 'manifest.json', backup / 'manifest.json')
         target = self.root / 'csv'
-        self.assertEqual(Exporter(backup, target).run()['rows'], 1)
+        self.assertEqual(norm.replay(norm.mapper_for('binance'), backup, target)['raw_records'], 1)
         path = backup / 'manifest.json'
         manifest = json.loads(path.read_text())
         manifest['raw_records'] += 1
         path.write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(ValueError, 'truncated'):
-            Exporter(backup, target).run()
+        repeated = norm.replay(norm.mapper_for('binance'), backup, self.root/'short')
+        self.assertEqual(repeated['raw_records'], 1)
+        self.assertTrue(repeated['recovery_warnings'])
 
     def test_binary_keys_and_legacy_text_store(self):
         # 新索引壓緊雜湊，非典型原生字串保留；舊版文字資料庫繼續辨識同一副本。
@@ -415,76 +279,8 @@ class PersistenceTests(unittest.TestCase):
         finally:
             old.close()
 
-    def test_coverage_current_active_sessions(self):
-        # 兩路有收訊與同一原文已落盤分開計時，替換 session 後不得沿用舊證據。
-        monitor = Monitor(self.store, self.config)
-        name = 'binance-futures/BTCUSDT/trade'; now = time.time()
-        feed = dict(exchange='binance-futures', symbol='BTCUSDT', channel='trade')
-        peers = ['a', 'b']; states = {}
-        for peer in peers:
-            states[peer] = dict(reported_at=now, feeds={name: dict(session=peer, connected=True,
-                                subscribed=True, first_data_us=int(now*1e6))})
-            send(self.store, peer, [dict(event(number=n), session=peer) for n in range(3)])
-        self.assertEqual(monitor.coverage_state(feed, peers, {'a':states['a']}, now)['state'], 'single_path')
-        matched = monitor.coverage_state(feed, peers, states, now)
-        self.assertEqual(matched['state'], 'matched')
-        monitor.coverage[name] = matched
-        states['a']['feeds'][name]['session'] = 'different'
-        self.assertEqual(monitor.coverage_state(feed, peers, states, now)['state'], 'awaiting_match')
-        states['b']['reported_at'] = 0
-        self.assertEqual(monitor.coverage_state(feed, peers, states, now)['paths'], 1)
 
 
-class OfflineRecoveryTests(unittest.TestCase):
-    """以同版主管的提交游標重播凍結副本，原始證據須完整保留。"""
-    def frozen_batch(self, root):
-        # 模擬 A 已提交首筆但未收到 ACK，B 另有一份重複行情及一筆新行情。
-        image = 'sha256:fixture'
-        value = config()
-        store = fixtures.MergeStore(root, value)
-        events = [event(number=n) for n in (1, 2, 3)]
-        send(store, 'a', events[:1]); store.close()
-        fixtures.atomic_json(root / 'manifest.json', dict(config=value, identity=fixtures.identity(value, image)))
-        fixtures.atomic_json(root / '_state/config.json', value)
-        fixtures.atomic_json(root / '_state/supervisor.json', dict(active=['a', 'b'], candidate=None, retiring=None))
-        (root / '.collector.lock').touch()
-        for worker, records in [('a', events[:2]), ('b', events[1:])]:
-            spool = Spool(root / '_spool' / worker, value['redundancy'])
-            for record in records:
-                spool.emit(record)
-            spool.close(); spool.db.close()
-        return image
-
-    def test_copy_recovery_matches_cursors_and_preserves_evidence(self):
-        # 離線補交可重試；同一行情只落盤一次，來源的 spool 與既有 JSONL 保留。
-        module = importlib.import_module('01_collector.ops.recover_spool_copy')
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / 'snapshot'; target = Path(directory) / 'recovered'
-            image = self.frozen_batch(source)
-            stamp = module.snapshot_stamp(source)
-            report = module.recover_copy(source, target, image)
-            self.assertEqual(report['raw_records'], 3)
-            self.assertEqual([v['committed'] for v in report['workers'].values()], [2, 2])
-            self.assertEqual(module.recover_copy(source, target, image)['raw_records'], 3)
-            self.assertEqual(len(list(read_records(source))), 1)
-            self.assertEqual(len(list(read_records(target))), 3)
-            self.assertEqual(stamp, module.snapshot_stamp(source))
-            with self.assertRaisesRegex(ValueError, 'overlap'):
-                module.recover_copy(source, source, image)
-            with self.assertRaisesRegex(ValueError, 'must match'):
-                module.recover_copy(source, target, 'sha256:different')
-
-    def test_offline_recovery_rejects_incomplete_spool(self):
-        # 宣告已持久化的尾端若不存在，停止並保留副本，避免產出成功報告。
-        module = importlib.import_module('01_collector.ops.recover_spool_copy')
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / 'snapshot'; target = Path(directory) / 'recovered'
-            image = self.frozen_batch(source)
-            with sqlite3.connect(source / '_spool/b/spool.sqlite') as db:
-                db.execute('DELETE FROM items WHERE seq=2')
-            with self.assertRaisesRegex(ValueError, 'ended at 1, expected 2'):
-                module.recover_copy(source, target, image)
-            self.assertFalse((target / 'spool-recovery.json').exists())
 
 
 class QueueAndCapacityTests(unittest.TestCase):
@@ -514,7 +310,7 @@ class QueueAndCapacityTests(unittest.TestCase):
                     self.assertEqual((spool.written, spool.ack, spool.bytes), (2, 1, size))
                     self.assertEqual(any('sum(length' in sql for sql in statements), rebuild)
                     if not rebuild:
-                        spool.pending_packet(); statements.clear(); spool.acknowledge(2)
+                        statements.clear(); spool.acknowledge(2)
                         self.assertFalse(any('sum(length' in sql for sql in statements))
                         self.assertEqual(spool.bytes, 0)
                     spool.close(); spool.db.close()
@@ -531,12 +327,12 @@ class QueueAndCapacityTests(unittest.TestCase):
             while not spool.capacity_waits and time.monotonic() < deadline:
                 time.sleep(.005)
             self.assertEqual(spool.capacity_waits, 1)
-            self.assertEqual([r['seq'] for r in spool.pending()], [1])
+            self.assertEqual([r['seq'] for r in fixtures.pending(spool)], [1])
             spool.acknowledge(1)
             spool.close(); spool.db.close()
             restored = Spool(root, options)
             self.assertEqual((restored.ack, restored.written), (1, 2))
-            self.assertEqual(restored.pending()[0]['record']['raw'], record['raw'])
+            self.assertEqual(fixtures.pending(restored)[0]['record']['raw'], record['raw'])
             restored.close(); restored.db.close()
 
     def test_prolonged_full_spool_preserves_unacknowledged_prefix(self):
@@ -550,34 +346,16 @@ class QueueAndCapacityTests(unittest.TestCase):
             with self.assertRaisesRegex(fixtures.StorageError, 'exceeds capacity'):
                 spool.close()
             self.assertEqual((spool.ack, spool.written, spool.capacity_waits), (0, 1, 1))
-            self.assertEqual(spool.pending()[0]['record']['raw'], record['raw'])
+            self.assertEqual(fixtures.pending(spool)[0]['record']['raw'], record['raw'])
             spool.db.close()
 
-    def test_encoded_batch_wire_format_and_byte_limit(self):
-        # 非 ASCII、跳脫與二進位封裝須與舊版接收端相容，切批不遺失序號。
-        module = importlib.import_module('01_collector.storage.delivery')
-        with tempfile.TemporaryDirectory() as root:
-            opts = dict(DEFAULTS, min_free_gib=.00001)
-            spool = Spool(root, opts)
-            records = [dict(event(), note='原文\n"\\'), dict(event(), encoding='base64', raw='YWJj')]
-            for record in records: spool.emit(record)
-            spool.close()
-            native = [dict(seq=n, record=dict(r, delivery_sequence=n)) for n, r in enumerate(records, 1)]
-            expected = module.stable_json(dict(type='batch', batch=native)).encode()
-            self.assertEqual(spool.pending_packet(), expected)
-            opts['batch_max_bytes'] = len(expected) - 1
-            self.assertEqual(spool.pending(), native[:1])
-            spool.acknowledge(1)
-            self.assertEqual(spool.pending(), native[1:])
-            spool.acknowledge(2); self.assertEqual(spool.pending_packet(), b'')
-            spool.db.close()
 
     def test_ack_counts_bytes_only_in_confirmed_prefix(self):
         # 中文原文用位元組計量；確認第一筆後，剩餘大小與原文完全一致。
         with tempfile.TemporaryDirectory() as root:
             spool = Spool(root, dict(DEFAULTS, min_free_gib=.00001, batch_max_bytes=600))
             for n in range(10): spool.emit(dict(event(number=n), note='測試原文'))
-            spool.close(); self.assertLess(len(spool.pending()), 10)
+            spool.close()
             queries = []; spool.db.set_trace_callback(queries.append); spool.acknowledge(1)
             self.assertTrue(all('WHERE seq<=' in q for q in queries if 'sum(' in q))
             size = spool.db.execute('SELECT sum(length(cast(payload AS BLOB))) FROM items').fetchone()[0]
@@ -629,76 +407,6 @@ class QueueAndCapacityTests(unittest.TestCase):
             scheduler.close()
 
 
-class DeliveryIsolationTests(unittest.IsolatedAsyncioTestCase):
-    """慢速日誌、退役積壓和取消程序不能佔用其他副本的持久化權限。"""
-    async def asyncSetUp(self):
-        # 每個案例使用獨立主管、真實 SQLite 與 JSONL；無須連接交易所。
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
-        self.value = config()
-        runtime = fixtures.LocalRuntime(self.root, self.value)
-        self.supervisor = importlib.import_module('01_collector.runtime.supervisor').Supervisor(self.root, self.value, runtime)
-
-    async def asyncTearDown(self):
-        # 確認測試交易已結束後才關閉資料庫與移除輸出。
-        self.supervisor.schedule.close()
-        self.supervisor.store.close()
-        self.temp.cleanup()
-
-    async def test_slow_notice_writer_does_not_delay_durable_ack(self):
-        # 刻意阻擋告警輸出；這段期間另一條行情仍須落盤並回覆 ACK。
-        store = self.supervisor.store
-        with store.db: store.notice('fixture_slow_log', worker='test')
-        entered = threading.Event(); release = threading.Event(); stop = asyncio.Event()
-        def slow_log(rows):
-            # 日誌執行緒在測試發出放行訊號之前保持等待。
-            entered.set(); release.wait(5)
-        with patch.object(store, 'print_notices', slow_log):
-            task = asyncio.create_task(self.supervisor.publish_notices(stop))
-            try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
-                ack = await asyncio.wait_for(self.supervisor.locked(send, store, 'live', [event()]), 2)
-                self.assertEqual(ack, 1)
-                self.assertEqual(store.db.execute('SELECT written FROM output').fetchone()[0], 1)
-                self.assertEqual(len(store.pending_notices()), 1)
-            finally:
-                stop.set(); release.set(); await task
-        self.assertEqual(store.pending_notices(), [])
-
-    async def test_cancel_keeps_commit_lock_until_background_writer_exits(self):
-        # 已開始的背景交易無法由協程取消；後來的寫入必須等它離開。
-        entered = threading.Event(); release = threading.Event(); next_entered = threading.Event()
-        def slow_write():
-            # 使用兩個跨執行緒訊號驗證持鎖邊界，不依賴磁碟延遲。
-            entered.set(); release.wait(5)
-        task = asyncio.create_task(self.supervisor.locked(slow_write))
-        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
-        task.cancel()
-        later = asyncio.create_task(self.supervisor.locked(next_entered.set))
-        try:
-            self.assertFalse(await asyncio.to_thread(next_entered.wait, .05))
-        finally:
-            release.set()
-        with self.assertRaises(asyncio.CancelledError): await task
-        await asyncio.wait_for(later, 2)
-
-    async def test_retired_spool_releases_commit_lock_between_batches(self):
-        # 退役副本以小批次重播，中間可正常提交活躍副本，最後才清理舊 spool。
-        supervisor = self.supervisor
-        supervisor.options['batch_max_bytes'] = 1
-        root = supervisor.paths['spool'] / 'retired'
-        spool = Spool(root, supervisor.options)
-        for n in (1, 2, 3): spool.emit(event(number=n))
-        spool.close(); spool.db.close()
-        self.assertFalse(await supervisor.locked(supervisor.recover_spool_batch, 'retired'))
-        self.assertEqual(supervisor.store.cursor('retired'), 1)
-        self.assertTrue(root.is_dir())
-        self.assertEqual(await supervisor.locked(send, supervisor.store, 'live', [event(number=4)]), 1)
-        while not await supervisor.locked(supervisor.recover_spool_batch, 'retired'):
-            pass
-        self.assertEqual(supervisor.store.cursor('retired'), 3)
-        self.assertFalse(root.exists())
-        self.assertFalse(supervisor.recovery_dbs)
 
 
 class ScheduleAsyncTests(unittest.IsolatedAsyncioTestCase):

@@ -1,5 +1,5 @@
-"""待交付緩衝與 supervisor 提交日誌；確認必須晚於正式 JSONL 持久化。"""
-from collections import defaultdict, deque
+"""待交付緩衝與 A/B 合併提交日誌；確認必須晚於正式 JSONL 持久化。"""
+from collections import defaultdict
 from itertools import groupby
 import json
 import logging
@@ -10,39 +10,14 @@ import shutil
 import sqlite3
 import threading
 import time
-import asyncio
-import struct
 from common import LOG, utc
-from common.segments import disk_names, first_seq
+from common.segments import first_seq
 from ..runtime.network.transport import key
 from .raw import StorageError
+from .window import WINDOW_US
 from ..runtime.redundancy import stable_json, source_inventory
 from ..runtime.replicas.replica_protocol import Decoder
 from .archive.retention import IndexArchive, sync_directory
-
-MAX_PACKET_BYTES = 32 * 1024**2
-
-
-async def read_packet(reader):
-    # 長度前綴避免大型 depth 訊息碰到逐行讀取限制，並限制單封包記憶體。
-    # 先讀取四位元組的大端長度，再完整讀取及解碼該筆 JSON。
-    size = struct.unpack('!I', await reader.readexactly(4))[0]
-    if size > MAX_PACKET_BYTES: raise ValueError('IPC packet too large')
-    data = await reader.readexactly(size)
-    if size >= 64 * 1024:
-        return await asyncio.to_thread(json.loads, data)
-    return json.loads(data)
-
-
-async def write_packet(writer, value):
-    # 排程器與網路收訊分開；IPC 壅塞只延後交付，不丟棄 spool。
-    # 接受已編碼封包或物件，寫出長度前綴後等待串流完成排送。
-    data = value if isinstance(value, bytes) else stable_json(value).encode()
-    if len(data) > MAX_PACKET_BYTES: raise ValueError('IPC packet too large')
-    writer.write(struct.pack('!I', len(data)))
-    writer.write(data)
-    await writer.drain()
-
 
 def database(path):
     # WAL 只使用主機本地磁碟，完整同步保護程序崩潰後的游標。
@@ -85,7 +60,6 @@ class Spool:
                              'INSERT OR IGNORE INTO state VALUES(1,0,0);')
         self.seq, self.ack = self.db.execute('SELECT seq,ack FROM state').fetchone()
         self.written = self.seq; self.error = None; self.high_water = 0
-        self.sent_range = None
         pending_ranges.register(self.db)
         self.bytes = self.restore_usage()
         self.oldest_us = 0; self.last_checkpoint = time.monotonic(); self.refresh_oldest()
@@ -185,53 +159,22 @@ class Spool:
             self.error = exc
             LOG.exception('event=spool_failed root=%s', self.root)
 
-    def pending_packet(self, after=0):
-        # spool 已保存合法的 UTF-8 JSON；直接裝入原有 IPC 封裝，按完整封包的位元組數切批。
-        # after 讓傳送端跳至已掃描位置，原文仍保留到主管確認連續提交。
-        prefix, suffix = b'{"batch":[', b'],"type":"batch"}'
-        limit = min(self.options.get('batch_max_bytes', 16 * 1024**2), MAX_PACKET_BYTES)
-        rows = []
-        size = len(prefix) + len(suffix)
-        payload_bytes = 0
-        with self.lock:
-            cursor = self.db.execute('SELECT seq,cast(payload AS BLOB) FROM items WHERE seq>? ORDER BY seq LIMIT ?', (after,self.options['batch_size']))
-            for seq, payload in cursor:
-                item = b'{"record":' + payload + b',"seq":' + str(seq).encode('ascii') + b'}'
-                size += len(item) + bool(rows)
-                if rows and size > limit:
-                    break
-                if size > MAX_PACKET_BYTES:
-                    raise StorageError(f'durable record exceeds IPC limit: seq={seq} packet_bytes={size}')
-                rows.append(item)
-                payload_bytes += len(payload)
-                last = seq
-            if rows:
-                self.sent_range = (max(self.ack,after), last, payload_bytes)
-        return prefix + b','.join(rows) + suffix if rows else b''
-
-    def pending(self):
-        # 保留以物件讀取待送批次的介面，正式收訊流程直接傳送編碼後的封包。
-        # 把與正式傳送相同的封包解碼成記錄清單，供需要逐筆檢視的呼叫端使用。
-        packet = self.pending_packet()
-        return json.loads(packet)['batch'] if packet else []
-
     def acknowledge(self, sequence):
         # ACK 只能前進到已落盤位置；清理 payload 但保留持久序號。
         with self.lock:
             if sequence < self.ack or sequence > self.written:
-                raise ValueError('invalid supervisor acknowledgement')
+                raise ValueError('invalid sealed sequence acknowledgement')
             # 只計算本次確認的前綴，避免積壓越大、每次確認越慢。
-            if self.sent_range and self.sent_range[:2] == (self.ack, sequence):
-                released = self.sent_range[2]
-            else:
-                released = self.db.execute('SELECT coalesce(sum(length(cast(payload AS BLOB))),0) FROM items WHERE seq<=?', (sequence,)).fetchone()[0]
+            released = self.bytes
+            if sequence < self.written:
+                released = self.db.execute('SELECT coalesce(sum(length(cast(payload AS BLOB))),0) '
+                                           'FROM items WHERE seq<=?', (sequence,)).fetchone()[0]
             # 同一交易更新游標和容量，再喚醒正在等候空間的寫入緒。
             with self.db:
                 self.db.execute('DELETE FROM items WHERE seq<=?', (sequence,))
                 self.db.execute('DELETE FROM pending_ranges WHERE block<=? AND last<=?',(sequence//1024,sequence))
                 self.db.execute('UPDATE state SET ack=? WHERE id=1', (sequence,))
                 self.save_usage(self.written, sequence, self.bytes - released)
-            self.sent_range = None
             self.ack = sequence
             self.bytes -= released; self.refresh_oldest()
             self.space.notify_all()
@@ -270,7 +213,8 @@ CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY,payload TEXT);
 CREATE TABLE IF NOT EXISTS output(id INTEGER PRIMARY KEY,seq INTEGER,written INTEGER,path TEXT,offset INTEGER,opened REAL);
 INSERT OR IGNORE INTO output VALUES(1,0,0,NULL,0,0);
 CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY AUTOINCREMENT,level TEXT,body TEXT);
-CREATE TABLE IF NOT EXISTS worker_state(worker TEXT PRIMARY KEY,status TEXT,updated REAL);
+CREATE TABLE IF NOT EXISTS variant_notice_counts(minute INTEGER,market TEXT,channel TEXT,category TEXT,total INTEGER,
+ PRIMARY KEY(minute,market,channel,category)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS markers(worker TEXT,feed TEXT,session TEXT,u INTEGER,PRIMARY KEY(worker,feed,session));
 CREATE TABLE IF NOT EXISTS gaps(worker TEXT,feed TEXT,start_u INTEGER,end_u INTEGER,created REAL,resolved INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS edges(seq INTEGER PRIMARY KEY,feed TEXT,u INTEGER,previous INTEGER,first INTEGER,reset INTEGER);
@@ -284,38 +228,39 @@ CREATE TABLE IF NOT EXISTS snapshot_requests(gap INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS variants(seq INTEGER PRIMARY KEY,digest TEXT,category TEXT);
 CREATE TABLE IF NOT EXISTS segments(name TEXT PRIMARY KEY,first_seq INTEGER,last_seq INTEGER,compressed INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS segment_cursor ON segments(last_seq);
-CREATE INDEX IF NOT EXISTS raw_compression_queue ON segments(first_seq) WHERE compressed=0;
-CREATE TABLE IF NOT EXISTS maintenance(name TEXT PRIMARY KEY,value TEXT);
+CREATE TABLE IF NOT EXISTS transport_log(id INTEGER PRIMARY KEY,worker TEXT,feed TEXT,event TEXT,details TEXT,received INTEGER);
+CREATE TABLE IF NOT EXISTS sealed_at(name TEXT PRIMARY KEY,closed REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS segment_clock AFTER INSERT ON segments BEGIN
+ INSERT INTO sealed_at(name,closed) VALUES(new.name,strftime('%s','now')); END;
 '''
 
 
 from ..runtime.replicas.evidence import Evidence
-from .archive.cold import ColdIndex, HistoryUnavailable
-from . import receipts, pending_ranges
+from . import pending_ranges
 
 
 class MergeStore:
     """唯一合併資料庫；JSONL 提交後才確認輸入，不永久保存副本原文。"""
-    def __init__(self, root, config, *, background_notices=False):
+    def __init__(self, root, config, *, background_notices=False, continuous=False):
         # 先恢復未完成提交，再允許 worker 取得 ACK。
-        # 開啟熱索引、冷盤索引與收據表，再依已保存的偏移繼續交付。
         self.root = Path(root); self.options = config['redundancy']; self.config = config
         self.background_notices = background_notices
+        self.continuous = continuous
+        self.importing = False
+        self.folders = {}
+        self.last_notice_minute = None
         (self.root / 'raw').mkdir(parents=True, exist_ok=True)
         self.db = database(self.root / '_state' / 'merge.sqlite')
         # 隨機事件索引需要足夠快取；避免容器 bind mount 頻繁讀取索引頁。
         self.db.execute('PRAGMA cache_size=-65536')
-        self.db.executescript(SCHEMA); self.counters = {}; self.metrics = {}
-        self.samples = defaultdict(lambda: deque(maxlen=4 * self.options['match_events']))
+        self.db.executescript(SCHEMA); self.counters = {}
         self.evidence = Evidence(self.db)
         self.decoder = Decoder()
         self.duplicate_floor = None
-        self.db.executescript(receipts.SCHEMA)
-        self.cold = ColdIndex(self.db,self.root,config['family'])
         self.prepare_keys()
         self.recover_output(); self.flush()
-        self.archive = IndexArchive(self.db, self.root, self.evidence)
-        self.register_segments()
+        from .window import WindowIndex
+        self.archive = WindowIndex(self.db) if continuous else IndexArchive(self.db, self.root, self.evidence)
 
     def prepare_keys(self):
         # 新 run 使用緊湊鍵；開啟既有文字表時保留原編碼與歷史索引。
@@ -353,25 +298,12 @@ class MergeStore:
 
     def observed_feeds(self):
         # 歷史與熱索引共用永久來源字典；僅回報真的有行情的來源。
-        # 將熱區、歷史區與冷盤短鍵的來源聯集轉回可顯示的 channel 名稱。
-        query = 'SELECT DISTINCT feed FROM seen UNION SELECT DISTINCT feed FROM archive.seen UNION SELECT DISTINCT feed FROM cold_keys'
+        # 將近期與歷史索引的來源聯集轉回可顯示的 channel 名稱。
+        query = ('SELECT DISTINCT feed FROM source_counts' if self.continuous else
+                 'SELECT DISTINCT feed FROM seen UNION SELECT DISTINCT feed FROM archive.seen')
         if self.compact:
             query = f'SELECT name FROM feed_names WHERE id IN ({query})'
         return {row[0] for row in self.db.execute(query)}
-
-    def register_segments(self):
-        # 舊版本只在首次升級時掃描封存段；之後 CSV 直接查詢持久目錄。
-        if self.db.execute("SELECT 1 FROM maintenance WHERE name='segment_catalog'").fetchone(): return
-        names = sorted({name.removesuffix('.gz') for name in disk_names(self.root, '*.jsonl*')
-                        if name.endswith(('.jsonl', '.jsonl.gz'))}, key=first_seq)
-        active, written = self.db.execute('SELECT path,written FROM output').fetchone()
-        end = first_seq(active) - 1 if active else written
-        with self.db:
-            # 依相鄰檔案起始序號推得前段結尾，最後一段以持久寫入游標為準。
-            for index, name in enumerate(names):
-                last = first_seq(names[index + 1]) - 1 if index + 1 < len(names) else end
-                self.db.execute('INSERT OR IGNORE INTO segments(name,first_seq,last_seq) VALUES(?,?,?)', (name, first_seq(name), last))
-            self.db.execute("INSERT INTO maintenance VALUES('segment_catalog','1')")
 
     def recover_output(self):
         # 封存改名與游標提交之間崩潰時補登目錄；已確認原檔消失必須報錯。
@@ -394,18 +326,30 @@ class MergeStore:
 
     def notice(self, event, **fields):
         # 狀態與缺口先進交易日誌；不把副本 payload 放到運行日誌。
-        # 將通知與交易一起保存，讓磁碟寫入成功之後才對外印出事件。
+        level = 'INFO' if event in ('connect_attempt', 'first_message', 'ws_refreshed', 'variant_summary') else 'WARNING'
         self.db.execute('INSERT INTO notices(level,body) VALUES(?,?)',
-                        ('INFO' if event in ('connect_attempt', 'first_message') else 'WARNING', stable_json(dict(event=event, **fields))))
+                        (level, stable_json(dict(event=event, **fields))))
+
+    def queue_variant_summaries(self, before=None):
+        # 結束的分鐘移入既有通知佇列；正常收尾時也交付最後不足一分鐘的計數。
+        with self.db:
+            rows = self.db.execute('DELETE FROM variant_notice_counts WHERE ? IS NULL OR minute < ? '
+                                   'RETURNING minute,market,channel,category,total', (before, before)).fetchall()
+            for minute, market, channel, category, total in rows:
+                self.notice('variant_summary', minute_utc=utc(minute * 60_000_000, '%Y-%m-%dT%H:%MZ'),
+                            market=market, channel=channel, category=category, count=total)
 
     def pending_notices(self):
         # 固定批次讀取已落盤的通知，避免異常風暴一次佔滿記憶體。
-        # 按通知 ID 取最早的至多 256 筆，輸出完成後再一起確認。
+        minute = int(time.time() // 60)
+        if minute != self.last_notice_minute:
+            self.queue_variant_summaries(minute)
+            self.last_notice_minute = minute
         return self.db.execute('SELECT id,level,body FROM notices ORDER BY id LIMIT 256').fetchall()
 
     @staticmethod
     def print_notices(rows):
-        # 終端與檔案寫入可能很慢，主管在提交鎖外完成。
+        # 終端與檔案寫入可能很慢，在磁碟提交後完成。
         # 逐筆使用保存的日誌等級輸出，讓寫入路徑與顯示速度分開。
         for ident, level, body in rows:
             LOG.log(getattr(logging, level), 'event=replica_notice details=%s', body)
@@ -422,34 +366,6 @@ class MergeStore:
             self.print_notices(rows)
             self.confirm_notices(rows[-1][0])
 
-    def ingest(self, worker, batch):
-        # 一批輸入先記錄去重決策與待寫內容；ACK 晚於 flush。
-        disk_guard(self.root, self.options['min_free_gib'])
-        started = time.monotonic()
-        try:
-            with self.db:
-                self.sequence = self.db.execute('SELECT seq FROM output').fetchone()[0]
-                self.db.execute('INSERT OR IGNORE INTO inputs VALUES(?,0)', (worker,))
-                cursor = self.db.execute('SELECT cursor FROM inputs WHERE worker=?', (worker,)).fetchone()[0]
-                cursor = receipts.process(self,worker,batch,cursor)
-                self.db.execute('UPDATE inputs SET cursor=? WHERE worker=?', (cursor, worker))
-                self.db.execute('UPDATE output SET seq=? WHERE id=1', (self.sequence,))
-            indexed = time.monotonic()
-            self.flush()
-            flushed = time.monotonic()
-            if not self.background_notices:
-                self.drain_notices()
-            self.metrics = dict(batch_records=len(batch), index_ms=round((indexed-started)*1000, 3),
-                                persist_ms=round((flushed-indexed)*1000, 3), batch_ms=round((time.monotonic()-started)*1000, 3))
-            # 回傳的是這個 worker 的連續輸入游標，正式 raw 的全域序號另外維護。
-            return cursor
-        except (OSError, sqlite3.Error) as exc:
-            self.evidence.cache.clear()
-            raise StorageError(str(exc)) from exc
-        except Exception:
-            self.evidence.cache.clear()
-            raise
-
     def ingest_ordered(self, batch):
         # 固定席位的已封段資料依接收順序交錯，一批僅一次提交及同步原文。
         disk_guard(self.root, self.options['min_free_gib'])
@@ -457,34 +373,30 @@ class MergeStore:
         self.duplicate_floor = {}
         try:
             with self.db:
-                # 冷查詢使用 SAVEPOINT，外層先開交易，避免釋放第一個儲存點時提前提交。
+                # 固定這一批的讀寫交易，一併提交原生身分、輸入游標及輸出。
                 self.db.execute('BEGIN IMMEDIATE')
                 self.sequence = self.db.execute('SELECT seq FROM output').fetchone()[0]
                 for worker, record in batch:
                     seq = record['delivery_sequence']
                     if seq <= cursors[worker]:
                         continue
-                    if self.cold.populated:
-                        entry = dict(seq=seq, record=record)
-                        cursors[worker] = receipts.process(self, worker, (entry,), cursors[worker])
-                        if cursors[worker]!=seq:
-                            raise OSError(f'ordered merge waiting for cold history: {worker}/{seq}')
-                    else:
-                        if seq != cursors[worker] + 1:
-                            raise ValueError(f'non-contiguous input: {worker}/{seq}')
-                        self.input_seq = seq
-                        self.consume(worker, record)
-                        cursors[worker] = seq
+                    if seq != cursors[worker] + 1:
+                        raise ValueError(f'non-contiguous input: {worker}/{seq}')
+                    self.input_seq = seq
+                    self.consume(worker, record)
+                    cursors[worker] = seq
                 for worker, cursor in cursors.items():
                     self.db.execute('INSERT OR REPLACE INTO inputs VALUES(?,?)', (worker,cursor))
                     if worker in self.duplicate_floor:
                         self.db.execute('UPDATE capture_segments SET start_output=min(start_output,?) '
                                         'WHERE worker=? AND required_output IS NULL',(self.duplicate_floor[worker]-1,worker))
-                    if not self.cold.populated:
-                        self.db.execute('INSERT OR REPLACE INTO scanned VALUES(?,?)', (worker,cursor))
                 self.db.execute('UPDATE output SET seq=? WHERE id=1', (self.sequence,))
             self.flush()
-            self.drain_notices()
+            if not self.background_notices:
+                self.drain_notices()
+        except (OSError, sqlite3.Error) as exc:
+            self.evidence.cache.clear()
+            raise StorageError(str(exc)) from exc
         except Exception:
             self.evidence.cache.clear()
             raise
@@ -511,25 +423,20 @@ class MergeStore:
             self.observe_marker(worker, event)
             self.merge(worker, event)
 
-    def identities(self, strong, feed_id, ident, fingerprint):
+    def identities(self, strong, feed_id, ident, fingerprint, received):
         # 同一次索引查詢辨識相同原文與變體；無歷史索引時省去空資料庫查詢。
         if not strong: return None, None
         conflict = None
         tables = ('seen', 'archive.seen') if self.archive.has_seen else ('seen',)
         # 以來源、原生身分及摘要查詢，讓呼叫端區分已知內容和同 ID 的其他版本。
         for table in tables:
-            rows = self.db.execute(f'SELECT seq,digest FROM {table} WHERE feed=? AND ident=?',
-                                   (feed_id, ident))
+            query = f'SELECT seq,digest FROM {table} WHERE feed=? AND ident=?'
+            rows = (self.db.execute(query+' AND received BETWEEN ? AND ?',(feed_id,ident,received-WINDOW_US,received+WINDOW_US))
+                    if self.continuous else self.db.execute(query,(feed_id,ident)))
             for sequence, digest in rows:
                 if digest == fingerprint: return sequence, None
                 if conflict is None: conflict = []
                 conflict.append(sequence)
-        for sequence, digest in self.cold.lookup(feed_id,ident):
-            if digest == fingerprint:
-                return sequence, None
-            if conflict is None:
-                conflict = []
-            conflict.append(sequence)
         return None, conflict
 
     def merge(self, worker, event):
@@ -538,7 +445,7 @@ class MergeStore:
         feed_id = self.feed_key(feed)
         ident, digest = self.packed_key(event['ident']), self.packed_key(event['digest'])
         # 先查同一事件的已知版本，再為需要保留的記錄分配正式序號。
-        existing, conflict = self.identities(event['strong'], feed_id, ident, digest)
+        existing, conflict = self.identities(event['strong'], feed_id, ident, digest, record['local_timestamp'])
         if not event['strong']: record = dict(record, identity_unverified=True)
         duplicate = existing is not None
         if duplicate and self.duplicate_floor is not None:
@@ -553,21 +460,29 @@ class MergeStore:
             if conflict:
                 category = self.classify_conflict(worker,feed,conflict,event)
                 record = dict(record, conflict_category=category)
+            if self.importing and worker!='legacy' and event['strong']:
+                from .segments.predecessor import matching_original
+                record = matching_original(self,(feed_id,ident,digest),record)
             existing = self.stage(record, bool(conflict))
-            self.db.execute('INSERT INTO seen VALUES(?,?,?,?,?,?)',
-                            (existing, feed_id, ident, digest, event['strong'], record['local_timestamp']))
-            if conflict:
+            if event['strong'] or event['marker'] or not self.continuous:
+                self.db.execute('INSERT INTO seen VALUES(?,?,?,?,?,?)',
+                                (existing, feed_id, ident, digest, event['strong'], record['local_timestamp']))
+            if conflict and not self.continuous:
                 self.db.executemany('INSERT OR IGNORE INTO protected_seq VALUES(?)', [(n,) for n in [existing,*conflict]])
-            if event.get('variant'):
+            if event.get('variant') and (event['strong'] or not self.continuous):
                 v = event['variant']; self.db.execute('INSERT INTO variants VALUES(?,?,?)', (existing, v['digest'], v['category']))
             if event['marker']:
                 m = event['marker']
                 self.db.execute('INSERT INTO edges VALUES(?,?,?,?,?,?)',
                                 (existing, feed, m['u'], m['previous'], m['first'], m['reset']))
-        elif event['strong']:
-            # 只抽取已遇過的序號；監測另以已提交的兩個 session 觀察列核實。
-            self.samples[feed].append(existing)
-        self.evidence.record(existing, worker, event, feed_id, self.input_seq, duplicate)
+        if self.continuous:
+            self.archive.record(worker,feed_id,existing,self.input_seq,duplicate)
+            if not duplicate and not conflict and event.get('trade_clock'):
+                tid,stamp = event['trade_clock']
+                if record['local_timestamp'] - stamp > WINDOW_US:
+                    self.notice('late_trade',feed=feed,trade_id=tid,seq=existing,trade_us=stamp,received_us=record['local_timestamp'])
+        else:
+            self.evidence.record(existing, worker, event, feed_id, self.input_seq, duplicate)
 
     def classify_conflict(self, worker, feed, versions, event):
         # 同一 ID 可能已有多個變體；任何相符的內容基線都能辨認發布欄位差異。
@@ -576,8 +491,21 @@ class MergeStore:
             category = self.variant_category(event,previous)
             if category != 'native_content_conflict':
                 break
-        self.notice('content_conflict',worker=worker,feed=feed,previous_seq=previous,category=category)
-        self.db.execute('INSERT INTO conflicts VALUES(?,?,?,?,?)',(feed,time.time(),previous,self.sequence+1,category))
+        created = time.time()
+        if category in ('publication_timestamp_variant', 'rolling_statistics_variant'):
+            # 與逐筆衝突及原文在同一次交易計數，輸入重送不會重複計入摘要。
+            record = event['record']
+            self.db.execute('INSERT INTO variant_notice_counts VALUES(?,?,?,?,1) '
+                            'ON CONFLICT(minute,market,channel,category) DO UPDATE SET total=total+1',
+                            (int(created // 60), record['exchange'], record['channel'], category))
+        else:
+            from .window import changed_fields
+            fields = changed_fields(self,previous,event['record'])
+            if self.continuous:
+                self.db.execute('INSERT INTO conflict_fields VALUES(?,?)',(self.sequence+1,stable_json(fields)))
+            self.notice('content_conflict',worker=worker,feed=feed,previous_seq=previous,seq=self.sequence+1,
+                        category=category,changed_fields=fields)
+        self.db.execute('INSERT INTO conflicts VALUES(?,?,?,?,?)',(feed,created,previous,self.sequence+1,category))
         return category
 
     def variant_category(self, event, previous):
@@ -585,12 +513,8 @@ class MergeStore:
         # 回傳衝突類別供稽核，實際保留的原文由合併流程寫入。
         variant = event.get('variant')
         old = self.db.execute('SELECT digest,category FROM variants WHERE seq=?', (previous,)).fetchone()
-        if not old: old = self.db.execute('SELECT digest,category FROM archive.variants WHERE seq=?', (previous,)).fetchone()
-        if variant and not old and self.cold.possible(self.feed_key(key(event['record'])),self.packed_key(event['ident']))[1]:
-            try:
-                old = self.cold.connect().execute('SELECT digest,category FROM variants WHERE seq=?',(previous,)).fetchone()
-            except (OSError,sqlite3.Error) as exc:
-                raise HistoryUnavailable(str(exc)) from exc
+        if not old and not self.continuous:
+            old = self.db.execute('SELECT digest,category FROM archive.variants WHERE seq=?', (previous,)).fetchone()
         if variant and old and old[0] == variant['digest']: return variant['category']
         return 'native_content_conflict'
 
@@ -600,6 +524,8 @@ class MergeStore:
         clean = {k: v for k, v in record.items() if k not in ('worker_id', 'boot_id', 'seq')}
         clean.update(seq=sequence, session=f'merged:{record["exchange"]}:{record["symbol"]}',
                      merged=True, merge_schema_version=3, source_session=record.get('session'))
+        if 'archive_ref' in clean:
+            clean.pop('raw')
         if conflict: clean['content_conflict'] = True
         # 將待寫紀錄放入 outbox，讓索引交易與稍後的 JSONL 寫入可接續。
         self.db.execute('INSERT INTO outbox VALUES(?,?)', (sequence, stable_json(clean)))
@@ -607,17 +533,19 @@ class MergeStore:
 
     def session_fault(self,worker,record,reason):
         # 群組仍在收訊時也能回報原生序號或解析異常，交接只針對同一實際會話。
-        # 將異常連同 worker、來源與 session 留存，讓主管可針對該連線修復。
+        # 將異常連同 worker、來源與 session 留存，供追查異常來源。
         if worker!='__merged__' and record.get('kind')=='ws':
             self.db.execute('INSERT OR REPLACE INTO session_faults VALUES(?,?,?,?,?)',
                             (worker,key(record),record.get('session',''),reason,time.time()))
 
     def observe_marker(self, worker, event):
         # 只使用 adapter 宣告的前序規則；不建立訂單簿或推測無連續語義的 ID。
-        # 保留來源提供的前後更新關係，讓主管可查另一副本是否補齊缺口。
+        # 保留來源提供的前後更新關係，核對另一副本是否補齊缺口。
         marker = event['marker']
         if marker is None: return
         record = event['record']; feed = key(record); session = record.get('session', '')
+        if self.continuous and worker!='__merged__':
+            self.db.execute('INSERT OR REPLACE INTO marker_times VALUES(?,?,?,?)',(worker,feed,session,record['local_timestamp']))
         old = self.db.execute('SELECT session,u FROM markers WHERE worker=? AND feed=? AND session=?', (worker, feed,session)).fetchone()
         if worker == '__merged__' and old and event['snapshot']: return
         if old and old[0] == session and not marker['reset'] and marker['u'] > old[1]:
@@ -697,7 +625,7 @@ class MergeStore:
         return self.db.execute('SELECT coalesce(max(last_seq),0) FROM segments').fetchone()[0]
 
     def seal(self):
-        # 完成段才能交給背景 CSV；已提交偏移以外的尾端不可發布。
+        # 完成段才能交給歸檔器；已提交偏移以外的尾端不可發布。
         path, offset = self.db.execute('SELECT path,offset FROM output').fetchone()
         if not path: return
         target = self.root / path
@@ -728,8 +656,7 @@ class MergeStore:
         return row[0] if row else 0
 
     def close(self):
-        # 正常停止時完成最後一段，保留索引讓下一個 supervisor 接續。
-        # 另行排空狀態通知並關閉冷盤連線，使下一代主管可重新開啟索引。
-        self.flush(); self.seal(); self.drain_notices(); self.db.close()
-        if self.cold.remote:
-            self.cold.remote.close()
+        # 正常停止時完成最後一段，保留索引讓下輪合併接續。
+        self.flush(); self.seal()
+        self.queue_variant_summaries()
+        self.drain_notices(); self.db.close()

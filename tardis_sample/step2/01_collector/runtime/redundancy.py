@@ -1,24 +1,24 @@
 """雙副本共用設定、版本識別與分組；所有角色使用同一程式及映像。"""
 import hashlib
 import json
+from copy import deepcopy
 from threading import TIMEOUT_MAX
 from pathlib import Path
 from collections import defaultdict
 from common import STEP2_ROOT
-from common.protocol import FAMILIES
-from .network.transport import COLLECTOR_ROOT, adapter, configuration, key
+from common.protocol import ADAPTERS, FAMILIES
+from .network.transport import COLLECTOR_ROOT, METADATA, adapter
+from ..collectors.binance import CONNECTION_DEFAULTS
 
 DEFAULTS = {
-    'rotation_seconds': 600, 'verify_seconds': 10, 'match_events': 3,
+    'verify_seconds': 10, 'match_events': 3,
     'match_wait_seconds': 5, 'candidate_timeout': 120, 'heartbeat_seconds': 5,
-    'worker_timeout': 20, 'drain_timeout': 60,
+    'worker_timeout': 20,
     'segment_seconds': 60, 'spool_max_bytes': 2 * 1024**3, 'min_free_gib': 2,
     'batch_size': 2048, 'flush_seconds': .25, 'group_size': 100,
-    'docker_socket': '/var/run/docker.sock', 'docker_api': 'v1.45',
     'ws_attempts_per_5min': 150, 'rest_concurrency': 6,
     'repair_grace_seconds': 15, 'repair_cooldown_seconds': 60,
-    'index_hot_seconds': 86400, 'archive_batch_size': 4096, 'archive_seconds': 1, 'index_maintenance_seconds': 5,
-    'compress_raw': True,
+    'index_hot_seconds': 86400, 'archive_batch_size': 4096, 'index_maintenance_seconds': 5,
     'batch_max_bytes': 16 * 1024**2,
 }
 
@@ -36,7 +36,7 @@ def fingerprint(value):
 
 
 def code_version():
-    # 主管與 worker 以同一份採集程式指紋確認版本。
+    # 啟動器與固定席位以採集程式指紋確認版本。
     # 先逐檔雜湊再合成總指紋，讓程序檢查載入的採集版本。
     return fingerprint(code_hashes())
 
@@ -47,33 +47,56 @@ def code_hashes():
     paths = [*COLLECTOR_ROOT.glob('*.py'), *(STEP2_ROOT / 'common').glob('*.py')]
     for directory in ('collectors', 'runtime', 'storage', 'deploy'):
         paths.extend((COLLECTOR_ROOT / directory).rglob('*.py'))
-    return {str(path.relative_to(STEP2_ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in sorted(paths)}
+    # 容器內執行的探針屬於採集版本；僅在主機讀 Docker 日誌的工具可獨立更新。
+    paths.extend(COLLECTOR_ROOT/'ops'/name for name in ('capture_health.py','ws_health.py'))
+    paths.extend(COLLECTOR_ROOT/'deploy'/name for name in ('compose.yaml','Dockerfile'))
+    hashes = {str(path.relative_to(STEP2_ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    for market in ADAPTERS:
+        path = METADATA / (market + '.json')
+        hashes['exchange_info/' + path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
 
 
-def group_config(family, path=None):
-    # 將舊單市場設定及新每市場清單轉為同一份可封存設定。
-    # 合併共用預設及交易所覆寫值，驗證後建立這份設定的指紋。
-    if family not in FAMILIES:
-        raise ValueError('unknown exchange family')
+SYMBOL_FORMAT = {
+    'binance': '{}USDT', 'binance-futures': '{}USDT', 'bybit': '{}USDT', 'bybit-spot': '{}USDT',
+    'okex': '{}-USDT', 'okex-swap': '{}-USDT-SWAP', 'coinbase': '{}-USD', 'upbit': 'KRW-{}',
+}
+
+
+def load_settings(path=None, markets=None, symbols=None):
+    # 預設採集設定列出的全部市場與基礎幣；命令列僅能縮小這份清單。
     source = json.loads((Path(path) if path else COLLECTOR_ROOT / 'settings.json').read_text())
-    selected = source.get('exchanges', {}).get(family, {})
-    markets = selected.get('markets', {})
+    channels = source['markets']
+    tokens = source['tokens']
+    if not isinstance(channels, dict) or not channels or set(channels) - ADAPTERS.keys():
+        raise ValueError('markets must map known markets to native channel lists')
+    if (not isinstance(tokens, list) or not tokens or
+            any(not isinstance(t,str) or not t.isascii() or not t.isalnum() or t != t.upper() for t in tokens)
+            or len(tokens) != len(set(tokens))):
+        raise ValueError('tokens must be unique uppercase base assets')
+    for name, requested, available in [('markets',markets,channels), ('symbols',symbols,tokens)]:
+        if requested is not None and (not requested or len(requested)!=len(set(requested)) or set(requested)-set(available)):
+            raise ValueError(f'unknown, empty or duplicate --{name}: {requested}')
+    return dict(source, tokens=[t for t in tokens if symbols is None or t in symbols],
+                markets={m:c for m,c in channels.items() if markets is None or m in markets})
+
+
+def group_config(family, path=None, *, settings=None):
+    # 每席只展開所屬交易所，所有席位使用同一份批次設定快照。
+    source = settings if settings is not None else load_settings(path)
+    markets = {m:dict(symbols=[SYMBOL_FORMAT[m].format(t) for t in source['tokens']], channels=channels)
+               for m,channels in source['markets'].items() if ADAPTERS[m] == family}
     if not markets:
-        markets = {m: {'symbols': adapter(m).legacy_symbols(source, m)}
-                   for m in FAMILIES[family]}
-    if not markets or not set(markets) <= set(FAMILIES[family]):
-        raise ValueError('markets must belong to one exchange family')
-    result = dict(source, family=family, markets=list(markets), market_settings=markets)
-    result.pop('exchanges', None)
-    result['redundancy'] = {**DEFAULTS, **source.get('redundancy', {}), **selected.get('redundancy', {})}
-    result['metadata'] = {}
+        raise ValueError(f'no configured markets for {family}')
+    result = {**deepcopy(CONNECTION_DEFAULTS), **source.get('binance', {})} if family == 'binance' else {}
+    result.update(family=family, markets=list(markets), market_settings=markets, metadata={},
+                  proxy=source.get('proxy','environment'), rest_timeout=source.get('rest_timeout',12),
+                  redundancy={**DEFAULTS, **source.get('redundancy', {})})
     for market, settings in markets.items():
         validate_market(result, market, settings)
     for name in DEFAULTS:
         if type(DEFAULTS[name]) in (int, float) and result['redundancy'][name] <= 0:
             raise ValueError(f'redundancy.{name} must be positive')
-    if not isinstance(result['redundancy']['compress_raw'], bool): raise ValueError('compress_raw must be boolean')
     if type(result['redundancy']['group_size']) is not int: raise ValueError('group_size must be a positive integer')
     wait = result['redundancy'].get('spool_capacity_wait_seconds', 10)
     if type(wait) not in (int, float) or not 0 <= wait <= TIMEOUT_MAX:
@@ -88,14 +111,15 @@ def group_config(family, path=None):
 def validate_market(config, market, settings):
     # 商品代碼與 channel 按市場檢查；不把其他市場代碼默默轉換。
     # 整理商品與頻道後呼叫對應 adapter，將來源及連續性規則寫回設定。
-    symbols = settings.get('symbols', adapter(market).default_symbols(market))
-    channels = settings.get('channels', adapter(market).channels(market))
+    symbols = settings['symbols']
+    channels = settings['channels']
     if not symbols or len(set(symbols)) != len(symbols):
         raise ValueError('empty or duplicate symbols')
     if any(not s.isascii() or not s.replace('-', '').isalnum() for s in symbols):
         raise ValueError('invalid symbol')
-    if not channels or len(set(channels)) != len(channels) or not set(channels) <= set(adapter(market).channels(market)):
-        raise ValueError('unknown or duplicate channel')
+    if (not isinstance(channels, list) or not channels or any(not isinstance(c,str) for c in channels)
+            or len(set(channels)) != len(channels) or not set(channels) <= set(adapter(market).channels(market))):
+        raise ValueError(f'{market}: unknown or duplicate channel')
     # 新報價幣的連寫商品可明確登記基礎資產，分組時無須額外連線查詢。
     overrides = settings.get('base_assets', {})
     if not isinstance(overrides, dict) or not set(overrides) <= set(symbols):
@@ -155,32 +179,8 @@ def source_inventory(config):
             for symbol in settings['symbols'] for channel in settings['channels']}
 
 
-def preflight(config):
-    # 不連線的容量與嚴格換代檢查；交易所即時限額在正式啟動後再核對。
-    # 以臨時排程資料庫推算容量，並列出無法用原生身分驗證換線的來源。
-    import tempfile
-    from .network.rest_schedule import Schedule
-    blocked = {key(f): 'no_reliable_native_identity' for f in configured_feeds(config)
-               if f['channel'] not in adapter(f['exchange']).replica_strong_channels}
-    with tempfile.TemporaryDirectory() as root:
-        schedule = Schedule(Path(root) / 'schedule.sqlite', config)
-        try: capacity = schedule.capacity_summary()
-        finally: schedule.close()
-    return dict(handover_policy='strict', variant_policy='preserve_originals',
-                rotation_blockers=blocked, rest_capacity=capacity, limits_verified_online=False)
-
-
-def identity(config, image):
-    # 不包含 worker 名稱與暫存路徑，使 A/B/C 的驗證身分完全相同。
-    # 回傳設定、程式與映像三個身分欄位，供 worker 連回主管時核對。
-    return {'config_hash': config['config_hash'], 'code_hash': code_version(), 'image': image}
-
-
-def local_paths(root):
-    # 控制 socket 使用短路徑；Docker 與本機測試共用相同目錄結構。
-    # 將正式 raw、持久 spool、控制目錄和 IPC socket 的位置交給各元件。
-    root = Path(root).resolve()
-    socket = root / '_state' / 'ingest.sock'
-    if len(str(socket).encode()) > 90: socket = Path('/tmp') / ('collector-' + fingerprint(str(root))[:24] + '.sock')
-    return {'root': root, 'control': root / '_state', 'socket': socket,
-            'spool': root / '_spool', 'raw': root / 'raw'}
+def identity(config):
+    # 不包含 worker 名稱與暫存路徑，使 A/B 的驗證身分完全相同。
+    # 回傳設定與程式的內容指紋，供固定席位開啟批次時核對。
+    contents = {k:v for k,v in config.items() if k != 'config_hash'}
+    return {'config_hash': fingerprint(contents), 'code_hash': code_version()}

@@ -7,8 +7,8 @@ import time
 
 from common import LOG
 from common.segments import validate_worker_mark, worker_stop_bounds
-from ...runtime.capture import exclusive
-from ...runtime.leadership import publish
+from ...runtime.redundancy import identity
+from ...runtime.state import exclusive, publish, read
 from ...runtime.network.rest_schedule import Schedule
 from ...runtime.replicas.replica_monitor import Monitor
 from ..archive.channels import archive_run, verify_range
@@ -25,6 +25,7 @@ CREATE INDEX IF NOT EXISTS capture_cleanup ON capture_segments(required_output) 
 CREATE INDEX IF NOT EXISTS capture_reserved ON capture_segments(worker) WHERE required_output IS NULL;
 CREATE TABLE IF NOT EXISTS capture_frontiers(worker TEXT PRIMARY KEY,boundary REAL);
 CREATE TABLE IF NOT EXISTS capture_sort(worker TEXT PRIMARY KEY,last_us INTEGER);
+CREATE TABLE IF NOT EXISTS verified_inputs(worker TEXT PRIMARY KEY,last INTEGER);
 """
 
 
@@ -43,20 +44,22 @@ def marker(folder, slot):
 
 def next_segment(store, slot, mark):
     # 僅接受已發布標記的連續檔；崩潰後從尚未完成的同一份摘要繼續。
-    row = store.db.execute('SELECT coalesce(max(last),0) FROM capture_segments WHERE worker=? AND required_output IS NOT NULL',
-                           (slot,)).fetchone()
+    row = store.db.execute('SELECT max(coalesce((SELECT max(last) FROM capture_segments WHERE worker=? AND '
+                           'required_output IS NOT NULL),0),coalesce((SELECT last FROM verified_inputs WHERE worker=?),0))',
+                           (slot,slot)).fetchone()
     first = row[0] + 1
     if first-1 > mark['last']:
         raise ValueError(f'worker watermark moved backwards: {slot}')
     if first > mark['last']:
         return None
-    path = store.root / 'workers' / slot / f'{first:020d}.jsonl'
+    folder = store.folders.get(slot,store.root/'workers'/slot)
+    path = folder / f'{first:020d}.jsonl'
     info = json.loads(path.with_suffix('.ready').read_bytes())
-    if (info['worker'] != slot or info['first'] != first or type(info['last']) is not int
+    if (info['worker'] != mark['worker'] or info['first'] != first or type(info['last']) is not int
             or not first <= info['last'] <= mark['last'] or info['boundary'] > mark['boundary']
             or type(info['closed']) not in (int,float)):
         raise ValueError(f'invalid completed segment: {path}')
-    return path, info
+    return path, dict(info,worker=slot)
 
 
 def advance(store, slot, boundary):
@@ -83,9 +86,10 @@ def reserve_inputs(store, group):
 
 
 class MergeBatch:
-    def __init__(self, store):
+    def __init__(self, store, progress):
         # 每路僅預讀一筆；跨檔的一批交付仍原子提交各席位游標。
         self.store = store
+        self.progress = progress
         self.rows = []
         self.size = self.completed = 0
 
@@ -100,6 +104,8 @@ class MergeBatch:
         # 須於分段完成或退出本輪前提交最後一批。
         if self.rows:
             self.store.ingest_ordered(self.rows)
+            slot, record = self.rows[-1]
+            self.progress('merge', record['delivery_sequence'], slot)
             self.rows.clear()
             self.size = 0
 
@@ -122,6 +128,10 @@ class MergeBatch:
 
 def worker_stream(store, slot, mark, cutoff, batch, stopped, observed):
     # 沿連續的 delivery_sequence 跨檔讀取。空席位回傳已排空水位；年齡不足的段不可越過。
+    if slot=='legacy':
+        from .predecessor import legacy_stream
+        yield from legacy_stream(store,mark,batch)
+        return
     db = store.db
     previous = db.execute('SELECT boundary FROM capture_frontiers WHERE worker=?',(slot,)).fetchone()
     boundary = previous[0] if previous else 0
@@ -139,19 +149,21 @@ def worker_stream(store, slot, mark, cutoff, batch, stopped, observed):
                 # 時鐘倒退仍保留 worker 順序與原接收時間。重開部分段從原文重建同一排序鍵。
                 order = max(order, record['local_timestamp'])
                 if record['delivery_sequence'] > cursor:
+                    if slot in store.folders:
+                        record.update(source_run_id=mark['run_id'],source_slot=mark['worker'])
                     yield order, record, size
         batch.finish(info,order)
         boundary = max(boundary,info['boundary'])
         order = max(order, int(boundary * 1_000_000))
     # 正常封尾且已讀盡的席位在讀標記前不會再接收；重啟的新資料沿用此排序水位。
-    boundary = max(mark['boundary'], observed if mark['stopped'] else 0,boundary)
+    boundary = max(mark['boundary'], observed if mark['stopped'] and not store.continuous else 0,boundary)
     advance(store,slot,boundary)
-    yield float('inf') if stopped else int(boundary * 1_000_000), None, 0
+    yield float('inf') if stopped or mark.get('retiring') else int(boundary * 1_000_000), None, 0
 
 
-def merge_streams(store, marks, cutoff, limit, observed, report):
+def merge_streams(store, marks, cutoff, limit, observed, report, progress):
     # 只有兩路未處理的首筆或可靠水位都在前方，才能分配正式 seq。
-    batch = MergeBatch(store)
+    batch = MergeBatch(store, progress)
     stopped = all(mark['stopped'] for mark in marks.values())
     with ExitStack() as stack:
         streams = {s:stack.enter_context(closing(worker_stream(store,s,m,cutoff,batch,stopped,observed)))
@@ -174,7 +186,7 @@ def merge_streams(store, marks, cutoff, limit, observed, report):
     return batch.completed
 
 
-def clean_workers(store, verified, previous):
+def clean_workers(store, verified, previous, progress):
     # 刪除授權與實體刪除分兩步，兩者之間中斷可安全重做且不會越過已驗序號。
     query = ('SELECT worker,first,last,digest,cleaned,start_output,required_output FROM capture_segments '
              'WHERE cleaned<2 AND required_output<=? ORDER BY start_output,worker,first')
@@ -182,11 +194,13 @@ def clean_workers(store, verified, previous):
     rechecked = 0
     for *_, start, end in store.db.execute(query,(verified,)):
         if min(end,previous) > max(start,rechecked):
-            verify_range(store.root,max(start,rechecked),min(end,previous))
+            verify_range(store.root,max(start,rechecked),min(end,previous),progress)
             rechecked = min(end,previous)
     cleaned = 0
-    for slot, first, last, digest, state, start, end in store.db.execute(query,(verified,)):
-        path = store.root/'workers'/slot/f'{first:020d}.jsonl'
+    ordered = query.replace('ORDER BY start_output,worker,first','ORDER BY worker,first')
+    for slot, first, last, digest, state, start, end in store.db.execute(ordered,(verified,)):
+        folder = store.folders.get(slot,store.root/'workers'/slot)
+        path = folder/f'{first:020d}.jsonl'
         ready = path.with_suffix('.ready')
         if not state or path.exists():
             verify_input(path, dict(first=first,last=last,sha256=digest))
@@ -200,7 +214,10 @@ def clean_workers(store, verified, previous):
         sync_directory(path.parent)
         with store.db:
             store.db.execute('UPDATE capture_segments SET cleaned=2 WHERE worker=? AND first=?',(slot,first))
+            store.db.execute('INSERT INTO verified_inputs VALUES(?,?) ON CONFLICT(worker) DO UPDATE SET '
+                             'last=max(last,excluded.last)',(slot,last))
         cleaned += 1
+        progress('cleanup', last, slot)
     return cleaned
 
 
@@ -218,7 +235,6 @@ def finalize_run(store, manifest):
         if store.db.execute('SELECT 1 FROM capture_segments WHERE cleaned<>2 LIMIT 1').fetchone():
             raise ValueError('archive verification or worker cleanup pending')
         monitor = Monitor(store, manifest['config'])
-        monitor.health([])
         health = monitor.stopped()
         finalized = time.time_ns()//1000
         end,basis = worker_stop_bounds(manifest,marks,finalized)
@@ -234,7 +250,8 @@ def check_gaps(store):
     monitor.resolve_gaps()
     requests = monitor.snapshot_requests()
     if requests:
-        with closing(Schedule(store.root/'_state/schedule.sqlite',store.config)) as schedule:
+        from .cohorts import schedule_path
+        with closing(Schedule(schedule_path(store.root),store.config)) as schedule:
             for gap, feed in requests:
                 market, symbol, _ = feed.split('/')
                 schedule.request_snapshot(market,symbol)
@@ -255,43 +272,90 @@ def job_status(root):
         publish(path,dict(ok=True, updated=time.time(), **result))
 
 
+def progress_reporter(root, run_id):
+    # 長輪次每 30 秒最多發布一次已完成的工作，探針讀檔即可觀察批內進度。
+    next_report = time.monotonic() + 30
+    def record(phase, seq, worker=None):
+        # 合併與回收用各席的交付序號，歸檔與重驗用正式序號。
+        nonlocal next_report
+        now = time.monotonic()
+        if now >= next_report:
+            next_report = now + 30
+            try:
+                publish(root/'_state/archive-progress.json',
+                        dict(run_id=run_id, updated=time.time(), phase=phase, seq=seq, worker=worker))
+            except OSError as exc:
+                LOG.warning('event=archive_progress_unwritable reason=%s', exc)
+    return record
+
+
 def merge_once(root, buffer_seconds=300, finalize=False, limit=64):
     # 合併器可由 cron 或常駐容器執行；磁碟、收據或校驗失敗保留待處理輸入。
     if not 180 <= buffer_seconds <= 300:
         raise ValueError('buffer must be 180..300 seconds')
     root = Path(root).resolve()
-    manifest = json.loads((root/'manifest.json').read_bytes())
-    if manifest.get('capture_mode') != 'sealed_workers':
-        raise ValueError('merge-once requires a fixed-worker capture directory')
-    with (exclusive(root/'.collector.lock',shared=True), exclusive(root/'_state'/'merge.lock'),
-          job_status(root) as report):
-        marks = {slot: marker(root/'workers'/slot,slot) for slot in SLOTS}
-        observed = time.time()
-        for slot,mark in marks.items():
-            if mark:
-                validate_worker_mark(manifest,slot,mark,time.time_ns()//1000)
-        if not all(marks.values()):
-            if finalize:
-                raise ValueError('both worker watermarks required for finalization')
-            report.update(waiting_for=[slot for slot, mark in marks.items() if mark is None], groups=0, cleaned=0)
-            return report
-        with closing(MergeStore(root,manifest['config'])) as store:
-            return merge_marked(store,manifest,marks,buffer_seconds,limit,observed,report,finalize)
+    with exclusive(root/'.collector.lock',shared=True), exclusive(root/'_state'/'merge.lock'):
+        manifest = json.loads((root/'manifest.json').read_bytes())
+        if manifest.get('archive_id'):
+            raise ValueError('capture cohort belongs to the persistent merger; use output/raw/merged/<exchange>')
+        if manifest.get('capture_mode') != 'sealed_workers' or manifest.get('archive_layout_version') != 2:
+            raise ValueError('merge-once requires a daily-archive capture run; finish older runs with their original release')
+        receipt = read(root/'_state/reclaim.json')
+        if receipt:
+            if (manifest.get('status')!='stopped' or receipt.get('run_id')!=manifest['run_id']
+                    or receipt.get('status') not in ('verified','complete') or receipt.get('raw_records')!=manifest['raw_records']):
+                raise ValueError('inconsistent reclamation receipt')
+            return dict(groups=0,segments=0,cleaned=0,verified_through_seq=manifest['raw_records'])
+        with job_status(root) as report:
+            return merge_run(root,manifest,buffer_seconds,finalize,limit,report)
+
+
+def merge_run(root, manifest, buffer_seconds, finalize, limit, report):
+    # 收據尚未完成結案回收時，沿用原寫入者身分處理兩席水位。
+    if manifest.get('continuous'):
+        from .cohorts import collect
+        return collect(root,manifest,buffer_seconds,limit,report,finalize)
+    if manifest.get('identity') != identity(manifest['config']):
+        raise ValueError('capture code or configuration mismatch; use the release that created this run')
+    marks = {slot: marker(root/'workers'/slot,slot) for slot in SLOTS}
+    observed = time.time()
+    for slot,mark in marks.items():
+        if mark:
+            validate_worker_mark(manifest,slot,mark,time.time_ns()//1000)
+    if not all(marks.values()):
+        if finalize:
+            raise ValueError('both worker watermarks required for finalization')
+        report.update(waiting_for=[slot for slot, mark in marks.items() if mark is None], groups=0, cleaned=0)
+        return report
+    with closing(MergeStore(root,manifest['config'])) as store:
+        return merge_marked(store,manifest,marks,buffer_seconds,limit,observed,report,finalize)
 
 
 def merge_marked(store, manifest, marks, buffer_seconds, limit, observed, report, finalize):
     # 通過席位身分與時界核對後才開啟交付、歸檔與原檔回收。
     root = store.root
+    progress = progress_reporter(root, manifest['run_id'])
     store.db.executescript(SCHEMA)
-    groups = merge_streams(store, marks, observed-buffer_seconds, limit, observed, report)
+    groups = merge_streams(store, marks, observed-buffer_seconds, limit, observed, report, progress)
     check_gaps(store)
-    result = archive_run(root,buffer_seconds,limit=limit)
-    cleaned = clean_workers(store,result['verified_through_seq'],result['previous_verified_seq'])
+    result = archive_run(root,buffer_seconds,limit=limit,progress=progress)
+    cleaned = clean_workers(store,result['verified_through_seq'],result['previous_verified_seq'],progress)
     if finalize and manifest['status'] != 'stopped':
         finalize_run(store,manifest)
-        if store.cold.binding:
-            archive_run(root,buffer_seconds,limit=0)
-    report.update(result,groups=groups,cleaned=cleaned,index_maintenance=store.archive.maintain(store.options,store.cold))
+    if store.continuous:
+        from .cohorts import publish_coverage
+        boundary = publish_coverage(store,marks,result)
+        maintenance = store.archive.prune(boundary,result['verified_through_seq'],store.options['archive_batch_size'])
+        from .cohorts import backlog
+        report.update(backlog(store,marks))
+    else:
+        maintenance = store.archive.maintain(store.options)
+    report.update(result,groups=groups,cleaned=cleaned,index_maintenance=maintenance)
+    # 收尾可能再次核對缺口，發布健康檔前取最後狀態。
+    rows = store.db.execute("SELECT feed,sum(resolved=0),sum(resolved=2) FROM gaps "
+                            "WHERE worker='__merged__' AND resolved<>1 GROUP BY feed ORDER BY feed")
+    report['merged_sequence_gaps'] = {feed: dict(pending=pending, uncovered=uncovered)
+                                      for feed, pending, uncovered in rows}
     LOG.info('event=worker_merge_complete groups=%d cleaned=%d archive_seq=%d',
              groups,cleaned,result['verified_through_seq'])
     return report

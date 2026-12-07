@@ -63,7 +63,7 @@ class PipelineBoundaryTests(unittest.TestCase):
     def test_cross_cut_waits_for_immature_peer_then_orders_quotes(self):
         # B 第二段的快照先於 A 第一段的增量，B 尚未成熟時連 A 的已封檔也須保留。
         run = self.root/'run'
-        capture.initialize_run(run,old.config('bybit'),'fixture')
+        capture.initialize_run(run,old.config('bybit'))
         a = ready(run,'A',[book(2,90,False)],DAY+120)
         trade = native('bybit','bybit','publicTrade','BTCUSDT',1,MID+5_000_000)
         ready(run,'B',[trade],DAY+10)
@@ -98,13 +98,21 @@ class PipelineBoundaryTests(unittest.TestCase):
         trade = native('bybit','bybit','publicTrade','BTCUSDT',1,MID+2_000_000)
         rows = [book(1,1,True),trade,book(2,3,False)]
         with closing(old.MergeStore(run,config)) as store:
-            old.send(store,'A',rows)
-        atomic_json(run/'manifest.json',dict(schema_version=3,status='stopped',run_id='scope',started_us=MID-1,
+            for position, row in enumerate(rows,1):
+                old.send(store,'A',[row],position)
+                store.seal()
+        atomic_json(run/'manifest.json',dict(schema_version=3,archive_layout_version=2,capture_mode='sealed_workers',status='stopped',run_id='scope',started_us=MID-1,
                     ended_us=MID+5_000_000,raw_records=3,config=config))
         with closing(sqlite3.connect(run/'_state/merge.sqlite')) as db,db:
             db.execute('UPDATE sealed_at SET closed=0')
         archive.archive_run(run)
-        next((run/'archive').rglob('*_publicTrade_*.gz')).unlink()
+        with closing(sqlite3.connect(run/'archive/catalog.sqlite')) as db:
+            name, offset = db.execute('SELECT path,start FROM members JOIN sources ON members.source=sources.name '
+                                      'WHERE sources.first=2').fetchone()
+        with (run/'archive'/name).open('r+b') as stream:
+            stream.seek(offset)
+            stream.write(b'bad')
+
         report = norm.replay(norm.mapper_for('bybit'),run,out)
         self.assertEqual(report['rows']['bybit/quotes/2024-01-01_BTCUSDT.csv'],2)
         gap = next(w for w in report['recovery_warnings'] if w['reason']=='sequence gap')
@@ -199,7 +207,7 @@ class PipelineBoundaryTests(unittest.TestCase):
     def test_active_peer_after_gracefully_stopped_worker(self):
         # 正常停妥的 A 已無待交付原文，B 的成熟檔可前進；重新啟動 A 仍保有耐久排序水位。
         run = self.root/'fixed'
-        capture.initialize_run(run,old.config(),'fixture')
+        capture.initialize_run(run,old.config())
         ready(run,'A',[],DAY)
         ready(run,'B',[old.event(local=MID+600_000_000)],DAY+660)
         atomic_json(run/'workers/B/sealed.json',dict(worker='B',last=1,boundary=DAY+660,stopped=False))
@@ -226,22 +234,20 @@ class PipelineBoundaryTests(unittest.TestCase):
 
     def test_cold_index_failure_rolls_back_ordered_prefix_before_retry(self):
         # 同批第一筆已索引後第二筆讀冷盤失敗，重跑前連第一筆的正式 seq 也不能提前提交。
-        cold = importlib.import_module('01_collector.storage.archive.cold')
         run = self.root/'run'
         config = old.config()
         entries = [(who,dict(old.event(number=n,local=MID+n),delivery_sequence=seq))
                    for who,n,seq in [('A',1,1),('B',2,1),('A',3,2)]]
         with closing(old.MergeStore(run,config)) as store:
             store.db.executescript(merge.SCHEMA)
-            store.cold.populated = True
             consume = store.consume
             def fault(who,record):
                 # 僅封鎖 B，使繼續處理 A 的錯誤實作會立即被看見。
                 if who=='B':
-                    raise cold.HistoryUnavailable('injected cold outage')
+                    raise OSError('injected history index outage')
                 return consume(who,record)
             with patch.object(store,'consume',side_effect=fault):
-                with self.assertRaisesRegex(Exception,'waiting for cold history'):
+                with self.assertRaisesRegex(Exception,'history index outage'):
                     store.ingest_ordered(entries)
             self.assertEqual(store.db.execute('SELECT seq,written FROM output').fetchone(),(0,0))
             self.assertEqual((store.cursor('A'),store.cursor('B')),(0,0))
@@ -271,7 +277,7 @@ class PipelineBoundaryTests(unittest.TestCase):
     def test_live_same_day_requires_both_durable_receive_frontiers(self):
         # 指定非午夜結束時刻，兩席都走完額外兩分鐘才開放同一份凍結前綴。
         run = self.root/'live'
-        capture.initialize_run(run,old.config(),'fixture')
+        capture.initialize_run(run,old.config())
         end = MID+15_000_000
         for who in ('A','B'):
             ready(run,who,[],(end+MARGIN_US-1)/1e6)

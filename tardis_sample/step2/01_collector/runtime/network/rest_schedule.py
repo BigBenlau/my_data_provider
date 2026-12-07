@@ -231,8 +231,8 @@ class Schedule:
                             (market, symbol, policy.snapshot))
 
     def capacity_summary(self):
-        # 主管讀取實際生效週期，讓容量不足的降頻在唯一運行日誌中可見。
-        # 依市場和來源彙整商品數、有效間隔及暖機進度，供主管輸出容量日誌。
+        # 可查詢實際生效週期，讓容量不足的降頻在唯一運行日誌中可見。
+        # 依市場和來源彙整商品數、有效間隔及暖機進度，供分析配額有效容量。
         query = '''SELECT market,channel,max(interval),count(*) FROM jobs
             WHERE symbol<>'' GROUP BY market,channel'''
         result = []

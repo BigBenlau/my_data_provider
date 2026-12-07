@@ -1,4 +1,4 @@
-"""按不可變的成員範圍讀取每日 channel gzip，還原每個原始封段。"""
+"""依收據讀取每日混合或逐頻道 gzip，還原每個原始封段。"""
 from contextlib import closing, contextmanager, ExitStack
 import gzip
 import hashlib
@@ -145,7 +145,7 @@ def verified_member(directory, member, *, decoded=False):
             yield record['seq'], record if decoded else line
 
 
-def merged_lines(directory, members, warn=None, fallback=None, recovered=None, verify_first=False, extra_receipts=None, *, decoded=False):
+def merged_lines(directory, members, warn=None, fallback=None, recovered=None, verify_first=False, extra_receipts=None, *, check_compressed=False, decoded=False):
     # 一次只打開同一原始封段用到的來源，各頻道目前一行參與歸併。
     def readable(member):
         # 任一頻道損壞時，02 仍可處理其他頻道並由原始序號定位缺失。
@@ -156,7 +156,7 @@ def merged_lines(directory, members, warn=None, fallback=None, recovered=None, v
             if verify_first or receipt_path:
                 source = verified_member(directory, member, decoded=decoded)
             else:
-                source = member_lines(directory, member, precheck=warn is not None, decoded=decoded)
+                source = member_lines(directory, member, precheck=warn is not None or check_compressed, decoded=decoded)
             for seq,line in source:
                 last = seq
                 yield seq,line
@@ -195,6 +195,11 @@ def missing_scopes(root, source, part, catalog_path=None, run_id=None):
         count = db.execute('SELECT sum(rows) FROM members WHERE source=?',(source,)).fetchone()[0]
         if not span or count != span[1]-span[0]+1:
             return []
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='member_feeds'").fetchone():
+            # 每日混合檔的一個成員可能包含多個市場、頻道與商品。
+            rows = db.execute('SELECT f.market,f.channel,f.symbol,f.first,f.last FROM member_feeds f '
+                              'JOIN members m USING(path,start) WHERE m.source=? AND m.path=?', (source,part))
+            return [dict(exchange=m,channel=c,symbol=s,first_seq=a,last_seq=b) for m,c,s,a,b in rows]
         partition = db.execute('SELECT market,channel FROM parts WHERE path=?',(part,)).fetchone()
         if not partition:
             return []

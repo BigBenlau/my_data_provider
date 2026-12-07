@@ -13,11 +13,13 @@ if not __package__:
     __package__ = '01_collector.ops'
 
 from .ws_health import check
+from ..runtime.state import read
 
 
 def rest_issues(root, config, now):
     # 同出口 REST 任一席位成功都有效；有租約而從未成功的請求不能當成健康。
-    uri = (root/'_state/schedule.sqlite').resolve().as_uri()+'?mode=ro'
+    from ..storage.segments.cohorts import schedule_path
+    uri = schedule_path(root).resolve().as_uri()+'?mode=ro'
     issues = []
     with closing(sqlite3.connect(uri,uri=True)) as db:
         query = ('SELECT jobs.id,interval,due,last_success FROM jobs LEFT JOIN progress USING(id)')
@@ -30,23 +32,47 @@ def rest_issues(root, config, now):
     return issues
 
 
-def inspect(root, slot=None, archive_only=False, max_age=900, repair=False):
-    # 只開啟狀態檔與資料庫的唯讀連線，檢查程序不會領取配額或鎖住行情。
-    now = time.time()
-    if archive_only:
-        job = json.loads((root/'_state/archive-health.json').read_bytes())
-        if not job['ok'] or job.get('waiting_for') or now-job['updated'] > max_age:
-            return [f'archive job late, failed, or waiting for worker: {job}']
-        maintenance = job.get('index_maintenance',{})
-        if maintenance.get('cold_error'):
-            return [f"history index copy failed: {maintenance['cold_error']}"]
-        if job.get('blocked_by_frontier_us') and now-job['oldest_blocked_receive_us']/1e6>max_age:
-            return [f"mature input blocked by receive frontier: {job['blocked_by_frontier_us']}"]
-        for who in ('A','B'):
-            mark = json.loads((root/'workers'/who/'sealed.json').read_bytes())
-            if not mark['stopped'] and now-mark['boundary'] > max_age:
-                return [f'{who}: segment sealing stalled']
+def archive_issues(root, now=None, max_age=900):
+    # 完整輪次與批內進度各自保留。磁碟錯誤、過期的排序水位及停封的席位優先回報。
+    job = read(root/'_state/archive-health.json')
+    checked = time.time() if now is None else now
+    if not isinstance(job, dict) or (job and type(job.get('ok')) is not bool):
+        return ['invalid archive health report']
+    if job and not job['ok']:
+        return [f"archive job failed: {job.get('error', 'unknown error')}"]
+    if job.get('blocked_by_frontier_us') and checked-job['oldest_blocked_receive_us']/1e6 > max_age:
+        return [f"mature input blocked by receive frontier: {job['blocked_by_frontier_us']}"]
+    registry = read(root/'_state/cohorts.json')
+    folders = [root/'inputs'/n for n in registry.values()] if registry else [root]
+    for folder,slot in ((f,s) for f in folders for s in ('A','B')):
+        mark = read(folder/'workers'/slot/'sealed.json')
+        if not mark:
+            return [f'{folder.name}/{slot}: waiting for first sealed segment']
+        if not mark['stopped'] and checked-mark['boundary'] > max_age:
+            return [f'{folder.name}/{slot}: segment sealing stalled']
+    finished = job.get('updated', 0)
+    if job and (type(finished) not in (int, float) or finished <= 0):
+        return ['invalid archive completion timestamp']
+    if job and not job.get('waiting_for') and 0 <= checked - finished <= max_age:
         return []
+    progress = read(root/'_state/archive-progress.json')
+    checked = time.time() if now is None else now
+    updated = progress.get('updated') if isinstance(progress, dict) else None
+    if (type(updated) in (int, float) and updated > finished and 0 <= checked - updated <= max_age
+            and progress.get('phase') in ('merge','archive','recheck','cleanup')
+            and type(progress.get('seq')) is int and progress['seq'] > 0
+            and progress.get('run_id') and progress['run_id'] == read(root/'manifest.json').get('run_id')):
+        return []
+    if job.get('waiting_for'):
+        return [f"archive waiting for sealed workers: {job['waiting_for']}"]
+    return [f"no recent archive completion or progress within {max_age}s (verified_seq={job.get('verified_through_seq')})"]
+
+
+def inspect(root, slot=None, archive_only=False, max_age=900, repair=False):
+    # 探針只讀取歸檔狀態；席位的受控修復另由修復模式啟用。
+    if archive_only:
+        return archive_issues(root, max_age=max_age)
+    now = time.time()
     config = json.loads((root/'manifest.json').read_bytes())['config']
     issues = check(root,config,slot,now,repair)
     return issues + rest_issues(root,config,now)

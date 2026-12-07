@@ -79,6 +79,9 @@ class ReplayJournal:
             item['sealed_through_seq'] = manifest['sealed_through_seq']
             item['live_coverage'] = 'both_worker_watermarks' if manifest.get('capture_mode')=='sealed_workers' else 'legacy_sealed_prefix'
             item['requested_receive_through_us'] = manifest.get('requested_receive_through_us')
+            if manifest.get('continuous'):
+                item.update(live_coverage='verified_archive',verified_receive_through_us=manifest['verified_receive_through_us'],
+                            predecessor=manifest.get('predecessor'))
         self.db.execute('UPDATE runs SET input=? WHERE path=?', (json.dumps(item, ensure_ascii=False), str(root)))
 
     def finish_input(self, root, count, unverified_raw_segments, replay_through_seq):

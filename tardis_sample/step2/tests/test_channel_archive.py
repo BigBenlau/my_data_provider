@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import hashlib
 import importlib
+from itertools import count
 import json
 from pathlib import Path
 import shutil
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import test_redundancy as old
 from common.channel_archive import archive_sources
 from common.segments import open_sealed, sealed_snapshot
@@ -21,6 +22,7 @@ archive = importlib.import_module('01_collector.storage.archive.channels')
 merge = importlib.import_module('01_collector.storage.segments.merge')
 sealer = importlib.import_module('01_collector.storage.segments.worker')
 capture = importlib.import_module('01_collector.runtime.capture')
+probe = importlib.import_module('01_collector.ops.capture_health')
 norm = importlib.import_module('02_normalize_tardis.normalization')
 Spool = importlib.import_module('01_collector.storage.delivery').Spool
 DAY = 1704067200
@@ -74,7 +76,7 @@ class ArchiveTests(unittest.TestCase):
     def start(self, root, family='binance'):
         # 共用實際啟動程式建立可恢復的固定席位批次。
         config = old.config(family)
-        capture.initialize_run(root,config,'fixture')
+        capture.initialize_run(root,config)
         return config
 
     def test_five_markets_match_legacy_and_portable_replay(self):
@@ -97,7 +99,7 @@ class ArchiveTests(unittest.TestCase):
                 shutil.copy2(root/'manifest.json',legacy/'manifest.json')
                 self.assertEqual(list(old.read_records(root)), list(old.read_records(legacy)))
                 paths = list((root/'archive').rglob('*.jsonl.gz'))
-                self.assertEqual([p.name for p in paths],[f'{market}_{channel}_2024-01-01_p001.jsonl.gz'])
+                self.assertEqual([p.name for p in paths],['2024-01-01.jsonl.gz'])
                 self.assertEqual([json.loads(l)['seq'] for l in gzip.decompress(paths[0].read_bytes()).splitlines()],[1,2,3])
                 self.assertEqual(list((root/'workers').rglob('*.jsonl')),[])
                 portable = base/'backup'
@@ -139,6 +141,120 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(alien.exists())
         with self.assertRaises(ValueError):
             merge.merge_once(self.root,179)
+
+    def test_archive_health_tracks_merged_gap_until_peer_covers_it(self):
+        # 同輪歸檔可成功且有待核對的缺口；跨輪超時和遲到的另一席都要反映在 JSON。
+        self.start(self.root)
+        feed = 'binance-futures/BTCUSDT/depth@0ms'
+        ready(self.root, 'A', [old.event('depth@0ms', n) for n in (1, 3)], DAY)
+        self.assertNotIn('merged_sequence_gaps', merge.merge_once(self.root))
+        ready(self.root, 'B', [], DAY)
+        health = self.root / '_state/archive-health.json'
+        merge.merge_once(self.root)
+        report = json.loads(health.read_bytes())
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['verified_through_seq'], 2)
+        self.assertEqual(report['merged_sequence_gaps'], {feed: dict(pending=1, uncovered=0)})
+        with closing(sqlite3.connect(self.root / '_state/merge.sqlite')) as db, db:
+            db.execute('UPDATE gaps SET created=0')
+        with self.assertLogs('market-data', 'ERROR') as logs:
+            merge.merge_once(self.root)
+        self.assertTrue(any('uncovered_sequence_gap worker=__merged__' in line for line in logs.output))
+        self.assertEqual(json.loads(health.read_bytes())['merged_sequence_gaps'], {feed: dict(pending=0, uncovered=1)})
+        ready(self.root, 'B', [old.event('depth@0ms', 2)], DAY+60)
+        with self.assertLogs('market-data', 'INFO') as logs:
+            merge.merge_once(self.root)
+        covered = [r for r in logs.records if 'single_path_gap_covered' in r.getMessage()]
+        self.assertTrue(covered)
+        self.assertTrue(all(r.levelname == 'INFO' for r in covered))
+        self.assertEqual(json.loads(health.read_bytes())['merged_sequence_gaps'], {})
+
+    def test_long_cycle_publishes_only_committed_progress_before_final_report(self):
+        # 首輪尚未寫完成報告時，以另一連線查已提交的席位游標與歸檔收據。
+        self.start(self.root)
+        for index, slot in enumerate(merge.SLOTS, 1):
+            ready(self.root, slot, [old.event(number=index)], DAY)
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = count(0, 31).__next__
+        save = merge.publish
+        phases = []
+        def observe(path, value):
+            # 進度原子發布的當刻必須已能讀到其對應證據。
+            save(path, value)
+            if path.name != 'archive-progress.json':
+                return
+            self.assertFalse((path.parent/'archive-health.json').exists())
+            phase, seq, slot = value['phase'], value['seq'], value['worker']
+            phases.append(phase)
+            if phase == 'archive':
+                with closing(sqlite3.connect(self.root/'archive/catalog.sqlite')) as db:
+                    self.assertEqual(db.execute('SELECT max(last) FROM sources').fetchone()[0], seq)
+            else:
+                with closing(sqlite3.connect(self.root/'_state/merge.sqlite')) as db:
+                    self.assertGreaterEqual(db.execute('SELECT cursor FROM inputs WHERE worker=?', (slot,)).fetchone()[0], seq)
+                    if phase == 'cleanup':
+                        row = db.execute('SELECT cleaned FROM capture_segments WHERE worker=? AND last=?', (slot, seq))
+                        self.assertEqual(row.fetchone(), (2,))
+            self.assertEqual(probe.inspect(self.root, archive_only=True), [])
+        with patch.object(merge, 'time', clock), patch.object(merge, 'publish', side_effect=observe):
+            report = merge.merge_once(self.root)
+        self.assertEqual(set(phases), {'merge', 'archive', 'cleanup'})
+        self.assertEqual(report['verified_through_seq'], 2)
+        self.assertEqual(probe.inspect(self.root, archive_only=True), [])
+
+    def test_archive_grace_requires_current_run_fresh_committed_work(self):
+        # 完整報告過期後，舊 run、過期或無實際工作量的進度都不能當作存活證據。
+        self.start(self.root)
+        for slot in merge.SLOTS:
+            ready(self.root, slot, [], DAY)
+        job = self.root/'_state/archive-health.json'
+        marker = self.root/'_state/archive-progress.json'
+        run = json.loads((self.root/'manifest.json').read_bytes())['run_id']
+        old.atomic_json(job, dict(ok=True, updated=DAY))
+        self.assertEqual(probe.archive_issues(self.root, DAY+900, 900), [])
+        self.assertTrue(probe.archive_issues(self.root, DAY+901, 900))
+        base = dict(run_id=run, phase='archive', seq=10, updated=DAY+20)
+        for changes in (dict(run_id='other'), dict(seq=0), dict(seq=True), dict(phase='started'),
+                        dict(updated=DAY), dict(updated=DAY+902), dict(updated='bad')):
+            with self.subTest(changes=changes):
+                old.atomic_json(marker, dict(base, **changes))
+                self.assertTrue(probe.archive_issues(self.root, DAY+901, 900))
+        old.atomic_json(marker, base)
+        self.assertEqual(probe.archive_issues(self.root, DAY+901, 900), [])
+        self.assertTrue(probe.archive_issues(self.root, DAY+921, 900))
+        old.atomic_json(job, dict(ok=True, updated=DAY+21, waiting_for=['B']))
+        self.assertTrue(probe.archive_issues(self.root, DAY+22, 900))
+        old.atomic_json(marker, dict(base, updated=DAY+22))
+        self.assertEqual(probe.archive_issues(self.root, DAY+23, 900), [])
+
+    def test_fresh_progress_cannot_hide_archive_errors_or_stalled_sealing(self):
+        # 歸檔失敗、已成熟的排序阻塞和任一席停封段都有各自的告警。
+        self.start(self.root)
+        run = json.loads((self.root/'manifest.json').read_bytes())['run_id']
+        job = self.root/'_state/archive-health.json'
+        old.atomic_json(self.root/'_state/archive-progress.json', dict(run_id=run, phase='merge', seq=5, updated=DAY+999))
+        for changes, issue in ((dict(ok=False, error='disk full'), 'disk full'),
+                               (dict(blocked_by_frontier_us={'B': 1}, oldest_blocked_receive_us=DAY*10**6), 'frontier')):
+            old.atomic_json(job, dict(dict(ok=True, updated=DAY), **changes))
+            self.assertIn(issue, probe.archive_issues(self.root, DAY+1000, 900)[0])
+        old.atomic_json(job, dict(ok=True, updated=DAY))
+        ready(self.root, 'A', [], DAY)
+        self.assertIn('B: waiting', probe.archive_issues(self.root, DAY+1000, 900)[0])
+        ready(self.root, 'B', [], DAY)
+        old.atomic_json(self.root/'workers/B/sealed.json', dict(worker='B', boundary=DAY, stopped=False, last=0))
+        self.assertIn('B: segment sealing stalled', probe.archive_issues(self.root, DAY+1000, 900)[0])
+
+    def test_progress_publication_is_throttled_and_optional(self):
+        # 短輪次不寫額外檔；僅供探針的檔案失敗時，已提交的資料仍可繼續處理。
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = (0, 2, 29, 30, 35, 61)
+        with patch.object(merge, 'time', clock), patch.object(merge, 'publish') as save:
+            save.side_effect = [OSError('progress file unavailable'), None]
+            record = merge.progress_reporter(self.root, 'test')
+            with self.assertLogs('market-data', 'WARNING'):
+                for sequence in range(1, 6):
+                    record('merge', sequence, 'A')
+        self.assertEqual([call.args[1]['seq'] for call in save.call_args_list], [3, 5])
 
     def test_restart_after_archive_commit_rechecks_before_delete(self):
         # 模擬發布後回收前斷電，再破壞成員；重新讀回不成功時兩個原檔必須保留。
@@ -185,26 +301,29 @@ class ArchiveTests(unittest.TestCase):
             old.send(store,'a',rows[:2])
             store.seal()
             old.send(store,'a',rows[2:],start=3)
-        old.atomic_json(root/'manifest.json',dict(schema_version=3,run_id='fixed',status='stopped',
+        old.atomic_json(root/'manifest.json',dict(schema_version=3,archive_layout_version=2,capture_mode='sealed_workers',run_id='fixed',status='stopped',
                         started_us=1,ended_us=(DAY+3)*10**6,raw_records=5,config=config))
         with closing(sqlite3.connect(root/'_state/merge.sqlite')) as db, db:
             db.execute('UPDATE sealed_at SET closed=0')
-        archive.archive_run(root,limit=1,part_bytes=1)
+        archive.archive_run(root,limit=1)
         self.assertEqual([r['seq'] for r in old.read_records(root)],list(range(1,6)))
-        archive.archive_run(root,part_bytes=1)
-        self.assertTrue(list((root/'archive/2023-12-31').rglob('*_trade_*.gz')))
-        self.assertTrue(list((root/'archive/2024-01-01').rglob('*p002.jsonl.gz')))
+        archive.archive_run(root)
+        self.assertEqual(sorted(p.name for p in (root/'archive').glob('*.jsonl.gz')),
+                         ['2023-12-31.jsonl.gz','2024-01-01.jsonl.gz'])
+        with gzip.open(root/'archive/2024-01-01.jsonl.gz','rt') as stream:
+            self.assertEqual([(r['seq'],r['channel']) for r in map(json.loads,stream)],
+                             [(1,'trade'),(2,'ticker'),(4,'trade'),(5,'trade')])
         names = list(archive_sources(root))
         raw = []
         for name,first,last in names:
             with open_sealed(root,name) as stream:
                 raw.extend(json.loads(line)['seq'] for line in stream)
         self.assertEqual(raw,list(range(1,6)))
-        next((root/'archive').rglob('*_ticker_*.gz')).unlink()
+        (root/'archive/2023-12-31.jsonl.gz').unlink()
         report = norm.replay(norm.mapper_for('binance'),root,root/'normalized')
         warnings = report['recovery_warnings']
-        self.assertTrue(any('ticker' in w.get('archive_path','') for w in warnings))
-        self.assertTrue(any((w.get('first_seq'),w.get('last_seq')) == (2,2) for w in warnings))
+        self.assertTrue(any('2023-12-31.jsonl.gz' in w.get('archive_path','') for w in warnings))
+        self.assertTrue(any((w.get('first_seq'),w.get('last_seq')) == (3,3) for w in warnings))
         self.assertEqual(report['raw_records'],4)
 
     def test_real_spool_recovery_and_live_day_frontier(self):
@@ -234,34 +353,17 @@ class ArchiveTests(unittest.TestCase):
         merge.merge_once(self.root)
         self.assertEqual(sealed_snapshot(self.root,'2023-12-31',True),1)
 
-    def test_cold_confirmation_failure_keeps_both_worker_inputs(self):
-        # 副盤校驗完成後熱盤提交中斷，重試須認回同一批成員才可回收原件。
+    def test_catalog_commit_failure_keeps_both_worker_inputs(self):
+        # gzip 寫完且已驗證，收據提交失敗後仍可用原段重試。
         self.start(self.root)
         a = ready(self.root,'A',[old.event(number=1)],DAY)
         b = ready(self.root,'B',[old.event(number=2)],DAY)
-        remote = self.root/'cold-test'
-        old.atomic_json(self.root/'_state/cold.json',{'volume_id':'fixture'})
-        record_source = archive.record_source
-        def interrupt_primary(db, *args):
-            # 副盤先前成功寫入的來源收據必須能在重試後沿用。
-            if Path(db.execute('PRAGMA database_list').fetchone()[2]).is_relative_to(remote):
-                return record_source(db,*args)
-            raise OSError('injected primary commit failure')
-        with patch.object(archive,'volume',return_value=remote):
-            with patch.object(archive,'record_source',side_effect=interrupt_primary):
-                with self.assertRaisesRegex(OSError,'primary commit'):
-                    merge.merge_once(self.root)
-            self.assertTrue(a.exists() and b.exists())
-            self.assertEqual(merge.merge_once(self.root,finalize=True)['cleaned'],2)
-        self.assertEqual(list(old.read_records(remote)),list(old.read_records(self.root)))
-        self.assertEqual(json.loads((remote/'manifest.json').read_bytes())['status'],'stopped')
-        local = next((self.root/'archive').rglob('*.jsonl.gz'))
-        local.unlink()
-        with patch('common.segments.volume',return_value=remote):
-            report = norm.replay(norm.mapper_for('binance'),self.root,self.root/'normalized')
-        self.assertEqual(report['raw_records'],2)
-        self.assertTrue(any(w['reason']=='recovered_from_cold' for w in report['recovery_warnings']))
-        self.assertFalse(any(w['reason']=='sequence gap' for w in report['recovery_warnings']))
+        with patch.object(archive.DailyMember,'commit',side_effect=OSError('catalog failed')):
+            with self.assertRaisesRegex(OSError,'catalog failed'):
+                merge.merge_once(self.root)
+        self.assertTrue(a.exists() and b.exists())
+        self.assertEqual(merge.merge_once(self.root,finalize=True)['cleaned'],2)
+        self.assertEqual([r['seq'] for r in old.read_records(self.root)],[1,2])
 
 
 class CaptureCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -275,8 +377,9 @@ class CaptureCommandTests(unittest.IsolatedAsyncioTestCase):
             stage = Path(__file__).resolve().parents[1]/'01_collector'
             script = str(stage/'01_collect.py')
             config = json.loads((stage/'settings.json').read_bytes())
-            config['exchanges'] = {'binance':dict(markets={'binance-futures':dict(symbols=['BTCUSDT'],channels=['trade'])})}
-            config['futures_ws']['trade'] = [f'ws://127.0.0.1:{port}/binance-futures']
+            config.update(tokens=['BTC'],markets={'binance-futures':['trade']},proxy=None)
+            config['binance'] = {'futures_ws':{'trade':[f'ws://127.0.0.1:{port}/binance-futures'],
+                                               'public':[],'market':[]}}
             config.setdefault('redundancy',{}).update(segment_seconds=1,heartbeat_seconds=.2,min_free_gib=.001)
             path = Path(directory)/'settings.json'
             old.atomic_json(path,config)
@@ -285,6 +388,14 @@ class CaptureCommandTests(unittest.IsolatedAsyncioTestCase):
                 p = await asyncio.create_subprocess_exec(sys.executable,script,*map(str,args),
                             stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT)
                 try:
+                    if args[0] == 'capture':
+                        slot = args[args.index('--slot')+1]
+                        health = root/'workers'/slot/'health.json'
+                        for _ in range(100):
+                            if health.exists() and json.loads(health.read_bytes()).get('written',0) > 2:
+                                break
+                            await asyncio.sleep(.1)
+                        p.terminate()
                     output, _ = await asyncio.wait_for(p.communicate(),30)
                     self.assertEqual(p.returncode,0,output.decode()[-2500:])
                 finally:
@@ -292,7 +403,7 @@ class CaptureCommandTests(unittest.IsolatedAsyncioTestCase):
                         p.kill()
                         await p.wait()
             await asyncio.gather(*(run('capture','--output',root,'--slot',slot,'--exchange','binance',
-                                       '--config',path,'--duration','2') for slot in ('A','B')))
+                                       '--config',path) for slot in ('A','B')))
             self.assertGreaterEqual(fixture.connections,2)
             await run('merge-once','--input',root)
             for folder in (root/'workers/A',root/'workers/B'):

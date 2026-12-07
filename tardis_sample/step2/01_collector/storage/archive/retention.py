@@ -1,10 +1,6 @@
 """已提交資料的無損封存；歷史去重證據不設刪除期限。"""
-from common.segments import checksum
-import gzip
-import hashlib
 import os
 import shutil
-import sqlite3
 from pathlib import Path
 import time
 
@@ -15,46 +11,6 @@ def sync_directory(path):
     descriptor = os.open(path, os.O_RDONLY)
     try: os.fsync(descriptor)
     finally: os.close(descriptor)
-
-
-def compress_segment(path):
-    # 驗證解壓雜湊並持久發布後才移除原檔；中途失敗保留原始資料。
-    # 原件與解壓後的 SHA-256 相同才發布 .gz 檔，之後才可刪原件。
-    if not path.exists():
-        if not path.with_suffix(path.suffix + '.gz').exists(): raise FileNotFoundError(path)
-        return
-    temporary = path.with_suffix(path.suffix + '.gz.tmp'); target = path.with_suffix(path.suffix + '.gz')
-    original = hashlib.sha256()
-    with path.open('rb') as source, temporary.open('wb') as destination:
-        with gzip.GzipFile(filename='', mode='wb', fileobj=destination, compresslevel=1, mtime=0) as compressed:
-            for block in iter(lambda: source.read(1024 * 1024), b''):
-                original.update(block); compressed.write(block)
-        destination.flush(); os.fsync(destination.fileno())
-    verified = hashlib.sha256()
-    with gzip.open(temporary, 'rb') as source:
-        for block in iter(lambda: source.read(1024 * 1024), b''): verified.update(block)
-    if original.digest() != verified.digest(): raise OSError('compressed segment checksum mismatch')
-    os.replace(temporary, target); sync_directory(path.parent)
-    path.unlink(); sync_directory(path.parent)
-
-
-def compress_ready(root, limit=8):
-    # 壓縮只處理已封段的原文；獨立連線不使用 supervisor 的收訊鎖或 CSV 游標。
-    # 從 segments 取有限批次，更新壓縮註記與摘要，回傳本輪完成數。
-    db = sqlite3.connect(Path(root) / '_state' / 'merge.sqlite', timeout=30)
-    try:
-        db.execute('PRAGMA synchronous=FULL')
-        names = db.execute('SELECT name FROM segments WHERE compressed=0 ORDER BY first_seq LIMIT ?', (limit,)).fetchall()
-        for (name,) in names:
-            compress_segment(Path(root) / 'raw' / name)
-            zipped = Path(root)/'raw'/(name+'.gz')
-            digest = checksum(zipped)
-            with db:
-                db.execute('UPDATE segments SET compressed=1 WHERE name=?', (name,))
-                db.execute('UPDATE sealed_at SET bytes=?,digest=? WHERE name=?',(zipped.stat().st_size,digest,name))
-        return len(names)
-    finally:
-        db.close()
 
 
 class IndexArchive:
@@ -142,42 +98,28 @@ class IndexArchive:
         return dict(scanned=scanned,eligible=eligible,copied=copied,removed=removed,held=eligible-removed,cursor=cursor,upper_seq=end,done=done)
 
     def move(self, seconds, limit=2000):
-        # 舊主管每次移一頁，沿用原有筆數回傳約定。
+        # 搬移一頁並回報符合期限的筆數。
         return self.scan_page(seconds,limit)['eligible']
 
-    def maintain(self, options, cold):
+    def maintain(self, options):
         # 原文合併與驗證先完成，餘下按時間預算進行多頁搬移，停機後從提交游標繼續。
         budget = options.get('index_maintenance_seconds',5)
         deadline = time.monotonic()+budget
         age,limit = options['index_hot_seconds'],options['archive_batch_size']
-        stats = dict(pages=0,scanned=0,eligible=0,copied=0,removed=0,held=0,cold_rows=0)
-        hot_done, cold_done = False, not cold.binding
+        stats = dict(pages=0,scanned=0,eligible=0,copied=0,removed=0,held=0)
         while True:
-            if not hot_done:
-                page = self.scan_page(age,limit,refresh_holds=stats['pages']==0)
-                for key in ('scanned','eligible','copied','removed','held'):
-                    stats[key] += page[key]
-                stats.update(pages=stats['pages']+1,cursor=page['cursor'],upper_seq=page['upper_seq'])
-                hot_done = page['done']
-            if cold.binding and not stats.get('cold_error'):
-                try:
-                    batch = cold.prepare(limit,released_only=True)
-                    if batch:
-                        cold.copy_index(batch)
-                        cold.finish(batch)
-                        stats['cold_rows'] += len(batch['seen'])
-                    cold_done = not batch or len(batch['seen']) < limit
-                except (OSError,sqlite3.Error,ValueError) as exc:
-                    stats['cold_error'] = str(exc)
-                    cold_done = True
-            if hot_done and cold_done or time.monotonic()>=deadline:
+            page = self.scan_page(age,limit,refresh_holds=stats['pages']==0)
+            for key in ('scanned','eligible','copied','removed','held'):
+                stats[key] += page[key]
+            stats.update(pages=stats['pages']+1,cursor=page['cursor'],upper_seq=page['upper_seq'])
+            if page['done'] or time.monotonic()>=deadline:
                 break
         cutoff = (time.time()-age)*1e6
         oldest = self.db.execute('SELECT received FROM main.seen WHERE received<? AND '
                                  'NOT EXISTS (SELECT 1 FROM observations o WHERE o.seq=seen.seq) '
                                  'ORDER BY received LIMIT 1',(cutoff,)).fetchone()
-        stats.update(sweep_complete=hot_done,oldest_eligible_us=oldest[0] if oldest else None,
-                     free_hot_bytes=shutil.disk_usage(self.root).free,
-                     backlog=not hot_done or bool(oldest) or not cold_done or bool(stats.get('cold_error')),
+        stats.update(sweep_complete=page['done'],oldest_eligible_us=oldest[0] if oldest else None,
+                     free_bytes=shutil.disk_usage(self.root).free,
+                     backlog=not page['done'] or bool(oldest),
                      elapsed_seconds=max(0,time.monotonic()-deadline+budget))
         return stats

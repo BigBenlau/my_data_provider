@@ -354,8 +354,7 @@ def revised_reports(ours, tardis, out, refs, scope, start, end, cache, history, 
     return result
 
 
-def compare(ours, tardis, output, start, end, *, reference_index=None, local_history=None,
-            require_normalization_report=False, jobs=1, book_ticker_max_keys=DEFAULT_MAX_KEYS, _revise=True):
+def compare(ours, tardis, output, start, end, *, reference_index=None, local_history=None, require_normalization_report=False, jobs=1, book_ticker_max_keys=DEFAULT_MAX_KEYS, _revise=True):
     # 每個 UTC 事件日只比較一次。已索引的其他接收日仍可提供本日事件。
     if start >= end:
         raise ValueError('invalid comparison interval')

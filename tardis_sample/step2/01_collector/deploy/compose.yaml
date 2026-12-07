@@ -1,8 +1,11 @@
 # 五家獨立執行，每個副本只掛載自己交易所的目錄。
 name: step2-capture
 x-base: &base
-  image: &image market-collector:local
+  image: '${COLLECTOR_IMAGE:-${COMPOSE_PROJECT_NAME}-collector}'
+  user: '${COLLECTOR_USER:-0:0}'
   entrypoint: [python, /app/step2/01_collector/01_collect.py]
+  environment:
+    COLLECTOR_QUOTA: /quota
   restart: unless-stopped
   init: true
   stop_grace_period: 120s
@@ -27,70 +30,72 @@ x-slot-b: &slot-b
     <<: *check
     test: [CMD, python, /app/step2/01_collector/ops/capture_health.py, --input, /data, --slot, B, --repair]
 x-merger: &merger
-  command: [merge-once, --input, /data, --buffer-seconds, '${BUFFER_SECONDS:-300}', --follow, --interval, '600']
+  environment:
+    COLLECTOR_QUOTA: /quota
+    COLLECTOR_HISTORY: /history
+  command: [merge-once, --input, /data, --buffer-seconds, '${BUFFER_SECONDS:-300}', --follow]
   healthcheck:
     <<: *check
     test: [CMD, python, /app/step2/01_collector/ops/capture_health.py, --input, /data, --archive]
 x-binance: &binance
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/binance:/data']
+  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/binance:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_BINANCE:-${DATA_ROOT}/binance/_state}:/quota']
 x-bybit: &bybit
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/bybit:/data']
+  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/bybit:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_BYBIT:-${DATA_ROOT}/bybit/_state}:/quota']
 x-okx: &okx
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/okx:/data']
+  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/okx:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_OKX:-${DATA_ROOT}/okx/_state}:/quota']
 x-coinbase: &coinbase
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/coinbase:/data']
+  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/coinbase:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_COINBASE:-${DATA_ROOT}/coinbase/_state}:/quota']
 x-upbit: &upbit
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/upbit:/data']
+  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/upbit:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_UPBIT:-${DATA_ROOT}/upbit/_state}:/quota']
 
 services:
   collector:
     profiles: [build]
-    image: *image
     build:
       context: ../../..
       dockerfile: step2/01_collector/deploy/Dockerfile
   binance-a:
     <<: [*binance, *slot-a, *base]
-    command: [capture, --exchange, binance, --slot, A, --output, /data]
+    command: [capture, --exchange, binance, --slot, A, --output, /data, --config, /config/settings.json]
   binance-b:
     <<: [*binance, *slot-b, *base]
-    command: [capture, --exchange, binance, --slot, B, --output, /data]
+    command: [capture, --exchange, binance, --slot, B, --output, /data, --config, /config/settings.json]
   binance:
-    <<: [*binance, *merger, *base]
-    depends_on: [binance-a, binance-b]
+    <<: [*merger, *base]
+    volumes: ['${MERGED_ROOT:-${DATA_ROOT}/merged}/binance:/data', '${QUOTA_BINANCE:-${DATA_ROOT}/binance/_state}:/quota', '${RAW_ROOT:-${DATA_ROOT}}:/history:ro']
   bybit-a:
     <<: [*bybit, *slot-a, *base]
-    command: [capture, --exchange, bybit, --slot, A, --output, /data]
+    command: [capture, --exchange, bybit, --slot, A, --output, /data, --config, /config/settings.json]
   bybit-b:
     <<: [*bybit, *slot-b, *base]
-    command: [capture, --exchange, bybit, --slot, B, --output, /data]
+    command: [capture, --exchange, bybit, --slot, B, --output, /data, --config, /config/settings.json]
   bybit:
-    <<: [*bybit, *merger, *base]
-    depends_on: [bybit-a, bybit-b]
+    <<: [*merger, *base]
+    volumes: ['${MERGED_ROOT:-${DATA_ROOT}/merged}/bybit:/data', '${QUOTA_BYBIT:-${DATA_ROOT}/bybit/_state}:/quota', '${RAW_ROOT:-${DATA_ROOT}}:/history:ro']
   okx-a:
     <<: [*okx, *slot-a, *base]
-    command: [capture, --exchange, okx, --slot, A, --output, /data]
+    command: [capture, --exchange, okx, --slot, A, --output, /data, --config, /config/settings.json]
   okx-b:
     <<: [*okx, *slot-b, *base]
-    command: [capture, --exchange, okx, --slot, B, --output, /data]
+    command: [capture, --exchange, okx, --slot, B, --output, /data, --config, /config/settings.json]
   okx:
-    <<: [*okx, *merger, *base]
-    depends_on: [okx-a, okx-b]
+    <<: [*merger, *base]
+    volumes: ['${MERGED_ROOT:-${DATA_ROOT}/merged}/okx:/data', '${QUOTA_OKX:-${DATA_ROOT}/okx/_state}:/quota', '${RAW_ROOT:-${DATA_ROOT}}:/history:ro']
   coinbase-a:
     <<: [*coinbase, *slot-a, *base]
-    command: [capture, --exchange, coinbase, --slot, A, --output, /data]
+    command: [capture, --exchange, coinbase, --slot, A, --output, /data, --config, /config/settings.json]
   coinbase-b:
     <<: [*coinbase, *slot-b, *base]
-    command: [capture, --exchange, coinbase, --slot, B, --output, /data]
+    command: [capture, --exchange, coinbase, --slot, B, --output, /data, --config, /config/settings.json]
   coinbase:
-    <<: [*coinbase, *merger, *base]
-    depends_on: [coinbase-a, coinbase-b]
+    <<: [*merger, *base]
+    volumes: ['${MERGED_ROOT:-${DATA_ROOT}/merged}/coinbase:/data', '${QUOTA_COINBASE:-${DATA_ROOT}/coinbase/_state}:/quota', '${RAW_ROOT:-${DATA_ROOT}}:/history:ro']
   upbit-a:
     <<: [*upbit, *slot-a, *base]
-    command: [capture, --exchange, upbit, --slot, A, --output, /data]
+    command: [capture, --exchange, upbit, --slot, A, --output, /data, --config, /config/settings.json]
   upbit-b:
     <<: [*upbit, *slot-b, *base]
-    command: [capture, --exchange, upbit, --slot, B, --output, /data]
+    command: [capture, --exchange, upbit, --slot, B, --output, /data, --config, /config/settings.json]
   upbit:
-    <<: [*upbit, *merger, *base]
-    depends_on: [upbit-a, upbit-b]
+    <<: [*merger, *base]
+    volumes: ['${MERGED_ROOT:-${DATA_ROOT}/merged}/upbit:/data', '${QUOTA_UPBIT:-${DATA_ROOT}/upbit/_state}:/quota', '${RAW_ROOT:-${DATA_ROOT}}:/history:ro']

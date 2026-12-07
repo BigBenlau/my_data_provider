@@ -1,0 +1,258 @@
+"""從 cron 推進固定 A/B 的批次交接與工作庫回收，重啟後沿用同一個接手批次。"""
+from pathlib import Path
+import sqlite3
+import subprocess
+import time
+
+from common.channel_archive import archive_db, read_catalog
+from common.protocol import FAMILIES
+from ..ops import batch_docker as engine
+from ..ops.capture_health import archive_issues, rest_issues
+from ..ops.ws_health import covers_slot, snapshot
+from ..runtime.network.transport import adapter
+from ..runtime.redundancy import COLLECTOR_ROOT, code_version, feed_groups, fingerprint, group_config, identity, load_settings, source_inventory
+from ..runtime.state import exclusive, new_run_id, publish, read
+from ..storage.archive.reclaim import connect
+from ..storage.archive.retention import sync_directory
+from ..storage.segments.cohorts import archive_root, delivered, retire, schedule_path
+from .launch import batch_directory, compose_up, layout
+
+ERRORS = (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error, subprocess.CalledProcessError)
+
+
+def begin(old, parent, forced, hours):
+    # 先核對舊批的五個市場範圍與 Docker 資料掛載，持久記錄交接意圖後才啟動新批。
+    manifests = {ex:read(old/ex/'manifest.json') for ex in FAMILIES}
+    for ex,m in manifests.items():
+        if (m.get('status')!='running' or m.get('capture_mode')!='sealed_workers' or not m.get('run_id')
+                or m.get('archive_layout_version') not in (1,2) or m.get('config',{}).get('family')!=ex
+                or (old/ex/'_state/cold.json').exists()):
+            raise ValueError(f'{old/ex}: expected a running, single-directory fixed A/B run')
+    due = min(m['started_us'] for m in manifests.values())/1e6 + hours*3600
+    if not forced and time.time()<due:
+        return dict(status='collecting',active=str(old),next_rotation=due)
+    release = read(old/'release.json')
+    settings = load_settings(old/'settings.json' if release and not forced else None)
+    expected = {}
+    for ex,m in manifests.items():
+        cfg = group_config(ex,settings=settings)
+        missing = source_inventory(m['config']).keys() - source_inventory(cfg).keys()
+        if missing:
+            raise ValueError(f'{ex}: replacement omits {sorted(missing)}')
+        expected[ex] = identity(cfg)
+    roles = engine.register(old,manifests)
+    code = code_version()
+    images = {r['merge']['image'] for r in roles.values()}
+    reuse = len(images)==1 and all(m['identity']['code_hash']==code for m in manifests.values())
+    families = {ex:dict(old_id=m['run_id'],expected=expected[ex],roles=roles[ex],phase='overlap') for ex,m in manifests.items()}
+    job = dict(old=str(old),new=str(parent/new_run_id()),code=code,settings=settings,
+               image=images.pop() if reuse else None,families=families)
+    publish(parent/'.rotation.json',job)
+    return job
+
+
+def launch(job, path):
+    # 首次建置後固定實際映像 ID，之後同一 checkout 每日輪換免重建。
+    new = Path(job['new'])
+    if job.get('launched'):
+        services = engine.containers()
+        missing = [ex for ex in job['families'] if len(roles:=engine.running_roles(new,ex,services,job['project']))!=3
+                   or not all(v['running'] for v in roles.values())]
+        if missing and compose_up(new,job['project'],missing,job['image']):
+            raise RuntimeError('could not resume replacement containers')
+        return
+    if code_version()!=job['code']:
+        raise ValueError('checkout changed during initial launch; restore the release used to start this rotation')
+    root,project = batch_directory(path.parent/'.active-run.json',new,job['settings'])
+    layout(root,job['families'],job['settings'],previous=Path(job['old']))
+    if compose_up(root,project,job['families'],job['image']):
+        raise RuntimeError(f'could not launch replacement {root}')
+    image = job['image'] or engine.docker('image','inspect','--format','{{.Id}}',project+'-collector').strip()
+    release = read(root/'release.json')
+    publish(root/'release.json',dict(release,image=image,previous=job['old']))
+    job.update(image=image,project=project,launched=True)
+    publish(path,job)
+
+
+def worker_issues(root, config, manifest, now):
+    # 分別核對 A/B 的本批心跳、已封段水位及每個 WS 的訂閱與持久化行情。
+    groups = {g['id']:g for g in feed_groups(config)}
+    plan = read(root/'_state/ws-health.json')
+    issues = []
+    for slot in ('A','B'):
+        mark = read(root/'workers'/slot/'sealed.json')
+        state = read(root/'workers'/slot/'health.json')
+        if (mark.get('run_id')!=manifest['run_id'] or mark.get('worker')!=slot or mark.get('stopped') is not False
+                or mark.get('last',0)<=0 or state.get('worker')!=slot or state.get('identity')!=manifest['identity']
+                or state.get('written',0)<mark['last'] or state.get('updated',0)>now):
+            issues.append(f'{slot}: waiting for current worker and sealed data')
+            continue
+        prev = plan.get('samples',{}).get(slot,{})
+        measured = snapshot(state,prev,now,config['redundancy'])
+        if not covers_slot(groups,config,state,measured,now):
+            if (not prev or not 0<=now-plan.get('checked',0)<=60 or not covers_slot(groups,config,state,prev,now)):
+                issues.extend(plan.get('issues',{}).get(slot) or [f'{slot}: missing recent durable WS coverage'])
+    return issues
+
+
+def readiness(root, family, job, record):
+    # 當次 Docker 狀態、REST 成功、兩席 WS 與可攜歸檔收據都通過才允許停舊席位。
+    roles = engine.running_roles(root,family,engine.containers(),job['project'])
+    issues = []
+    for slot in ('A','B','merge'):
+        role = roles.get(slot,{})
+        if not role.get('running') or role.get('health')!='healthy' or role.get('image')!=job['image']:
+            issues.append(f"{slot}: replacement container {role.get('health') or 'missing or starting'} on {role.get('image')}")
+    if issues:
+        return issues
+    root = root/family
+    m = read(root/'manifest.json')
+    if not m:
+        return ['waiting for replacement manifest']
+    cfg = m['config']
+    config_hash = fingerprint({k:v for k,v in cfg.items() if k!='config_hash'})
+    if (m.get('identity')!=record['expected'] or m['identity']['config_hash']!=config_hash
+            or cfg['family']!=family or m.get('status')!='running' or not m.get('run_id')
+            or m['run_id']==record['old_id'] or m.get('archive_layout_version')!=2):
+        raise ValueError(f'{root}: replacement manifest identity mismatch')
+    now = time.time()
+    archive = archive_root(root) if m.get('archive_id') else root
+    issues = worker_issues(root,cfg,m,now) + archive_issues(archive,now)
+    expected_rest = {name for name,feed in source_inventory(cfg).items()
+                     if (policy:=adapter(feed['exchange']).rest_policy) and feed['channel'] in policy.channels}
+    if expected_rest:
+        issues.extend(rest_issues(root,cfg,now))
+        with connect(schedule_path(root)) as db:
+            since = m['started_us']/1e6 if m.get('archive_id') else 0
+            successful = {n for n, in db.execute('SELECT id FROM progress JOIN jobs USING(id) WHERE last_success>0 '
+                                                'AND (interval IS NULL OR last_success>=?)',(since,))}
+        issues.extend(f'waiting for first REST success: {name}' for name in sorted(expected_rest-successful))
+    report = read(archive/'_state/archive-health.json')
+    seq = report.get('verified_through_seq',0)
+    if report.get('ok') is not True or report.get('waiting_for') or seq<=0:
+        issues.append('waiting for first verified archive')
+    else:
+        if m.get('archive_id'):
+            issues.extend(delivered(archive,m,seq))
+        with read_catalog(archive_db(archive),m.get('archive_id',m['run_id'])) as db:
+            end, = db.execute('SELECT coalesce(max(last),0) FROM sources').fetchone()
+            if end<seq:
+                issues.append('archive catalog does not cover reported sequence')
+    return issues
+
+
+def advance(job, ex, record):
+    # 每家獨立交接及結案；在操作舊容器前核對不可變批次、掛載及續跑階段。
+    root = Path(job['old'])/ex
+    manifest = read(root/'manifest.json')
+    if manifest.get('run_id')!=record['old_id']:
+        raise ValueError(f'{root}: old manifest changed')
+    roles = record['roles']
+    project = roles['A']['project']
+    present = engine.seats(root.parent,ex,engine.containers(project),project)
+    if any(r['id']!=roles[slot]['id'] for slot,r in present.items()):
+        raise ValueError(f'{root}: old container was replaced during handover')
+    if record['phase']=='buffer' and any(present.get(s,{}).get('running') for s in ('A','B')):
+        record['phase'] = 'overlap'
+    if record['phase']=='overlap':
+        issues = readiness(Path(job['new']),ex,job,record)
+        if issues:
+            return issues
+        engine.stop([roles['A'],roles['B']])
+        for slot in ('A','B'):
+            mark = read(root/'workers'/slot/'sealed.json')
+            if mark.get('stopped') is not True or mark.get('run_id')!=record['old_id'] or mark.get('worker')!=slot:
+                raise ValueError(f'{ex}/{slot}: graceful stop has not sealed the old run')
+        if manifest.get('archive_id'):
+            publish(root/'retiring.json',dict(run_id=manifest['run_id']))
+        record.update(phase='buffer',after=time.time()+300)
+        return []
+    if time.time()<record['after']:
+        return ['waiting for 300-second seal buffer']
+    if manifest.get('archive_id'):
+        if not read(root/'_state/reclaim.json') and any((root/'workers'/s/'pending.json').exists() or
+                any((root/'workers'/s).glob('*.ready')) for s in ('A','B')):
+            return ['awaiting verified final segment']
+        receipt = retire(root)
+        engine.remove_stopped({s:roles[s] for s in ('A','B')})
+        record.update(phase='complete',removed_bytes=receipt['removed_bytes'])
+        return []
+    return finish_previous(job,ex,record,root,manifest,roles)
+
+
+def finish_previous(job, ex, record, root, manifest, roles):
+    # 結案及回收的不同映像都使用舊批原有 UID；舊部署建立的 root 檔案也能核對。
+    receipt = read(root/'_state/reclaim.json')
+    report = read(root/'_state/archive-health.json')
+    merger = roles['merge']
+    engine.stop([merger])
+    if not receipt and (manifest.get('status')!='stopped' or report.get('ok') is not True
+                        or report.get('verified_through_seq')!=manifest.get('raw_records')):
+        engine.offline(root,merger['image'],merger['user'],'merge-once','--buffer-seconds','300','--finalize')
+    replacement = Path(job['new'])/ex
+    if read(replacement/'manifest.json').get('archive_id'):
+        proof = read(archive_root(replacement)/'_state/predecessor-complete.json')
+        if proof.get('run_id')!=record['old_id'] or proof.get('last')!=read(root/'manifest.json').get('raw_records'):
+            return ['waiting for verified predecessor archive references']
+    if receipt.get('status')!='complete':
+        engine.offline(root,job['image'],merger['user'],'reclaim')
+        receipt = read(root/'_state/reclaim.json')
+    if receipt.get('status')!='complete' or receipt.get('run_id')!=record['old_id']:
+        raise ValueError(f'{root}: missing completed reclamation receipt')
+    engine.remove_stopped(roles)
+    record.update(phase='complete',removed_bytes=receipt['removed_bytes'])
+    return []
+
+
+def tick(parent, previous, hours):
+    # 每次 cron 只推進唯一候選。寫入日誌與 active 指標的順序允許任一步中斷後重跑。
+    journal,pointer = parent/'.rotation.json',parent/'.active-run.json'
+    job = read(journal)
+    active = read(pointer).get('path')
+    if hours<=0:
+        raise ValueError('--hours must be positive')
+    if previous:
+        previous = str(Path(previous).resolve())
+        if not job and active and read(Path(active)/'release.json').get('previous')==previous and active!=previous:
+            return dict(status='complete',old=previous,new=active)
+        if (job and job['old']!=previous or not job and active and active!=previous):
+            raise ValueError('--from differs from the active batch; use rotate without --from to continue')
+    if not job:
+        if not (previous or active):
+            raise ValueError('no active batch; use start or rotate --from EXISTING_BATCH')
+        job = begin(Path(previous or active).resolve(),parent,bool(previous),hours)
+        if 'status' in job:
+            return job
+    if active and active not in (job['old'],job['new']):
+        raise ValueError('active batch changed during handover')
+    launch(job,journal)
+    errors = {}
+    for ex,record in job['families'].items():
+        if record['phase']!='complete':
+            try:
+                record['waiting'] = advance(job,ex,record)
+            except ERRORS as exc:
+                errors[ex] = str(exc)
+                record['waiting'] = [str(exc)]
+            publish(journal,job)
+    result = dict(status='handover',old=job['old'],new=job['new'],
+                  exchanges={ex:{k:v for k,v in r.items() if k in ('phase','after','waiting','removed_bytes')}
+                             for ex,r in job['families'].items()},errors=errors)
+    if all(r['phase']=='complete' for r in job['families'].values()):
+        engine.remove_network(next(iter(job['families'].values()))['roles']['A']['project'])
+        publish(pointer,dict(path=job['new']))
+        journal.unlink()
+        sync_directory(parent)
+        result['status'] = 'complete'
+    return result
+
+
+def rotate(previous=None, hours=24):
+    # 與一般啟動器共用主機鎖；上輪仍在驗證大型日檔時，不另啟一批或堆積 cron 程序。
+    parent = COLLECTOR_ROOT/'output/raw'
+    parent.mkdir(parents=True,exist_ok=True)
+    try:
+        with exclusive(parent/'.launch.lock'):
+            return tick(parent,previous,hours)
+    except BlockingIOError:
+        return dict(status='busy')

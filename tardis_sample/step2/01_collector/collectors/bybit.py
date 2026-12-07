@@ -7,7 +7,6 @@ class Collector(BaseCollector):
     publication_fields = {'ts', 'cts'}
     batch_field = 'data'
     unwrap_single = True
-    archived_channels = {'bybit-spot': ('tickers',)}
     optional_channels = ('allLiquidation',)
 
     @staticmethod

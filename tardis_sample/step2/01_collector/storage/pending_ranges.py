@@ -4,7 +4,7 @@ import sqlite3
 
 
 def register(db):
-    # 輔助範圍與 payload 一起提交，主管不必掃描大量 JSON 原文。
+    # 輔助範圍與 payload 一起提交，合併器無須掃描大量 JSON 原文。
     # 建立用來源和序號區塊索引的表，記錄仍可能需要歷史證據的時間範圍。
     db.execute('CREATE TABLE IF NOT EXISTS pending_ranges(feed TEXT,block INTEGER,last INTEGER,first_us INTEGER,'
                'last_us INTEGER,PRIMARY KEY(block,feed)) WITHOUT ROWID')

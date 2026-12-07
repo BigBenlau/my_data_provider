@@ -3,6 +3,7 @@ from contextlib import closing, redirect_stdout
 from datetime import date
 import csv
 import gzip
+import hashlib
 from importlib import import_module
 import json
 from pathlib import Path
@@ -19,6 +20,31 @@ from test_channel_archive import DAY,archive,capture,csv_bytes,merge,norm,old,re
 from test_pipeline_boundaries import MID,compare,csv_file,raw_fixture
 
 
+def as_historical_channels(root):
+    # 重建先前每頻道分卷的測試備份，沿用已提交封段的原始行與來源摘要。
+    folder = root/'archive'
+    path, = folder.glob('*.jsonl.gz')
+    with gzip.open(path,'rb') as handle:
+        lines = list(handle)
+    path.unlink()
+    with closing(sqlite3.connect(folder/'catalog.sqlite')) as db, db:
+        source, = db.execute('SELECT name FROM sources').fetchone()
+        db.executescript('DELETE FROM members; DROP TABLE member_feeds; DROP TABLE days; '
+                         'CREATE TABLE parts(path TEXT PRIMARY KEY,market,channel); '
+                         'CREATE TABLE member_symbols(path,start,symbol,first,last);')
+        for line in lines:
+            row = json.loads(line)
+            name = f"{row['exchange']}_{row['channel']}_2024-01-01_p001.jsonl.gz"
+            encoded = gzip.compress(line, mtime=0)
+            (folder/name).write_bytes(encoded)
+            db.execute('INSERT INTO parts VALUES(?,?,?)', (name,row['exchange'],row['channel']))
+            db.execute('INSERT INTO members VALUES(?,?,?,?,?,?,?)',
+                       (source,name,0,len(encoded),1,hashlib.sha256(line).hexdigest(),hashlib.sha256(encoded).hexdigest()))
+            db.execute('INSERT INTO member_symbols VALUES(?,?,?,?,?)', (name,0,row['symbol'],row['seq'],row['seq']))
+    path = root/'manifest.json'
+    atomic_json(path,dict(json.loads(path.read_bytes()),archive_layout_version=1))
+
+
 class IntegrityTests(unittest.TestCase):
     def setUp(self):
         # 每個案例在獨立目錄建立真實格式的 SQLite、JSONL 與 CSV。
@@ -29,7 +55,7 @@ class IntegrityTests(unittest.TestCase):
 
     def fixed(self, path, number=1):
         # 寫入一個非空席和一個靜默席，建立已驗收的 channel 備份。
-        capture.initialize_run(path,old.config(),'fixture')
+        capture.initialize_run(path,old.config())
         ready(path,'A',[old.event(number=number,local=MID)],DAY+60)
         ready(path,'B',[],DAY+60)
         merge.merge_once(path,finalize=True)
@@ -56,14 +82,14 @@ class IntegrityTests(unittest.TestCase):
     def test_catalog_and_member_recovered_from_bound_mirror(self):
         # 在沒有熱盤合併索引的還原目錄，能靠相符冷目錄發現封段，兩側損壞則記錄缺序。
         hot,remote = self.root/'hot',self.root/'cold'
-        capture.initialize_run(hot,old.config(),'fixture')
+        capture.initialize_run(hot,old.config())
         ready(hot,'A',[old.event(local=MID)],DAY+60)
         ready(hot,'B',[],DAY+60)
+        merge.merge_once(hot,finalize=True)
+        shutil.copytree(hot/'archive',remote/'archive')
+        shutil.copy2(hot/'manifest.json',remote/'manifest.json')
         atomic_json(hot/'_state/cold.json',{'volume_id':'fixture'})
-        with (patch.object(archive,'volume',return_value=remote), patch('common.segments.volume',return_value=remote),
-              patch.object(import_module('01_collector.storage.archive.cold'),'volume',return_value=remote)):
-            job = merge.merge_once(hot,finalize=True)
-            self.assertEqual(job['index_maintenance']['cold_rows'],1)
+        with patch('common.segments.volume',return_value=remote):
             baseline = self.root/'baseline'
             norm.replay(self.mapper,hot,baseline)
             clone = self.root/'portable'
@@ -122,7 +148,7 @@ class IntegrityTests(unittest.TestCase):
         # 模擬舊 worker 先停、新 run 接手，再回頭 finalize；安靜席位的較晚停收亦納入。
         runs = self.root/'runs'
         a,b = runs/'a',runs/'b'
-        capture.initialize_run(a,old.config(),'fixture')
+        capture.initialize_run(a,old.config())
         meta = json.loads((a/'manifest.json').read_bytes())
         atomic_json(a/'manifest.json',dict(meta,started_us=MID))
         for slot,offset in [('A',2),('B',10)]:
@@ -175,7 +201,7 @@ class IntegrityTests(unittest.TestCase):
             with store.db:
                 store.db.execute('UPDATE seen SET received=1')
             opts = dict(store.options,index_hot_seconds=60,archive_batch_size=1,index_maintenance_seconds=5)
-            stats = store.archive.maintain(opts,store.cold)
+            stats = store.archive.maintain(opts)
             self.assertEqual(stats['removed'],4)
             self.assertGreater(stats['pages'],1)
             self.assertTrue(stats['sweep_complete'])
@@ -294,7 +320,7 @@ class IntegrityTests(unittest.TestCase):
     def test_marker_refused_before_cleanup_or_ingest(self):
         # 有身分的錯誤停收標記必須在合併及刪除前拒絕，單次與 finalize 都相同。
         run = self.root/'run'
-        capture.initialize_run(run,old.config(),'fixture')
+        capture.initialize_run(run,old.config())
         part = ready(run,'A',[old.event()],time.time())
         ready(run,'B',[],time.time())
         p = run/'workers/A/sealed.json'
@@ -316,12 +342,12 @@ class IntegrityTests(unittest.TestCase):
             with store.db:
                 store.db.execute('UPDATE observations SET observed=1')
             opts = dict(store.options,index_hot_seconds=60,archive_batch_size=1,index_maintenance_seconds=1e-9)
-            first = store.archive.maintain(opts,store.cold)
+            first = store.archive.maintain(opts)
             self.assertEqual((first['removed'],first['cursor'],first['upper_seq']),(1,1,9))
             self.assertFalse(first['sweep_complete'])
             self.assertTrue(first['backlog'])
         with closing(old.MergeStore(run,config)) as store:
-            self.assertEqual(store.archive.maintain(opts,store.cold)['cursor'],2)
+            self.assertEqual(store.archive.maintain(opts)['cursor'],2)
 
     def test_bad_identity_without_timestamp_and_export(self):
         # 錯列同時缺時間時隔離該商品；參考快取、抽樣及完整匯出遵守同一條件。
@@ -357,12 +383,15 @@ class IntegrityTests(unittest.TestCase):
     def test_partial_member_catalog_and_orphaned_source_receipt(self):
         # 部分成員收據用冷目錄補齊，僅存熱成員收據時仍禁止來源不明的 raw。
         hot,remote = self.root/'hot',self.root/'remote'
-        capture.initialize_run(hot,old.config(),'fixture')
+        capture.initialize_run(hot,old.config())
         ready(hot,'A',[old.event(number=101,local=MID),old.event(channel='ticker',local=MID+1)],DAY+60)
         ready(hot,'B',[],DAY+60)
         merge.merge_once(hot,finalize=True)
         baseline = self.root/'baseline'
         norm.replay(self.mapper,hot,baseline)
+        as_historical_channels(hot)
+        self.assertEqual(norm.replay(self.mapper,hot,self.root/'legacy-channels')['raw_records'],2)
+        self.assertEqual(csv_bytes(self.root/'legacy-channels'),csv_bytes(baseline))
         shutil.copytree(hot/'archive',remote/'archive')
         shutil.copy2(hot/'manifest.json',remote/'manifest.json')
         path = hot/'archive/catalog.sqlite'

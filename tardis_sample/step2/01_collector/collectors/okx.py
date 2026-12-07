@@ -7,7 +7,6 @@ class Collector(BaseCollector):
     """交易所專屬的來源與協議實作；傳輸、落盤與日誌沿用 BaseCollector。"""
     market_wide_channels = ('liquidation-orders',)
     optional_channels = market_wide_channels
-    archived_channels = {'okex': ('trades', 'tickers'), 'okex-swap': ('trades',)}
     publication_fields = {'ts'}
     batch_field = 'data'
 

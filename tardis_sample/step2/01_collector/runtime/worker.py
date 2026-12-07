@@ -1,4 +1,4 @@
-"""所有交易所與 A/B/C 共用的 worker：原生收訊、暫存、ACK 交付。"""
+"""固定 A/B 席位的原生收訊、REST 與耐久寫入。"""
 import asyncio
 import base64
 from contextlib import nullcontext
@@ -6,14 +6,13 @@ import json
 import os
 from pathlib import Path
 import random
-import signal
 import time
 import uuid
 import aiohttp
 from common import LOG
 from .network.transport import adapter, decode_frame, key, proxy_url, reason, retry_after
-from ..storage.delivery import Spool, read_packet, write_packet
-from .redundancy import feed_groups, identity, local_paths, source_inventory
+from ..storage.delivery import Spool
+from .redundancy import feed_groups, identity, source_inventory
 from .replicas.replica_protocol import subscription, classify_group, atoms
 from .network.rest_schedule import Schedule
 from .network.ws_rotation import GroupLines
@@ -22,15 +21,19 @@ from .network.capture_probe import sample
 
 class Worker:
     """角色差異只在執行個體識別，沒有 A 或 B 專屬分支。"""
-    def __init__(self, root, config, worker_id, image):
+    def __init__(self, root, config, worker_id):
         # 讀取同一封存配置，恢復待交付資料與共用排程。
         # 建立本副本的 spool 與群組連線，各 worker 透過同一份排程協調 REST。
         self.root = Path(root); self.config = config; self.worker_id = worker_id
-        self.options = config['redundancy']; self.paths = local_paths(root)
-        self.identity = identity(config, image); self.stop = asyncio.Event()
-        self.spool = Spool(self.paths['spool'] / worker_id, self.options)
-        self.schedule = Schedule(self.paths['control'] / 'schedule.sqlite', config)
-        self.groups = feed_groups(config); self.repair = {}; self.draining = False; self.ack_ms = 0
+        self.options = config['redundancy']
+        self.identity = identity(config); self.stop = asyncio.Event()
+        self.spool = Spool(self.root / '_spool' / worker_id, self.options)
+        from ..storage.segments.cohorts import schedule_path
+        from .state import read
+        manifest = read(self.root/'manifest.json')
+        self.owner = f"{manifest.get('run_id','')}/{worker_id}"
+        self.schedule = Schedule(schedule_path(self.root), config)
+        self.groups = feed_groups(config); self.draining = False
         self.route_cooldowns = {}
         self.lines = {g['id']: GroupLines(self,g) for g in self.groups}
         self.stats = {name: dict(connected=False, subscribed=False, received=0, session='', last_data_us=None)
@@ -39,7 +42,7 @@ class Worker:
         self.generation = uuid.uuid4().hex
 
     def event(self, feed, name, **details):
-        # 狀態只交給 supervisor 記錄，正式資料檔不包含 worker 控制訊息。
+        # 連線狀態交給合併器寫入狀態日誌。
         # 把來源、事件名稱和本機接收時間放進 spool，沿同一條交付通道送出。
         self.spool.emit(dict(kind='event', event=name, details=details, **feed,
                              local_timestamp=time.time_ns() // 1000))
@@ -59,10 +62,11 @@ class Worker:
             self.event(group['feeds'][0], 'connect_attempt', endpoint=endpoint, group=group['id'], session=session)
             for feed in group['feeds']:
                 group.get('stats', self.stats)[key(feed)].update(connected=False, subscribed=False, session=session, last_data_us=None, first_data_us=None,
-                                             session_started_us=time.time_ns() // 1000, received=0, last_delivery=0, probe=[])
+                                             session_started_us=time.time_ns() // 1000, received=0, last_delivery=0,
+                                             first_delivery=0, last_control_us=0, probe=[])
             repaired = False; error = None
             try:
-                async with self.ws_http.ws_connect(endpoint, params=adapter(group['feeds'][0]['exchange']).query(None, group['feeds'][0]),
+                async with self.ws_http.ws_connect(endpoint, params=adapter(group['feeds'][0]['exchange']).query(group['feeds'][0]),
                         autoping=False, heartbeat=None, proxy=self.proxy, max_msg_size=8 * 1024**2) as ws:
                     received = await self.receive(ws, group, endpoint, session)
             except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as exc:
@@ -123,14 +127,6 @@ class Worker:
         finally:
             receive.cancel(); await asyncio.gather(receive, return_exceptions=True)
 
-    def repair_due(self, group, session):
-        # 指令只適用於觀察時的連線；恢復收訊或過期後不得再中斷新連線。
-        # 先取走群組指令，再核對 session、期限及最近收訊位置。
-        command = self.repair.pop(group['id'], None)
-        if not command or command['session'] != session or time.time() > command['expires']: return False
-        newest = max(group.get('stats', self.stats)[key(f)].get('last_data_us') or 0 for f in group['feeds'])
-        return newest <= command['last_data_us']
-
     def control(self, group):
         # 控制封包只更新傳輸健康，不增加行情筆數或交接共同事件數。
         # 更新同組來源的最近控制訊息時間，使閒置行情和活躍連線可分辨。
@@ -166,7 +162,7 @@ class Worker:
         kind, matching = classify_group(group, obj)
         if kind == 'error': raise ValueError(str(obj))
         if kind == 'ack':
-            self.control(group)
+            # 訂閱確認及對方心跳分開，稀疏頻道換線時兩者都要成立。
             for feed in matching: group.get('stats', self.stats)[key(feed)]['subscribed'] = True
             return 0
         if kind != 'data':
@@ -179,13 +175,14 @@ class Worker:
         if initial:
             record['initial_channel_message'] = True
         record.pop('urls', None)
-        # 完整驗證與事件指紋交由 supervisor 一次執行，收訊端完整保留原文。
+        # 完整驗證與事件指紋由合併器計算，收訊端完整保留原文。
         delivery = self.spool.emit(record)
         state = group.get('stats', self.stats)[key(feed)]
         state['last_delivery'] = delivery
         if getattr(self,'probe_group',None) and group['id']==self.probe_group:
             sample(feed,obj,state,received,delivery)
         if state['last_data_us'] is None:
+            state['first_delivery'] = delivery
             state['first_data_us'] = received
             self.event(feed, 'first_message', session=session, endpoint=endpoint)
         state.update(subscribed=True,last_data_us=received,received=state['received']+1)
@@ -207,12 +204,12 @@ class Worker:
         # 租約與預算跨副本共用；只有本次 claim 的 worker 發送請求。
         # 領取不到任務時稍後再試，避免副本競爭同一 REST 請求。
         while not self.stop.is_set():
-            job = await self.schedule.call('claim', self.worker_id, self.rest_ready)
+            job = await self.schedule.call('claim', self.owner, self.rest_ready)
             if job is None:
                 await asyncio.sleep(.2); continue
             try: await self.request(job)
             except (aiohttp.ClientError, TimeoutError, ValueError, OSError) as exc:
-                await self.schedule.call('finish', self.worker_id, job, False)
+                await self.schedule.call('finish', self.owner, job, False)
                 self.event(dict(exchange=job['market'], symbol=job['symbol'], channel=job['channel']),
                            'rest_error', reason=reason(exc))
 
@@ -226,7 +223,7 @@ class Worker:
 
     async def request(self, job):
         # REST 原文與請求邊界一起保存，供離線 mapper 重建快照前緩存。
-        # 將回應關聯到這次請求識別，主管可按接收順序保存，mapper 則能找回請求時的增量。
+        # 將回應關聯到這次請求識別，合併器按接收順序保存，mapper 則能找回請求時的增量。
         channel, market = job['channel'], job['market']
         policy = adapter(market).rest_policy
         endpoint, params = policy.request(self.config, market, job['symbol'], channel)
@@ -239,7 +236,7 @@ class Worker:
             raw = await response.text(); received = time.time_ns() // 1000
             if response.status != 200:
                 pause = retry_after(response.headers.get('Retry-After')) if response.status in policy.throttle_statuses else 5
-                await self.schedule.call('finish', self.worker_id, job, False, pause)
+                await self.schedule.call('finish', self.owner, job, False, pause)
                 self.event(dict(exchange=market, symbol=job['symbol'], channel=channel),
                            'rest_rate_limited' if response.status in policy.throttle_statuses else 'rest_error',
                            status=response.status, cooldown=pause)
@@ -260,89 +257,20 @@ class Worker:
                     policy.check_snapshot(data, last_depth_u)
                 self.stats[key(record)].update(connected=True, subscribed=True, last_data_us=received,
                                                received=self.stats[key(record)]['received'] + 1)
-            await self.schedule.call('finish', self.worker_id, job, True, headers=dict(response.headers))
+            await self.schedule.call('finish', self.owner, job, True, headers=dict(response.headers))
 
     def status(self):
-        # 每個來源保留自己的收訊時間；REST 的健康由共用排程與 supervisor 彙總。
-        # 回報程序起點、各線 session、已寫與已確認序號，主管據此比較兩次心跳的進度。
+        # 每個來源保留自己的收訊時間；REST 的健康由獨立探針讀取共用排程取得。
+        # 回報程序起點、各線 session、已寫與已確認序號，獨立探針據此比較兩次心跳的進度。
         if self.spool.error: raise self.spool.error
-        command = self.paths['control'] / (self.worker_id + '.drain')
-        if command.exists(): self.stop.set()
         return dict(worker=self.worker_id, pid=os.getpid(), started=self.started, updated=time.time(), identity=self.identity,
                     draining=self.draining, feeds=self.stats, lines={g:v.status() for g,v in self.lines.items() if v.token or v.completed}, enqueued=self.spool.seq, written=self.spool.written,
                     ack=self.spool.ack, pending_bytes=self.spool.bytes, memory_bytes=self.spool.queued_bytes,
                     spool_capacity_waits=self.spool.capacity_waits, written_bytes=self.spool.written_bytes, pending_records=self.spool.written-self.spool.ack,
-                    oldest_pending_s=max(0, time.time() - self.spool.oldest_us / 1e6) if self.spool.oldest_us else 0,
-                    ack_ms=self.ack_ms)
-
-    @staticmethod
-    def check_welcome(answer):
-        # 舊 IPC 尚未關閉只需重試；版本或設定拒絕才屬於不可接管錯誤。
-        # 主管要求稍後再連時走一般重試，身分不符則交由故障處理隔離。
-        if answer.get('retry'): raise ConnectionError(answer['error'])
-        if answer.get('error'): raise ValueError(answer['error'])
-
-    async def control_sender(self):
-        # 獨立 IPC 傳遞健康，資料批次等待 ACK 不會拖延狀態或修復指令。
-        # 控制連線回報副本狀態並帶回主管指令，資料連線另行交付持久批次。
-        while True:
-            try:
-                reader, writer = await asyncio.open_unix_connection(str(self.paths['socket']))
-                try:
-                    await write_packet(writer, dict(type='hello', role='control', worker=self.worker_id, identity=self.identity))
-                    answer = await read_packet(reader)
-                    self.check_welcome(answer)
-                    while True:
-                        await write_packet(writer, dict(type='status', status=self.status()))
-                        response = await asyncio.wait_for(read_packet(reader), 10)
-                        order = response.get('rotation', {})
-                        for gid, line in self.lines.items():
-                            line.command(order if gid == order.get('group') else {})
-                        await asyncio.sleep(1)
-                finally:
-                    writer.close(); await writer.wait_closed()
-            except (OSError, asyncio.IncompleteReadError, ConnectionError, TimeoutError): await asyncio.sleep(1)
-
-    async def sender(self):
-        # supervisor 斷線只影響交付；所有未確認資料持續留在 spool。
-        # 連上主管後先確認身分，再從已確認位置重送，降低連線中斷造成的資料遺失。
-        while True:
-            try:
-                reader, writer = await asyncio.open_unix_connection(str(self.paths['socket']))
-                try:
-                    await write_packet(writer, dict(type='hello', worker=self.worker_id, identity=self.identity))
-                    answer = await read_packet(reader)
-                    self.check_welcome(answer)
-                    await self.send_connected(reader, writer)
-                finally:
-                    writer.close(); await writer.wait_closed()
-            except (OSError, asyncio.IncompleteReadError, ConnectionError, TimeoutError) as exc:
-                LOG.warning('event=supervisor_unavailable worker=%s reason=%s', self.worker_id, str(exc))
-                await asyncio.sleep(1)
-
-    async def send_connected(self, reader, writer):
-        # 從主管已確認的位置開始傳送 spool 批次，並在回覆逾時或出錯時交由上層重新連線。
-        after, retry = self.spool.ack, time.monotonic()
-        while True:
-            cursor = after
-            if time.monotonic() >= retry and after > self.spool.ack:
-                cursor = self.spool.ack
-                retry = time.monotonic()+5
-            packet = await asyncio.to_thread(self.spool.pending_packet, max(cursor,self.spool.ack))
-            if not packet:
-                await asyncio.sleep(.1); continue
-            await write_packet(writer, packet)
-            started = time.monotonic()
-            response = await asyncio.wait_for(read_packet(reader), 60)
-            if response.get('error'): raise ValueError(response['error'])
-            # scanned 可讓下一批先掃其他資料；只有 ack 會釋放 spool 裡的記錄。
-            after = max(after,response.get('scanned', response['ack']))
-            if response['ack'] > self.spool.ack:
-                await asyncio.to_thread(self.spool.acknowledge, response['ack'])
-            self.ack_ms = round((time.monotonic() - started) * 1000, 3)
+                    oldest_pending_s=max(0, time.time() - self.spool.oldest_us / 1e6) if self.spool.oldest_us else 0)
 
     async def watchdog(self):
-        # sender 失聯時仍檢查磁碟錯誤及 drain 指令，不依賴 supervisor 回應。
+        # 定期檢查背景 spool 寫入錯誤，觸發席位正常收尾。
         # 看到本 worker 的 .drain 檔就設定停止事件，讓收訊任務走正常收尾。
         while not self.stop.is_set():
             self.status()
@@ -379,37 +307,3 @@ class Worker:
             try: await self.finish(sender)
             finally:
                 control.cancel(); await asyncio.gather(control, return_exceptions=True)
-
-    async def finish(self, sender):
-        # 儲存失敗也必須回收傳輸任務，不能讓清理例外留下背景連線。
-        try:
-            # 先等待 spool 寫入緒完成，再等 ack 追上 written，最後關閉排程和資料庫。
-            await asyncio.to_thread(self.spool.close)
-            deadline = time.monotonic() + self.options['drain_timeout']
-            while self.spool.ack < self.spool.written and time.monotonic() < deadline and not sender.done():
-                await asyncio.sleep(.1)
-        finally:
-            sender.cancel(); await asyncio.gather(sender, return_exceptions=True)
-            self.schedule.close()
-            await asyncio.to_thread(self.spool.close_database)
-
-
-async def run_worker(root, worker_id, image):
-    # 所有 worker 使用同一入口；身分及路徑由 supervisor 指派。
-    # 收到停止訊號會喚醒 worker；致命例外另外寫入該身分的故障報告。
-    config = json.loads((Path(root) / '_state' / 'config.json').read_text())
-    try:
-        worker = Worker(root, config, worker_id, image)
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT): loop.add_signal_handler(sig, worker.stop.set)
-        await worker.execute()
-    except Exception as exc:
-        # 新舊主管都能找到該程序的根因；磁碟無法寫入時仍從容器標準錯誤輸出。
-        from common import atomic_json
-        LOG.exception('event=worker_failed worker=%s', worker_id)
-        try:
-            atomic_json(Path(root) / '_state' / (worker_id + '.failure.json'),
-                        dict(type=type(exc).__name__, reason=str(exc)[:2048], time_us=time.time_ns() // 1000))
-        except OSError:
-            LOG.exception('event=worker_failure_report_unwritable worker=%s', worker_id)
-        raise

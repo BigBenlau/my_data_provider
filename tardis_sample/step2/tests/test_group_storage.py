@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 import test_redundancy as f
 
-cold = importlib.import_module('01_collector.storage.archive.cold')
 retention = importlib.import_module('01_collector.storage.archive.retention')
 rotation = importlib.import_module('01_collector.runtime.network.ws_rotation')
 segments = importlib.import_module('common.segments')
@@ -63,12 +62,41 @@ class StorageTests(unittest.TestCase):
         rows = list(f.read_records(self.root))
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[1]['conflict_category'], 'rolling_statistics_variant')
+        self.assertEqual(self.store.db.execute('SELECT category,total FROM variant_notice_counts').fetchall(),
+                         [('rolling_statistics_variant', 1)])
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
         mapper = norm.mapper_for('coinbase')(db)
         published = [row for envelope in rows for _, row in mapper.consume(envelope)]
         self.assertEqual([r['local_timestamp'] for r in published], [item['local_timestamp']])
         self.assertEqual(mapper.issues['duplicate_coinbase_ticker_variants'], 1)
+
+    def test_trade_publication_time_only_duplicates_survive_restart(self):
+        # 兩市場各自去重，只有 E 不同時不另存原文，其他差異立即揭露兩側正式序號。
+        original = [f.event(number=n, market=m) for m in ('binance', 'binance-futures') for n in (1, 2)]
+        variants = []
+        for record in original:
+            data = json.loads(record['raw'])
+            data['data']['E'] += 10
+            variants.append(dict(record,raw=json.dumps(data)))
+        changed = dict(original[0],raw=original[0]['raw'].replace('100.000001','101'))
+        f.send(self.store,'A',original)
+        with patch.object(self.store,'stage',side_effect=RuntimeError('rollback')):
+            with self.assertRaisesRegex(RuntimeError,'rollback'):
+                f.send(self.store,'B',variants+[changed])
+        with self.assertLogs('market-data','WARNING') as logs:
+            f.send(self.store,'B',variants+[changed])
+        self.assertEqual(len(logs.records),1)
+        for text in ('native_content_conflict','data.p','"previous_seq":1','"seq":5'):
+            self.assertIn(text,logs.output[0])
+        self.assertEqual(self.value('SELECT count(*) FROM conflicts'),1)
+        self.assertEqual(self.value('SELECT written FROM output'),5)
+        self.store.db.close()
+        self.store = f.MergeStore(self.root,self.config,background_notices=True)
+        f.send(self.store,'C',variants)
+        self.assertEqual(self.store.pending_notices(),[])
+        self.assertEqual(self.value('SELECT count(*) FROM variant_notice_counts'),0)
+        self.assertEqual(self.value('SELECT written FROM output'),5)
 
     def test_exact_types_precision_and_sibling_overlap(self):
         # 任意巢狀欄位保留數字精度、型別及陣列順序，忽略同批其他成交。
@@ -134,7 +162,7 @@ class StorageTests(unittest.TestCase):
             self.assertGreater(check.call_count,count)
             self.assertEqual(self.value('SELECT count(*) FROM gaps WHERE resolved<>1'),0)
 
-    def test_five_adapters_repeatable_raw_and_csv(self):
+    def test_five_adapters_repeatable_raw(self):
         # 五家同一份 A/B 輸入重播兩次，比對正式 JSONL 與各原生 channel CSV。
         fixed = 1704067200000000
         families = [('binance','binance-futures','trade','BTCUSDT'),('bybit','bybit','publicTrade','BTCUSDT'),
@@ -155,88 +183,8 @@ class StorageTests(unittest.TestCase):
                     store.close()
                 f.atomic_json(root/'manifest.json',dict(schema_version=3,status='stopped',raw_records=1,
                               config=config,started_us=fixed,run_id="fixed"))
-                target=root/'export'
-                f.Exporter(root,target).run()
-                raw=b''.join(p.read_bytes() for p in sorted((root/'raw').rglob('*.jsonl')))
-                result.append((raw,{p.relative_to(target):p.read_bytes() for p in target.rglob('*.csv.gz')}))
+                result.append(list(f.read_records(root)))
             self.assertEqual(result[0],result[1],family)
-
-    def cold_setup(self, stack):
-        # 一般主機以測試磁碟代替裝置檢查，容器驗收可直接使用不同的實際掛載。
-        external = os.environ.get('TEST_COLD_PARENT')
-        disk = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=external)))
-        (disk/'.collector-volume-id').write_text('fixture')
-        stack.enter_context(patch.dict(os.environ,{'COLD_ROOT':str(disk),'COLD_VOLUME_ID':'fixture'}))
-        if external is None:
-            def fixture_volume(root,binding):
-                # 身分不符時仍拒絕讀寫，模擬冷盤被拔出及換回。
-                if (disk/'.collector-volume-id').read_text()!='fixture':
-                    raise OSError('wrong test volume')
-                return disk/binding['directory']
-            stack.enter_context(patch.object(cold,'volume',fixture_volume))
-            stack.enter_context(patch.object(segments,'volume',fixture_volume))
-        self.store.cold.configure()
-        self.assertIsNotNone(self.store.cold.binding)
-        return disk
-
-    def test_cold_unplug_sparse_ack_restart(self):
-        # 冷盤不可用時同來源等待，不同來源繼續發布，重啟重送後只清前綴。
-        with ExitStack() as stack:
-            disk=self.cold_setup(stack)
-            old = f.event(local=int((time.time()-86410)*1e6))
-            f.send(self.store,'a',[old])
-            self.store.archive.move(86400)
-            self.store.cold.migrate(256)
-            self.assertEqual(self.value('SELECT count(*) FROM archive.seen'),0)
-            (disk/'.collector-volume-id').rename(disk/'offline')
-            batch = [old,f.event(number=2),f.event('ticker')]
-            self.assertEqual(f.send(self.store,'b',batch),0)
-            self.assertEqual(self.value('SELECT written FROM output'),2)
-            self.assertEqual(self.value('SELECT count(*) FROM waiting'),2)
-            self.store.close()
-            self.store=f.MergeStore(self.root,self.config)
-            self.assertEqual(f.send(self.store,'b',batch),0)
-            (disk/'offline').rename(disk/'.collector-volume-id')
-            self.assertEqual(f.send(self.store,'b',batch),3)
-            self.assertEqual(f.send(self.store,'b',batch),3)
-            self.assertEqual(self.value('SELECT written FROM output'),3)
-            self.assertEqual(self.value('SELECT count(*) FROM waiting'),0)
-            self.assertEqual(self.value('SELECT count(*) FROM receipts'),0)
-
-    def files(self, label):
-        # 核對完整正式 JSONL、01 解壓後 CSV 及 02 所有 CSV 的實際位元組。
-        export=self.root/('export-'+label)
-        normalized=self.root/('normalized-'+label)
-        f.Exporter(self.root,export).run()
-        mapper = importlib.import_module('02_normalize_tardis.mappers.binance').Mapper
-        norm.replay(mapper,self.root,normalized)
-        return (list(f.read_records(self.root)), {p.relative_to(export):gzip.decompress(p.read_bytes()) for p in export.rglob('*.csv.gz')},
-                {p.relative_to(normalized):p.read_bytes() for p in normalized.rglob('*.csv')})
-
-    def test_cross_disk_replay_and_copy_interruption(self):
-        # 同一固定輸入經全熱、混合、全冷三次重播，來源損壞要指出確切序號。
-        with ExitStack() as stack:
-            self.cold_setup(stack)
-            current = time.time_ns()//1000
-            for n in (1,2):
-                f.send(self.store,'a',[f.event(number=n,local=current+n)],n)
-                self.store.seal()
-            self.manifest(current)
-            retention.compress_ready(self.root)
-            before=self.files('hot')
-            binding=self.store.cold.binding
-            with patch.object(cold,'validate_segment',side_effect=OSError('copy interrupted')):
-                with self.assertRaises(OSError):
-                    cold.archive_files(self.root,binding,-1)
-            self.assertEqual(len(list((self.root/'raw').rglob('*.gz'))),2)
-            cold.archive_files(self.root,binding,-1)
-            self.assertEqual(self.files('mixed'),before)
-            cold.archive_files(self.root,binding,-1)
-            self.assertEqual(self.files('cold'),before)
-            archived=sorted((cold.volume(self.root,binding)/'raw').rglob('*.gz'))
-            archived[-1].write_bytes(b'truncated')
-            with self.assertRaisesRegex(OSError,r'seq=2\.\.2'):
-                list(f.read_records(self.root))
 
     def test_handshake_cooldown_shared_after_restart(self):
         # A/B 共用持久握手限制，新程序也要遵守同一次 429 的期限。
@@ -254,169 +202,3 @@ class StorageTests(unittest.TestCase):
                 self.assertTrue(b.connection('upbit'))
         finally:
             b.close()
-
-    def test_same_disk_rejected(self):
-        # 操作員忘記掛載第二顆磁碟時不得在系統碟建立封存目錄。
-        with tempfile.TemporaryDirectory(dir=self.root) as path:
-            (Path(path)/'.collector-volume-id').write_text('fixture')
-            with patch.dict(os.environ,{'COLD_ROOT':path}):
-                with self.assertRaisesRegex(OSError,'share device'):
-                    cold.initialize(self.root,'fixture')
-
-
-class RotationTests(unittest.TestCase):
-    def setUp(self):
-        # 用真實提交證據驅動排程，測試用時鐘跳過十分鐘排程及觀察期限。
-        self.temp=tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.config=f.config()
-        self.store=f.MergeStore(self.temp.name,self.config)
-        self.addCleanup(self.store.close)
-        self.mon=f.Monitor(self.store,self.config)
-        self.sup=SimpleNamespace(monitor=self.mon,options=self.config['redundancy'],config=self.config,
-                                 state=dict(active=['a','b'],last_rotation=0),repair={},save=lambda:None)
-        self.rotation=rotation.Rotation(self.sup)
-        self.now=time.time()
-        self.gid,group=next((g,s) for g,s in self.mon.groups.items() if g.startswith('binance-futures/trade/'))
-        self.name=transport.key(group['feeds'][0])
-        for w in ('a','b'):
-            state=dict(session=w,connected=True,subscribed=True,first_data_us=1,session_started_us=int(self.now*1e6))
-            self.mon.status(w,dict(feeds={self.name:state}))
-
-    def test_rotation_requires_three_sessions_then_alternates(self):
-        # 同一 worker 的兩個 session 不可互相覆寫，收到共同原生事件才提升。
-        self.rotation.tick(self.now,False)
-        trial=self.rotation.s['trial']
-        wid=trial['worker']
-        self.mon.current[wid]['lines']={self.gid:dict(token=trial['token'],feeds={self.name:dict(session='c',connected=True,subscribed=True,first_data_us=1)})}
-        for worker,session,start in [('a','a',1),('b','b',1),(wid,'c',4)]:
-            f.send(self.store,worker,[dict(f.event(number=i,local=int((self.now+1)*1e6)),session=session) for i in range(3)],start)
-        self.rotation.tick(self.now+11,False)
-        self.assertEqual(self.rotation.command(wid)['action'],'promote')
-        self.mon.current[wid]['lines'][self.gid]['completed']=trial['token']
-        self.rotation.tick(self.now+12,False)
-        self.assertEqual(self.rotation.s['history'][-1]['reason'],'verified_replacement')
-        self.rotation.tick(self.now+15,False)
-        self.assertNotIn('trial',self.rotation.s)
-        self.rotation.tick(self.now+620,False)
-        self.assertNotEqual(self.rotation.s['trial']['worker'],wid)
-
-    def test_gap_on_live_group_bypasses_preventive_schedule(self):
-        # 即使收訊仍向前，剛發生的序號缺口也須立即啟動相同群組的候選線。
-        group = next(g for g in self.mon.groups.values() if g['id'].startswith('binance-futures/depth@0ms/'))
-        name=transport.key(group['feeds'][0])
-        for w,state in self.mon.current.items():
-            state['feeds'][name]=dict(state['feeds'][self.name])
-        f.send(self.store,'a',[dict(f.event('depth@0ms',i),session='a') for i in (1,3)])
-        self.sup.repair,_=self.mon.repairs(['a','b'],self.mon.states())
-        self.sup.state['last_rotation']=self.now
-        self.rotation.tick(self.now+1,True)
-        self.assertEqual(self.rotation.s['trial']['group'],group['id'])
-        self.assertEqual(self.rotation.s['trial']['trigger'],'sequence_gap')
-
-    def test_backlog_age_and_weak_source(self):
-        # 積壓暫停例行換線；弱來源超齡仍開候選，逾時只撤回候選。
-        self.rotation.tick(self.now,True)
-        self.assertEqual(self.rotation.s['history'][-1]['reason'],'delivery_backlog')
-        self.mon.blockers[self.name]='weak'
-        for v in self.mon.current.values():
-            v['feeds'][self.name]['session_started_us']=1
-        self.rotation.tick(self.now+620,True)
-        trial=self.rotation.s['trial']
-        self.assertEqual(trial['trigger'],'age_limit')
-        self.rotation.tick(trial['expires']+1,True)
-        self.assertNotIn('trial',self.rotation.s)
-        self.assertEqual(self.sup.state['active'],['a','b'])
-
-    def test_emergency_and_pressure_hysteresis(self):
-        # 異常通道可立即申請候選，積壓解除須連續三個低水位心跳。
-        self.sup.state['last_rotation']=self.now
-        self.sup.repair={'a':[dict(group=self.gid,session='a')]}
-        self.rotation.tick(self.now,True)
-        self.assertEqual(self.rotation.s['trial']['trigger'],'receive_stalled')
-        self.mon.current['a']['oldest_pending_s']=11
-        self.mon.pressure(['a'],self.mon.current)
-        self.assertTrue(self.mon.backlogged)
-        self.mon.current['a']['oldest_pending_s']=0
-        for expected in (True,True,False):
-            self.mon.current['a']['reported_at']=time.time()
-            self.mon.pressure(['a'],self.mon.current)
-            self.assertEqual(self.mon.backlogged,expected)
-
-
-class SocketTests(unittest.IsolatedAsyncioTestCase):
-    async def test_old_worker_spool_pauses_only_prevention(self):
-        # 舊事故正在補交，仍須把現役群組交給排程器處理緊急與超齡換線。
-        supervisor=importlib.import_module('01_collector.runtime.supervisor').Supervisor
-        callback=object()
-        target=SimpleNamespace(state=dict(retiring=None,candidate=None),storage_holds=lambda:{'old'},
-                               in_trial=lambda:False,monitor=SimpleNamespace(backlogged=False),output_fault=None,
-                               ws_rotation=SimpleNamespace(tick=callback),locked=AsyncMock())
-        await supervisor.rotation(target)
-        args=target.locked.await_args.args
-        self.assertIs(args[0],callback)
-        self.assertIs(args[2],True)
-
-    async def test_live_session_handover(self):
-        # 本機 WS 伺服器同時發布同一事件，完整走過第三條線、驗證、關閉舊線。
-        from aiohttp import web
-        self.peers = set()
-        self.maximum = 0
-        async def endpoint(request):
-            # 每條連線依當下時鐘發布相同原生事件，並記錄實際同時在線數。
-            ws = web.WebSocketResponse()
-            await ws.prepare(request)
-            await ws.receive_json()
-            await ws.send_json({'result':None,'id':1})
-            self.peers.add(ws)
-            self.maximum=max(self.maximum,len(self.peers))
-            try:
-                while not ws.closed:
-                    n=int(time.time()*10)
-                    await ws.send_str(f.event(number=n)['raw'])
-                    await asyncio.sleep(.1)
-            except (ConnectionError,OSError):
-                pass
-            finally:
-                self.peers.discard(ws)
-            return ws
-        app=web.Application()
-        app.router.add_get('/binance-futures',endpoint)
-        runner=web.AppRunner(app)
-        await runner.setup()
-        try:
-            site=web.TCPSite(runner,'127.0.0.1',0)
-            await site.start()
-            await self.exchange(site._server.sockets[0].getsockname()[1])
-        finally:
-            await runner.cleanup()
-
-    async def exchange(self,port):
-        # 只加速十分鐘排程，原始收訊、IPC、三路證據及十秒觀察均走正式路徑。
-        supervisor=importlib.import_module('01_collector.runtime.supervisor').Supervisor
-        value,feed=f.RuntimeTests.settings(self,'binance-futures',port)
-        value['redundancy'].update(candidate_timeout=35,verify_seconds=10)
-        with tempfile.TemporaryDirectory() as root, patch.object(f.adapter('binance-futures'),'feeds',return_value=[feed]):
-            runtime=f.LocalRuntime(root,value)
-            sup=supervisor(root,value,runtime)
-            task=asyncio.create_task(sup.serve())
-            try:
-                await asyncio.wait_for(self.observe_handover(sup),35)
-            finally:
-                sup.stop.set()
-                await task
-                sup.store.close()
-                sup.schedule.close()
-
-    async def observe_handover(self,sup):
-        # 原線仍在收訊時才啟動交接，再檢查第三條線真正退出。
-        while not all(any(v['received'] for v in s['feeds'].values()) for s in sup.monitor.current.values()) or len(sup.monitor.current)<2:
-            await asyncio.sleep(.1)
-        workers=list(sup.state['active'])
-        sup.state['last_rotation']=0
-        while not any(h['reason']=='verified_replacement' for h in sup.ws_rotation.s['history']):
-            await asyncio.sleep(.1)
-        self.assertEqual(workers,sup.state['active'])
-        self.assertEqual(self.maximum,3)
-        while len(self.peers)!=2:
-            await asyncio.sleep(.1)

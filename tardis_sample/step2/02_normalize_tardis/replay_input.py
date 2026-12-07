@@ -123,7 +123,7 @@ def segment_plan(root, manifest, db, warn):
                 first = 0
             db.execute('INSERT OR IGNORE INTO replay_segments(name,first_seq) VALUES (?,?)', (name, first))
     if merged:
-        catalogs = [('_state/merge.sqlite', 'segments', 'name,first_seq,last_seq')]
+        catalogs = [] if manifest.get('continuous') else [('_state/merge.sqlite', 'segments', 'name,first_seq,last_seq')]
         if sealed is None:
             catalogs.insert(0, ('_state/cold_catalog.sqlite', 'files', 'name,first,last'))
         for path, table, fields in catalogs:
@@ -198,7 +198,7 @@ class RunReader:
         self.invalidate_source = invalidate_source
         self.missing = {}
         self.committed = None
-        if recover and self.merged:
+        if recover and self.merged and not manifest.get('continuous'):
             rows = catalog_rows(self.root / '_state/merge.sqlite', 'output', 'written', self.issue)
             with closing(rows):
                 self.committed = next((row[0] for row in rows), None)
@@ -263,6 +263,11 @@ class RunReader:
         # 以凍結收據檢查同名 raw 與兩側目錄，任何替用或缺段皆附具體來源。
         row = self.db.execute('SELECT first_seq,last_seq,digest,catalog FROM replay_segments WHERE name=?',(name,)).fetchone()
         receipt,catalog = row[:3] if row[2] else None,row[3]
+        if self.manifest.get('continuous'):
+            from common.legacy_archive import continuous_segment
+            if not receipt:
+                raise OSError(f'{name}: missing verified archive receipt')
+            return continuous_segment(self.root,self.manifest,name,receipt)
         confirmed = (self.manifest.get('archive_identity') in ('verified_hot','verified_cold')
                      and self.manifest.get('capture_mode')=='sealed_workers' and self.manifest['status']=='stopped')
         archive_only = receipt is None and (bool(catalog) or confirmed) and not name.endswith('.part')

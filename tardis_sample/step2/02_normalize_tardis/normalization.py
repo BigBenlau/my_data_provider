@@ -25,7 +25,7 @@ from .handover import merge_outputs
 from .replay_input import RunReader, plan_archive
 from .replay_report import ReplayJournal
 
-COMMIT = '9163e5dc6aa0ffa8f97187230dcf4c36a936a7a5'
+COMMIT = '4e98c599026c2b40c36dbee9679fe03d830dddef'
 REFERENCE_MAPPER = {'binance': 'binance', 'bybit': 'bybit', 'okx': 'okex', 'coinbase': 'coinbase', 'upbit': 'upbit'}
 DEFAULT_BATCH_SIZE = 4096
 
@@ -38,7 +38,7 @@ def reference_metadata(family):
              'src/computable/booksnapshot.ts', 'src/orderbook.ts']
     if family in ('upbit', 'coinbase'):
         paths.append('src/handy.ts')
-    commit = '4e98c599026c2b40c36dbee9679fe03d830dddef' if family == 'binance' else COMMIT
+    commit = COMMIT
     sources = {Path(p).name: {'url': f'https://github.com/tardis-dev/tardis-node/blob/{commit}/{p}',
                               'sha256': digest(root / 'reference' / Path(p).name)} for p in paths}
     local = [root / '02_normalize_tardis.py', root / 'normalization.py', root / 'replay_cli.py',
@@ -49,7 +49,7 @@ def reference_metadata(family):
         local.append(root / 'binance_workers.py')
     else:
         local.append(root / 'market_mapping.py')
-    return {'commit': commit, 'reviewed_on': '2026-12-04' if family == 'binance' else '2026-12-03', 'sources': sources,
+    return {'commit': commit, 'reviewed_on': '2026-12-07', 'sources': sources,
             'comparison_notes': str((root / 'reference' / 'README.md').relative_to(STEP2_ROOT)),
             'policy': 'tardis_mapping_with_strict_local_book_checks',
             'implementation_sha256': {str(p.relative_to(STEP2_ROOT)): digest(p) for p in sorted(local)}}

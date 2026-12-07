@@ -28,10 +28,11 @@ class CaptureHealthTests(unittest.TestCase):
         self.feed, = self.group['feeds']
         self.name = health.key(self.feed)
 
-    def state(self, who, now, seq, last, *, written=None, lines=None, samples=None):
+    def state(self, who, now, seq, last, *, written=None, lines=None, samples=None, **feed_changes):
         # 每份心跳分別控制真實 WS 收訊、spool 進度和候選 session。
         value = dict(connected=True,subscribed=True,session=who,session_started_us=700_000_000,
                      received=seq,last_data_us=last*1_000_000,last_delivery=seq,probe=samples or [])
+        value.update(feed_changes)
         status = dict(worker=who,started=1,updated=now,enqueued=seq,written=seq if written is None else written,
                       feeds={self.name:value},lines=lines or {},pid=11)
         atomic_json(self.root/'workers'/who/'health.json',status)
@@ -109,3 +110,107 @@ class CaptureHealthTests(unittest.TestCase):
             self.assertEqual(restart.call_args.args[0],'A')
             self.tick(1300,'B')
             self.assertEqual(restart.call_count,1)
+
+    def test_covered_reconnect_preserves_deadline_across_sessions_and_recovers(self):
+        # 短暫斷線由同來源 B 的落盤覆蓋；持續重握手不可洗掉寬限期，修復只開單線。
+        with patch.object(health, 'restart_own') as restart:
+            for who in health.SLOTS:
+                self.state(who, 1000, 1, 1000)
+            self.assertEqual(self.tick(1000), [])
+            for seq, now in enumerate((1030, 1060, 1084, 1090), 2):
+                self.state('A', now, 1, 1000, subscribed=False, session=f'try-{seq}')
+                self.state('B', now, seq, now)
+                if now >= 1084:
+                    self.state('A', now, 1, 1000, session=f'try-{seq}', last_delivery=0, last_data_us=None)
+                # 唯讀查詢不延長寬限，亦不能影響下一次 Docker 探針。
+                if now == 1090:
+                    self.assertTrue(health.check(self.root, self.config, 'A', now))
+                issues = self.tick(now)
+                self.assertEqual(bool(issues), now == 1090)
+                self.assertEqual(self.decision()['samples']['A']['feeds'][self.name]['unconfirmed_since'], 1030)
+                if now < 1090:
+                    self.assertFalse(self.decision().get('trial'))
+            self.assertEqual(self.decision()['trial']['worker'], 'A')
+            self.assertIn('waiting for durable market data', issues[0])
+            self.state('A', 1100, 5, 1100)
+            self.state('B', 1100, 6, 1100)
+            self.assertEqual(self.tick(1100), [])
+            self.assertNotIn('unconfirmed_since', self.decision()['samples']['A']['feeds'][self.name])
+            self.assertFalse(self.decision().get('trial'))
+            restart.assert_not_called()
+
+    def test_no_grace_without_same_feed_subscribed_recent_and_durable(self):
+        # 對側同時斷線、只有入隊、久未收訊與整個來源缺席都必須立即揭露。
+        self.state('A', 1000, 1, 1000)
+        self.state('B', 1000, 8, 800)
+        self.tick(1000)
+        self.state('A', 1030, 1, 1000, connected=False)
+        for changes in (dict(connected=False), dict(subscribed=False), dict(written=8), dict(last_data_us=800_000_000)):
+            with self.subTest(changes=changes):
+                self.state('B', 1030, 10, 1030, **changes)
+                issues = health.check(self.root, self.config, 'A', 1030)
+                self.assertTrue(any('disconnected' in msg for msg in issues))
+        self.state('B', 1030, 10, 1030)
+        path = self.root/'workers/A/health.json'
+        state = json.loads(path.read_bytes())
+        state['feeds'].clear()
+        atomic_json(path, state)
+        self.assertTrue(any('disconnected' in msg for msg in self.tick(1030)))
+        self.assertFalse(self.decision().get('trial'))
+
+    def test_pending_write_can_confirm_previous_packet_of_same_session(self):
+        # 同席最新一筆仍在排隊時，可以用已落盤的前一筆。新 session 不繼承其收訊。
+        for who in health.SLOTS:
+            self.state(who, 1000, 10, 1000, written=8)
+        self.tick(1000)
+        self.state('A', 1030, 10, 1000, subscribed=False)
+        self.state('B', 1030, 12, 1030, written=10)
+        self.assertEqual(self.tick(1030), [])
+        b = self.decision()['samples']['B']['feeds'][self.name]
+        self.assertEqual((b['durable'], b['durable_us']), (10, 1000_000_000))
+        self.state('A', 1040, 10, 1000, subscribed=False)
+        self.state('B', 1040, 13, 1040, written=11, session='new')
+        self.assertTrue(any('disconnected' in msg for msg in self.tick(1040)))
+
+    def test_restart_requires_full_peer_coverage_even_with_cached_probe(self):
+        # B 有整體進度，但另一個商品尚未落盤或換了 session 時，均不可重啟 A。
+        self.config['market_settings']['binance-futures']['symbols'].append('ETHUSDT')
+        other = self.name.replace('BTCUSDT', 'ETHUSDT')
+        bpath = self.root/'workers/B/health.json'
+        self.state('A', 800, 3, 800)
+        with patch.object(health, 'restart_own', return_value=True) as restart:
+            for seq, now in enumerate((1000, 1030, 1060), 10):
+                self.state('B', now, seq, now)
+                b = json.loads(bpath.read_bytes())
+                b['feeds'][other] = dict(b['feeds'][self.name], last_delivery=seq+1, session=f'eth-{seq}')
+                b['enqueued'] = seq+1
+                atomic_json(bpath, b)
+                self.tick(now, 'B')
+                self.tick(now, 'A')
+            restart.assert_not_called()
+            self.state('B', 1090, 50, 1090)
+            b = json.loads(bpath.read_bytes())
+            b['feeds'][other] = dict(b['feeds'][self.name])
+            atomic_json(bpath, b)
+            self.tick(1090, 'B')
+            b['feeds'][other]['session'] = 'just-reconnected'
+            atomic_json(bpath, b)
+            self.tick(1091, 'A')
+            restart.assert_not_called()
+
+    def test_other_slot_repair_preserves_previous_restart_generation(self):
+        # B 的操作不能抹去 A 尚未完成的退出請求，兼容已寫在磁碟的舊單筆紀錄。
+        for who in health.SLOTS:
+            self.state(who, 1000, 1, 1000)
+        self.tick(1000)
+        plan = self.decision()
+        plan['restart_generation'] = ['A', 1]
+        atomic_json(self.root/'_state/ws-health.json', plan)
+        with patch.object(health, 'restart_own', return_value=True) as restart:
+            self.state('A', 1300, 2, 1300)
+            self.tick(1300, 'B')
+            self.assertEqual(restart.call_args.args[0], 'B')
+            self.state('B', 1600, 3, 1600)
+            self.tick(1600, 'A')
+            self.assertEqual(restart.call_count, 1)
+            self.assertEqual(self.decision()['last_result'], 'restart_unconfirmed')
