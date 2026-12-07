@@ -2,10 +2,11 @@
 
 主機需要 Bash、Python 3.10+、Docker Engine、Compose v2 和 cron。下列指令從 server 的 Step2 目錄執行。所有資料都在專案相對路徑 `01_collector/output/raw/`。日常採集共十個 worker 和五個固定合併器，分別由兩個 Compose 專案管理。
 
+批次指標與交接紀錄中的路徑相對於各自 JSON 所在目錄。例如 `.rotation.json` 的 `new` 是批次目錄名，`release.json` 的 `merged` 通常是 `../merged`。設定指紋使用 `exchange_info/<市場>.json` 和來源內容摘要。Compose 主機掛載以 `01_collector/deploy/compose.yaml` 所在目錄為基準。容器內掛載點由 Docker 指定。以下 cron 範例從執行帳號的家目錄起算。
+
 ## 啟動
 
 ```bash
-cd "$(git rev-parse --show-toplevel)/tardis_sample/step2"
 python3 01_collector/01_collect.py plan
 ```
 
@@ -20,7 +21,6 @@ python3 01_collector/01_collect.py start
 從舊版 `20261202T181636Z-0192151e` 首次交接時，先確認舊批仍有五組固定 A/B 及合併器。部署帳號需要 Docker 權限，並可寫入現有的 `_state` 及 `schedule.sqlite`。若舊容器以 root 寫入，先核對 `ls -ln` 的 UID/GID，使用有相同存取權的帳號執行首次交接及後續排程。避免在運行中手動搬移資料庫或 WAL。
 
 ```bash
-cd "$(git rev-parse --show-toplevel)/tardis_sample/step2"
 OLD=01_collector/output/raw/20261202T181636Z-0192151e
 ls -ldn "$OLD"/*/_state "$OLD"/*/_state/schedule.sqlite
 python3 01_collector/01_collect.py rotate --from "$OLD"
@@ -29,7 +29,7 @@ python3 01_collector/01_collect.py rotate --from "$OLD"
 `rotate` 每次推進一輪。用 `crontab -e` 加入以下一行，交接進行中也繼續執行。可用 `journalctl -t step2-rotate -n 20` 看結果。變更程式或訂閱時可用 `rotate --from <當前批次>` 立即啟動交接。新設定須涵蓋現有來源。
 
 ```cron
-*/5 * * * * cd /home/user/mc05427/ben/my_data_provider/tardis_sample/step2 && /usr/bin/python3 01_collector/01_collect.py rotate 2>&1 | /usr/bin/logger -t step2-rotate
+*/5 * * * * cd ben/my_data_provider/tardis_sample/step2 && python3 01_collector/01_collect.py rotate 2>&1 | logger -t step2-rotate
 ```
 
 | 階段 | 依據及操作 |
@@ -43,23 +43,33 @@ python3 01_collector/01_collect.py rotate --from "$OLD"
 
 **首次升級的舊資料需保留。** 已驗證的歷史前綴沿用舊 `run_id`、序號範圍和摘要。交接期間只把新側獨有行情、不同版本及舊原文引用寫入新日檔。舊批結案後，逐段重算歸檔摘要、驗證 spool 和輸入游標，匯出 `_state/incidents.jsonl.gz`，才移除舊 `merge.sqlite`、`index_archive.sqlite` 和舊 spool。`_state/reclaim.json` 記錄結果與 `removed_bytes`。舊版原有 `schedule.sqlite` 仍服務所有新席位，`schedule-owner.json` 標示已移交。請保留該庫和舊 `manifest.json`、完整 `archive/`，備份時保留相對位置。舊庫約 199 GiB 的實際回收量以 server 收據為準。
 
+## 首次升級失敗且候選完全沒有採集資料
+
+若舊版主機與容器的來源路徑差異引起 `incompatible capture run`，更新程式後，以原部署帳號執行以下命令。先暫停交接排程，保留舊採集。只有舊批仍在運行、五家都在重疊階段、候選容器身分吻合且沒有任何新席位資料時才可重試。
+
+```bash
+python3 01_collector/01_collect.py rotate --from 01_collector/output/raw/20261202T181636Z-0192151e --retry-empty
+```
+
+此命令只移除核對過的候選容器，將原候選、首次建立的固定入口及交接紀錄移至 `01_collector/output/raw/.failed-<批次>/`，再建置並啟動新候選。命令在重疊階段返回。先核對新 A/B 落盤和交付，再恢復一般輪換。若已有資料或身分不符，保留現場查明原因。
+
 ## 觀察一個批次
 
 下列命令僅用於觀察。首次交接尚未完成時優先顯示候選。啟動、交接一律使用 `01_collect.py`，讓程式設定每個交易所的共用排程掛載。
 
 ```bash
 RAW=01_collector/output/raw
-export DATA_ROOT="$(python3 -c 'from pathlib import Path; import json,sys; p=Path(sys.argv[1]); j=p/".rotation.json"; print(json.loads(j.read_text())["new"] if j.exists() else json.loads((p/".active-run.json").read_text())["path"])' "$RAW")"
-export MERGED_ROOT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["merged"])' "$DATA_ROOT/release.json")"
-PROJECT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["project"])' "$DATA_ROOT/release.json")"
-MERGER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["merger_project"])' "$DATA_ROOT/release.json")"
+BATCH="$(python3 -c 'from pathlib import Path; import json,os,sys; p=Path(sys.argv[1]); j=p/".rotation.json"; print(os.path.relpath(p/(json.loads(j.read_text())["new"] if j.exists() else json.loads((p/".active-run.json").read_text())["path"])))' "$RAW")"
+PROJECT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["project"])' "$BATCH/release.json")"
+MERGER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["merger_project"])' "$BATCH/release.json")"
+export DATA_ROOT="../../$BATCH" MERGED_ROOT="../../$RAW/merged" RAW_ROOT="../../$RAW"
 dc() { docker compose -p "$PROJECT" -f 01_collector/deploy/compose.yaml "$@"; }
 dm() { docker compose -p "$MERGER" -f 01_collector/deploy/compose.yaml "$@"; }
 dc ps
 dm ps
 dc logs --tail 30 binance-a binance-b
 dm logs --tail 30 binance
-python3 -m json.tool "$MERGED_ROOT/binance/_state/archive-health.json"
+python3 -m json.tool "$RAW/merged/binance/_state/archive-health.json"
 ```
 
 對照兩次 `verified_through_seq` 和 `index_maintenance.consumed_through_us`，並查看 `pending_inputs`、`pending_segments`、`active_keys`、`reusable_pages`、`rss_bytes` 和 `peak_rss_bytes`。其中 `active_keys`、`reusable_pages` 在 `index_maintenance` 內。`pending_inputs` 含尚未過緩衝的封段。空閒頁留給 SQLite 重用，庫檔大小可維持在先前的高點。磁碟仍會隨正式行情及異常收據增長。
@@ -105,5 +115,5 @@ python3 01_collector/ops/container_logs.py cleanup
 若要每 10 分鐘回收，在 server 執行 `crontab -e`，把以下一行加入一次，並依實際 checkout 調整路徑。排程使用與手動取證相同的帳號、Docker context 及輸出目錄。
 
 ```cron
-*/10 * * * * cd "$HOME/ben/my_data_provider/tardis_sample/step2" && /usr/bin/python3 01_collector/ops/container_logs.py cleanup >01_collector/output/container-logs/cron-last.log 2>&1
+*/10 * * * * cd ben/my_data_provider/tardis_sample/step2 && python3 01_collector/ops/container_logs.py cleanup >01_collector/output/container-logs/cron-last.log 2>&1
 ```

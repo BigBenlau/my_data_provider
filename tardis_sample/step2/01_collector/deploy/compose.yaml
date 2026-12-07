@@ -38,15 +38,15 @@ x-merger: &merger
     <<: *check
     test: [CMD, python, /app/step2/01_collector/ops/capture_health.py, --input, /data, --archive]
 x-binance: &binance
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/binance:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_BINANCE:-${DATA_ROOT}/binance/_state}:/quota']
+  volumes: ['${DATA_ROOT:?set DATA_ROOT relative to compose.yaml}/binance:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_BINANCE:-${DATA_ROOT}/binance/_state}:/quota']
 x-bybit: &bybit
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/bybit:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_BYBIT:-${DATA_ROOT}/bybit/_state}:/quota']
+  volumes: ['${DATA_ROOT:?set DATA_ROOT relative to compose.yaml}/bybit:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_BYBIT:-${DATA_ROOT}/bybit/_state}:/quota']
 x-okx: &okx
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/okx:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_OKX:-${DATA_ROOT}/okx/_state}:/quota']
+  volumes: ['${DATA_ROOT:?set DATA_ROOT relative to compose.yaml}/okx:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_OKX:-${DATA_ROOT}/okx/_state}:/quota']
 x-coinbase: &coinbase
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/coinbase:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_COINBASE:-${DATA_ROOT}/coinbase/_state}:/quota']
+  volumes: ['${DATA_ROOT:?set DATA_ROOT relative to compose.yaml}/coinbase:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_COINBASE:-${DATA_ROOT}/coinbase/_state}:/quota']
 x-upbit: &upbit
-  volumes: ['${DATA_ROOT:?set absolute DATA_ROOT}/upbit:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_UPBIT:-${DATA_ROOT}/upbit/_state}:/quota']
+  volumes: ['${DATA_ROOT:?set DATA_ROOT relative to compose.yaml}/upbit:/data', '${DATA_ROOT}/settings.json:/config/settings.json:ro', '${QUOTA_UPBIT:-${DATA_ROOT}/upbit/_state}:/quota']
 
 services:
   collector:

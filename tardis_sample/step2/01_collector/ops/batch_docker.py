@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 
 from .container_logs import ENTRY, docker, option
-from ..runtime.state import read
+from ..runtime.state import read_deployment
 
 
 def containers(project=''):
@@ -45,7 +45,7 @@ def seats(root, family, inventory, project=None):
 def running_roles(root, family, inventory, project=None):
     # 跨批共用的合併器另按固定專案與掛載路徑辨識。
     roles = seats(root,family,inventory,project)
-    release = read(root/'release.json')
+    release = read_deployment(root/'release.json')
     if release.get('merged'):
         other = seats(Path(release['merged']),family,inventory,release['merger_project'])
         if other.keys()-{'merge'} or 'merge' in roles:

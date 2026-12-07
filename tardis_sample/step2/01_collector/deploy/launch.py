@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 from common.protocol import ADAPTERS, FAMILIES
 from ..runtime.redundancy import COLLECTOR_ROOT, code_version, feed_groups, fingerprint, group_config, load_settings, source_inventory
-from ..runtime.state import new_run_id, publish, read
+from ..runtime.state import new_run_id, publish, publish_deployment, read, read_deployment
 from ..storage.segments.cohorts import attach, schedule_path
 
 
@@ -28,20 +28,20 @@ def batch_directory(pointer, output, settings):
     if output:
         root = output.resolve()
     else:
-        active = read(pointer)
+        active = read_deployment(pointer)
         root = Path(active['path']) if active else pointer.parent / new_run_id()
         if active and not (root/'release.json').is_file():
             raise ValueError(f'{root}: active batch is missing; restore it or select a new --output')
     root.mkdir(parents=True, exist_ok=True)
-    project = 'step2-' + fingerprint(str(root))[:16]
+    stored = read_deployment(root/'release.json')
+    project = stored.get('project') or 'step2-' + fingerprint(new_run_id())[:16]
     release = dict(project=project, code=code_version(), settings=fingerprint(settings))
-    stored = read(root/'release.json')
     if stored and any(stored.get(k) != v for k,v in release.items()):
         raise ValueError(f'{root}: release or settings changed; use rotate --from for a full deployment')
     if not stored and any(root.iterdir()):
         raise ValueError(f'{root}: select an empty directory for a new batch')
     if not stored:
-        publish(root/'release.json', release)
+        publish_deployment(root/'release.json', release)
     snapshot = root/'settings.json'
     if snapshot.exists() and json.loads(snapshot.read_bytes()) != settings:
         raise ValueError(f'{snapshot}: batch settings were changed')
@@ -52,7 +52,7 @@ def batch_directory(pointer, output, settings):
 
 def layout(root, families, settings, *, previous=None, filtered=False):
     # 合併器使用固定專案及實體目錄，日常輪換只替換兩個收集席位。
-    release = read(root/'release.json')
+    release = read_deployment(root/'release.json')
     base = root/'merged' if filtered else root.parent/'merged'
     merged = Path(release.get('merged',base))
     for family in families:
@@ -61,18 +61,28 @@ def layout(root, families, settings, *, previous=None, filtered=False):
         if previous and not read(previous/family/'manifest.json').get('archive_id'):
             from ..storage.segments.predecessor import register
             register(target,previous/family)
-    publish(root/'release.json',dict(release,merged=str(merged),merger_project='step2-merge-'+fingerprint(str(merged))[:16]))
+    prior = read_deployment(previous/'release.json') if previous else {}
+    merger = release.get('merger_project') or prior.get('merger_project')
+    if not merger:
+        archive_id = read(merged/min(families)/'manifest.json')['run_id']
+        merger = 'step2-merge-' + fingerprint(archive_id)[:16]
+    publish_deployment(root/'release.json',dict(release,merged=str(merged),merger_project=merger))
+
+
+def bind_source(path):
+    # Compose 以 YAML 所在目錄解析主機掛載，前綴可避免被解讀成具名磁碟區。
+    return './' + os.path.relpath(path,COLLECTOR_ROOT/'deploy')
 
 
 def compose_up(root, project, families, image=None):
     # 同版輪換沿用目前在跑的映像 ID，只有新版本才需建置。
-    command = ['docker','compose','-f',str(COLLECTOR_ROOT/'deploy/compose.yaml'),'-p',project]
-    env = dict(os.environ, DATA_ROOT=str(root), COLLECTOR_USER=f'{os.getuid()}:{os.getgid()}')
-    release = read(root/'release.json')
+    command = ['docker','compose','-f',os.path.relpath(COLLECTOR_ROOT/'deploy/compose.yaml'),'-p',project]
+    env = dict(os.environ, DATA_ROOT=bind_source(root), COLLECTOR_USER=f'{os.getuid()}:{os.getgid()}')
+    release = read_deployment(root/'release.json')
     merged = Path(release['merged'])
-    env.update(MERGED_ROOT=str(merged),RAW_ROOT=str(merged.parent))
+    env.update(MERGED_ROOT=bind_source(merged),RAW_ROOT=bind_source(merged.parent))
     for family in families:
-        env['QUOTA_'+family.upper()] = str(schedule_path(merged/family).parent)
+        env['QUOTA_'+family.upper()] = bind_source(schedule_path(merged/family).parent)
     env.pop('COLLECTOR_IMAGE',None)
     if image:
         env['COLLECTOR_IMAGE'] = image
@@ -97,8 +107,8 @@ def start_stack(settings, plans, output, *, filtered=False):
     parent.mkdir(parents=True, exist_ok=True)
     with (parent/'.launch.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        handover = read(parent/'.rotation.json')
-        target = str(output.resolve()) if output else read(pointer).get('path')
+        handover = read_deployment(parent/'.rotation.json')
+        target = str(output.resolve()) if output else read_deployment(pointer).get('path')
         if handover and (not filtered or target in (handover['old'],handover['new'])):
             raise ValueError('batch handover in progress; run rotate to continue')
         root, project = batch_directory(pointer, output, settings)
@@ -107,6 +117,6 @@ def start_stack(settings, plans, output, *, filtered=False):
             if manifest and manifest.get('status') != 'running':
                 raise ValueError(f'{root/family}: capture finalized; use start --output with a new directory')
         layout(root,plans,settings,filtered=filtered)
-        publish(pointer, dict(path=str(root)))
-        print(f'Batch {root}\nCompose project {project}', flush=True)
-        return compose_up(root,project,plans,read(root/'release.json').get('image'))
+        publish_deployment(pointer, dict(path=str(root)))
+        print(f'Batch {os.path.relpath(root)}\nCompose project {project}', flush=True)
+        return compose_up(root,project,plans,read_deployment(root/'release.json').get('image'))

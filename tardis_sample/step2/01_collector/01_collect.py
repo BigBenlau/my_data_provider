@@ -33,6 +33,7 @@ def command_parser():
     start.add_argument('--output', type=Path, help='指定新批次或接續相同版本的既有批次')
     rotate = commands.add_parser('rotate', help='檢查是否到期，推進批次交接及工作庫回收')
     rotate.add_argument('--from', dest='previous', type=Path, help='立即交接指定的既有五家固定 A/B 批次')
+    rotate.add_argument('--retry-empty', action='store_true', help='修正版首次交接時隔離未落盤的失敗候選，須指定 --from')
     rotate.add_argument('--hours', type=int, default=24, help='每批採集的小時數，預設 24')
     reclaim = commands.add_parser('reclaim', help='驗證已結案交易所的歸檔，回收該批工作庫')
     reclaim.add_argument('--input', required=True, type=Path)
@@ -66,7 +67,7 @@ def main(argv=None):
         if args.command in ('rotate','reclaim'):
             if args.command=='rotate':
                 from .deploy.rotate import rotate
-                result = rotate(args.previous,args.hours)
+                result = rotate(args.previous,args.hours,args.retry_empty)
             else:
                 from .storage.archive.reclaim import reclaim
                 result = reclaim(args.input)

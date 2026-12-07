@@ -3,6 +3,7 @@ from contextlib import closing
 import gzip
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -209,7 +210,7 @@ class RotationTests(unittest.TestCase):
             publish(self.root/'manifest.json',dict(run_id='run-one',status='stopped',raw_records=9))
             publish(self.root/'_state/archive-health.json',dict(ok=True,verified_through_seq=9))
             self.assertEqual(run()['status'],'complete')
-            self.assertEqual(read(pointer)['path'],self.job['new'])
+            self.assertEqual(read(pointer)['path'],'new')
             self.assertFalse(journal.exists())
             remove.assert_called_once()
 
@@ -295,7 +296,7 @@ class RotationTests(unittest.TestCase):
             docker.assert_not_called()
         self.assertFalse((self.parent/'.rotation.json').exists())
 
-    def test_legacy_bootstrap_reuses_candidate_after_failed_compose(self):
+    def bootstrap_roles(self):
         # 舊批無 release.json，重建失敗重跑同一候選，記下兩代映像與前一批路徑。
         old_roles = {}
         settings = rotation.load_settings()
@@ -309,6 +310,48 @@ class RotationTests(unittest.TestCase):
             fixture.old.Schedule(root/'_state/schedule.sqlite',cfg).close()
             fixture.archive.catalog(root,family).close()
             old_roles[family] = {s:role(family,s) for s in ('A','B','merge')}
+        return old_roles
+
+    def test_empty_bootstrap_retry_preserves_old_collectors_and_rejects_data(self):
+        # 首次交接可讀舊版絕對路徑；有任何暫存或新歸檔時，連候選容器也不停止。
+        old_roles = self.bootstrap_roles()
+        journal = self.parent/'.rotation.json'
+        for roles in old_roles.values():
+            for v in roles.values():
+                v['running'] = True
+        with (patch.object(engine,'register',return_value=old_roles) as register,
+              patch.object(rotation,'compose_up',return_value=0),patch.object(engine,'docker',return_value='candidate'),
+              patch.object(engine,'stop') as stop,patch.object(engine,'remove_stopped') as remove,
+              patch.object(engine,'remove_network')):
+            job = rotation.begin(self.old,self.parent,True,24)
+            rotation.launch(job,journal)
+            publish(journal,dict(job,code='broken'))
+            new = Path(job['new'])
+            release = rotation.read_deployment(new/'release.json')
+            publish(new/'release.json',release)
+            candidates = {ex:{s:dict(id=ex+s,image='candidate',user=f'{os.getuid()}:{os.getgid()}',
+                          project=release['merger_project'] if s=='merge' else job['project'])
+                          for s in roles} for ex,roles in old_roles.items()}
+            register.side_effect = lambda root,_:old_roles if root==self.old else candidates
+            spool = new/'bybit/_spool'
+            spool.mkdir()
+            with self.assertRaisesRegex(ValueError,'already has data'):
+                rotation.retry_empty(self.parent,self.old,24)
+            stop.assert_not_called()
+            spool.rmdir()
+            result = rotation.retry_empty(self.parent,self.old,24)
+            self.assertEqual(result['status'],'overlap')
+            self.assertEqual(set(v['id'] for v in stop.call_args.args[0]),{e+s for e in candidates for s in candidates[e]})
+            self.assertEqual([c.args[0] for c in remove.call_args_list],list(candidates.values()))
+            self.assertTrue((Path(result['backup'])/new.name/'release.json').exists())
+            self.assertTrue((self.old/'binance/manifest.json').exists())
+            self.assertEqual(read(journal)['old'],self.old.name)
+            self.assertEqual(read(journal)['new'],Path(result['new']).name)
+            self.assertEqual(read(Path(result['new'])/'release.json')['merged'],'../merged')
+
+    def test_legacy_bootstrap_reuses_candidate_after_failed_compose(self):
+        # Compose 建置失敗可從磁碟上的相對路徑重新找到同一候選。
+        old_roles = self.bootstrap_roles()
         journal = self.parent/'.rotation.json'
         with patch.object(engine,'register',return_value=old_roles):
             job = rotation.begin(self.old,self.parent,True,24)
@@ -316,9 +359,9 @@ class RotationTests(unittest.TestCase):
         with patch.object(rotation,'compose_up',side_effect=[1,0]) as compose,patch.object(engine,'docker',return_value='sha256:new'):
             with self.assertRaisesRegex(RuntimeError,'launch'):
                 rotation.launch(job,journal)
-            again = read(journal)
+            again = rotation.read_deployment(journal)
             rotation.launch(again,journal)
             self.assertEqual(compose.call_args_list[0],compose.call_args_list[1])
-        self.assertEqual(read(Path(job['new'])/'release.json')['previous'],str(self.old))
-        self.assertEqual((read(journal)['image'],read(journal)['new']),('sha256:new',job['new']))
+        self.assertEqual(read(Path(job['new'])/'release.json')['previous'],'../'+self.old.name)
+        self.assertEqual((read(journal)['image'],read(journal)['new']),('sha256:new',Path(job['new']).name))
         self.assertFalse((self.parent/'.active-run.json').exists())

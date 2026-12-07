@@ -1,5 +1,6 @@
 """固定 A/B 共用的批次識別與持久狀態檔。"""
 import json
+import os
 from contextlib import contextmanager
 import fcntl
 import time
@@ -31,6 +32,24 @@ def publish(path, value):
     # 原子替換 JSON 後同步父目錄，使改名也能在斷電後保留。
     atomic_json(path, value)
     sync_directory(path.parent)
+
+
+DEPLOYMENT_PATHS = ('path','old','new','merged','previous')
+
+
+def read_deployment(path):
+    # 部署路徑以紀錄所在目錄為基準，舊紀錄中的絕對路徑仍可讀取。
+    data = read(path)
+    for key in DEPLOYMENT_PATHS:
+        if data.get(key):
+            data[key] = str((path.parent / data[key]).resolve())
+    return data
+
+
+def publish_deployment(path, data):
+    # 只轉換部署紀錄的路徑欄位，不改動執行中的批次物件或來源設定。
+    fields = {k:os.path.relpath(data[k],path.parent) for k in DEPLOYMENT_PATHS if data.get(k)}
+    publish(path,dict(data,**fields))
 
 
 def new_run_id():

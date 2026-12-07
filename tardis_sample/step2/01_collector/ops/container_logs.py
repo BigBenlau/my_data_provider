@@ -227,9 +227,16 @@ def same_lifecycle(first, second):
     return bool(second and all(first[k] == second[k] for k in keys))
 
 
+def evidence(item, raw):
+    # 報告中的主機路徑以原始資料根目錄為基準，Docker 身分核對仍使用實際掛載。
+    paths = {k:os.path.relpath(item[k],raw) for k in ('mount','compose_dir','host_output')
+             if item.get(k) and Path(item[k]).is_absolute()}
+    return dict(item,**paths)
+
+
 def handle(item, raw, out, mode):
     # 回收前重新核對容器與主管角色。手動 collect 才會匯出日誌。
-    row = dict(container=item)
+    row = dict(container=evidence(item,raw))
     try:
         row['decision'] = retirement(item, raw)
     except PROBLEMS as exc:
@@ -307,7 +314,7 @@ def findings(rows):
 
 def run(raw, out, mode, listed=()):
     # 所有 Docker 專案均按實際入口辨識，某個容器消失或讀取失敗可繼續其餘容器。
-    report = dict(started_at=now(), raw_root=str(raw), mode=mode, containers=[], host_files=[], discovery_errors={})
+    report = dict(started_at=now(), raw_root=os.path.relpath(raw,out), mode=mode, containers=[], host_files=[], discovery_errors={})
     roots = set()
     ids = docker('ps','-aq','--no-trunc').split()
     report['listed_missing'] = sorted(set(listed).difference(ids, (cid[:12] for cid in ids)))
@@ -324,7 +331,7 @@ def run(raw, out, mode, listed=()):
                 item['exchange'] = item['exchange'] or Path(item['mount']).name
             elif not (cid in listed or cid[:12] in listed or within(item['compose_dir'], RAW.parents[2])
                       or within(item['host_output'], raw)):
-                report['containers'].append(dict(container=item, decision='scope_unverified'))
+                report['containers'].append(dict(container=evidence(item,raw), decision='scope_unverified'))
                 continue
             row = handle(item, raw, out, mode)
             report['containers'].append(row)
@@ -347,7 +354,7 @@ def run(raw, out, mode, listed=()):
     report['finished_at'] = now()
     path = out / (mode + '.json')
     write_json(path, report)
-    print(f'{path}  logs={len(saved)}  listed_without_log={len(report["listed_without_current_log"])}  '
+    print(f'{os.path.relpath(path)}  logs={len(saved)}  listed_without_log={len(report["listed_without_current_log"])}  '
           f'errors={report["errors"]}  {report["decisions"]}', flush=True)
     return int(bool(report['errors']))
 

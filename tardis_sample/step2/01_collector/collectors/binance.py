@@ -154,7 +154,7 @@ class Collector(BaseCollector):
         if market == 'binance' and details['depth']['frequency'] != '100ms': raise ValueError('spot depth metadata changed')
         if market == 'binance-futures' and 'depth@0ms' not in details['depth']['additionalInfo']: raise ValueError('futures depth metadata changed')
         config['metadata'][market] = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
-            'source_path': str(path), 'channels': [details[n] for n in names]}
+            'source_path': f'exchange_info/{path.name}', 'channels': [details[n] for n in names]}
     @staticmethod
     def channels(market):
         # 列出該市場的原生來源；現貨與衍生品清單明確分開。

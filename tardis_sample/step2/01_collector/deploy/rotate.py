@@ -1,4 +1,5 @@
 """從 cron 推進固定 A/B 的批次交接與工作庫回收，重啟後沿用同一個接手批次。"""
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -11,7 +12,7 @@ from ..ops.capture_health import archive_issues, rest_issues
 from ..ops.ws_health import covers_slot, snapshot
 from ..runtime.network.transport import adapter
 from ..runtime.redundancy import COLLECTOR_ROOT, code_version, feed_groups, fingerprint, group_config, identity, load_settings, source_inventory
-from ..runtime.state import exclusive, new_run_id, publish, read
+from ..runtime.state import exclusive, new_run_id, publish, publish_deployment, read, read_deployment
 from ..storage.archive.reclaim import connect
 from ..storage.archive.retention import sync_directory
 from ..storage.segments.cohorts import archive_root, delivered, retire, schedule_path
@@ -30,7 +31,7 @@ def begin(old, parent, forced, hours):
             raise ValueError(f'{old/ex}: expected a running, single-directory fixed A/B run')
     due = min(m['started_us'] for m in manifests.values())/1e6 + hours*3600
     if not forced and time.time()<due:
-        return dict(status='collecting',active=str(old),next_rotation=due)
+        return dict(status='collecting',active=os.path.relpath(old),next_rotation=due)
     release = read(old/'release.json')
     settings = load_settings(old/'settings.json' if release and not forced else None)
     expected = {}
@@ -47,7 +48,7 @@ def begin(old, parent, forced, hours):
     families = {ex:dict(old_id=m['run_id'],expected=expected[ex],roles=roles[ex],phase='overlap') for ex,m in manifests.items()}
     job = dict(old=str(old),new=str(parent/new_run_id()),code=code,settings=settings,
                image=images.pop() if reuse else None,families=families)
-    publish(parent/'.rotation.json',job)
+    publish_deployment(parent/'.rotation.json',job)
     return job
 
 
@@ -68,10 +69,10 @@ def launch(job, path):
     if compose_up(root,project,job['families'],job['image']):
         raise RuntimeError(f'could not launch replacement {root}')
     image = job['image'] or engine.docker('image','inspect','--format','{{.Id}}',project+'-collector').strip()
-    release = read(root/'release.json')
-    publish(root/'release.json',dict(release,image=image,previous=job['old']))
+    release = read_deployment(root/'release.json')
+    publish_deployment(root/'release.json',dict(release,image=image,previous=job['old']))
     job.update(image=image,project=project,launched=True)
-    publish(path,job)
+    publish_deployment(path,job)
 
 
 def worker_issues(root, config, manifest, now):
@@ -207,14 +208,14 @@ def finish_previous(job, ex, record, root, manifest, roles):
 def tick(parent, previous, hours):
     # 每次 cron 只推進唯一候選。寫入日誌與 active 指標的順序允許任一步中斷後重跑。
     journal,pointer = parent/'.rotation.json',parent/'.active-run.json'
-    job = read(journal)
-    active = read(pointer).get('path')
+    job = read_deployment(journal)
+    active = read_deployment(pointer).get('path')
     if hours<=0:
         raise ValueError('--hours must be positive')
     if previous:
         previous = str(Path(previous).resolve())
-        if not job and active and read(Path(active)/'release.json').get('previous')==previous and active!=previous:
-            return dict(status='complete',old=previous,new=active)
+        if not job and active and read_deployment(Path(active)/'release.json').get('previous')==previous and active!=previous:
+            return dict(status='complete',old=os.path.relpath(previous),new=os.path.relpath(active))
         if (job and job['old']!=previous or not job and active and active!=previous):
             raise ValueError('--from differs from the active batch; use rotate without --from to continue')
     if not job:
@@ -234,25 +235,86 @@ def tick(parent, previous, hours):
             except ERRORS as exc:
                 errors[ex] = str(exc)
                 record['waiting'] = [str(exc)]
-            publish(journal,job)
-    result = dict(status='handover',old=job['old'],new=job['new'],
+            publish_deployment(journal,job)
+    result = dict(status='handover',old=os.path.relpath(job['old']),new=os.path.relpath(job['new']),
                   exchanges={ex:{k:v for k,v in r.items() if k in ('phase','after','waiting','removed_bytes')}
                              for ex,r in job['families'].items()},errors=errors)
     if all(r['phase']=='complete' for r in job['families'].values()):
         engine.remove_network(next(iter(job['families'].values()))['roles']['A']['project'])
-        publish(pointer,dict(path=job['new']))
+        publish_deployment(pointer,dict(path=job['new']))
         journal.unlink()
         sync_directory(parent)
         result['status'] = 'complete'
     return result
 
 
-def rotate(previous=None, hours=24):
+def verify_empty(old, new, merged, job):
+    # 僅允許首次升級尚未採集的候選，歷史收據可重建，任何新行情都必須保留原位。
+    if {p.name for p in merged.iterdir()} != set(FAMILIES):
+        raise ValueError('unexpected continuous archive layout')
+    for ex in FAMILIES:
+        root = merged/ex
+        source = root/'inputs'/new.name
+        prior = read(old/ex/'manifest.json')
+        info = read(root/'manifest.json').get('predecessor',{})
+        if (prior.get('archive_id') or prior.get('status')!='running' or prior['run_id']!=job['families'][ex]['old_id']
+                or info.get('run_id')!=prior['run_id'] or (new/ex).resolve()!=source
+                or list((root/'inputs').iterdir())!=[source] or not (source/'manifest.json').is_file()):
+            raise ValueError(f'{ex}: inconsistent bootstrap identity')
+        if ((source/'_spool').exists() or any(p.name!='capture.lock' for p in (source/'workers').glob('*/*'))
+                or any((root/'archive').glob('*.gz')) or any((root/'raw').rglob('*.jsonl*'))):
+            raise ValueError(f'{ex}: candidate already has data')
+
+
+def retry_empty(parent, previous, hours):
+    # 明確指定舊批，兩次確認零交付，只停錯版候選，保留失敗現場後重開重疊採集。
+    journal = parent/'.rotation.json'
+    job = read_deployment(journal)
+    if not previous or hours<=0 or not job.get('launched') or (parent/'.active-run.json').exists():
+        raise ValueError('retry requires --from and an unfinished first deployment')
+    old,new = Path(previous).resolve(),Path(job['new'])
+    release = read_deployment(new/'release.json')
+    merged = parent/'merged'
+    backup = parent/('.failed-'+new.name)
+    if (str(old)!=job['old'] or new.parent!=parent or old==new or backup.exists() or job['code']==code_version()
+            or release.get('merged')!=str(merged) or release.get('project')!=job['project']
+            or any(job['families'][ex]['phase']!='overlap' for ex in FAMILIES)):
+        raise ValueError('expected a changed checkout and an untouched first handover')
+    current = engine.register(old,FAMILIES)
+    if any(not v['running'] or v['id']!=job['families'][ex]['roles'][slot]['id']
+           for ex,roles in current.items() for slot,v in roles.items()):
+        raise ValueError('old containers changed or stopped')
+    candidates = engine.register(new,FAMILIES)
+    targets = [v for roles in candidates.values() for v in roles.values()]
+    if {v['id'] for v in targets} & {v['id'] for roles in current.values() for v in roles.values()}:
+        raise ValueError('candidate includes an old container')
+    if any(v['image']!=job['image'] or v['user']!=f'{os.getuid()}:{os.getgid()}'
+           or v['project']!=(release['merger_project'] if slot=='merge' else job['project'])
+           for roles in candidates.values() for slot,v in roles.items()):
+        raise ValueError('candidate image, user or project changed')
+    verify_empty(old,new,merged,job)
+    engine.stop(targets)
+    verify_empty(old,new,merged,job)
+    backup.mkdir()
+    for roles in candidates.values():
+        engine.remove_stopped(roles)
+    for project in (job['project'],release['merger_project']):
+        engine.remove_network(project)
+    for path in (new,merged,journal):
+        path.rename(backup/path.name)
+    fresh = begin(old,parent,True,hours)
+    launch(fresh,journal)
+    return dict(status='overlap',new=os.path.relpath(fresh['new']),backup=os.path.relpath(backup),project=fresh['project'])
+
+
+def rotate(previous=None, hours=24, retry=False):
     # 與一般啟動器共用主機鎖；上輪仍在驗證大型日檔時，不另啟一批或堆積 cron 程序。
     parent = COLLECTOR_ROOT/'output/raw'
     parent.mkdir(parents=True,exist_ok=True)
     try:
         with exclusive(parent/'.launch.lock'):
+            if retry:
+                return retry_empty(parent,previous,hours)
             return tick(parent,previous,hours)
     except BlockingIOError:
         return dict(status='busy')

@@ -137,7 +137,7 @@ class BaseCollector:
         channels = config.get('market_settings', {}).get(market, {}).get('channels', cls.channels(market))
         names = [name for channel in channels for name in cls.metadata_channels.get(channel, (channel,))]
         config['metadata'][market] = {'capability': cls.capability, 'channels': channels,
-            'source_path': str(path), 'sha256': hashlib.sha256(raw).hexdigest(),
+            'source_path': f'exchange_info/{path.name}', 'sha256': hashlib.sha256(raw).hexdigest(),
             'channel_details': [details[name] for name in names]}
     @staticmethod
     def query(feed):

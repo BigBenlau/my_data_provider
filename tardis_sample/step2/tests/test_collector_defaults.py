@@ -5,6 +5,9 @@ from importlib import import_module
 from io import StringIO
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 import sqlite3
 import tempfile
@@ -50,6 +53,36 @@ class CollectorDefaultsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             settings.load_settings(markets=['unknown'])
 
+    def test_host_manifest_accepted_by_docker_layout(self):
+        # 用 Dockerfile 的目錄結構啟動獨立 Python，讓主機與容器各自讀取來源及計算指紋。
+        step = settings.COLLECTOR_ROOT.parent
+        app = self.root / 'app'
+        for folder in ('01_collector', 'common'):
+            shutil.copytree(step / folder, app / 'step2' / folder,
+                            ignore=shutil.ignore_patterns('output', '__pycache__'))
+        shutil.copytree(step.parent / 'exchange_info', app / 'exchange_info')
+        data = self.root / 'data'
+        for family in settings.FAMILIES:
+            capture.initialize_run(data / family, settings.group_config(family))
+        script = """
+from importlib import import_module
+from pathlib import Path
+import sys
+settings = import_module('01_collector.runtime.redundancy')
+state = import_module('01_collector.runtime.state')
+for family in settings.FAMILIES:
+    state.initialize_run(Path(sys.argv[1]) / family, settings.group_config(family))
+"""
+        command = [sys.executable, '-B', '-c', script, str(data)]
+        result = subprocess.run(command, cwd=app / 'step2', text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # 來源內容被換掉時仍須拒絕沿用主機已登記的批次。
+        with (app / 'exchange_info/binance.json').open('a') as file:
+            file.write('\n')
+        result = subprocess.run(command, cwd=app / 'step2', text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('incompatible capture run', result.stderr)
+
     def test_bare_start_retry_and_new_batch(self):
         # 從無參數入口啟動，Compose 部分失敗及重啟都沿用批次；配置變更需另一目錄。
         with patch.object(launch,'COLLECTOR_ROOT',self.root), patch.object(launch.subprocess,'run') as docker:
@@ -61,10 +94,13 @@ class CollectorDefaultsTests(unittest.TestCase):
                 self.assertEqual(commands[0],commands[2])
                 self.assertEqual(commands[1],commands[3])
                 env = commands[1].kwargs['env']
-                run = Path(env['DATA_ROOT'])
+                deploy = self.root/'deploy'
+                for key in ('DATA_ROOT','MERGED_ROOT','RAW_ROOT','QUOTA_BINANCE'):
+                    self.assertFalse(Path(env[key]).is_absolute())
+                run = (deploy/env['DATA_ROOT']).resolve()
                 self.assertTrue(all((run/ex).is_dir() for ex in ('binance','bybit','okx','coinbase','upbit')))
                 self.assertEqual(commands[3].args[0][-10:],[f'{ex}-{slot}' for ex in ('binance','bybit','okx','coinbase','upbit') for slot in ('a','b')])
-                self.assertEqual(Path(env['MERGED_ROOT']),run.parent/'merged')
+                self.assertEqual((deploy/env['MERGED_ROOT']).resolve(),run.parent/'merged')
                 self.assertTrue((run/'binance').is_symlink())
                 self.assertEqual(commands[4].args[0][-8:],['up','-d','--no-build','binance','bybit','okx','coinbase','upbit'])
                 self.assertEqual(json.loads((run/'settings.json').read_bytes()),settings.load_settings())
@@ -73,7 +109,7 @@ class CollectorDefaultsTests(unittest.TestCase):
                 self.assertEqual(cli.main(['start','--output',str(self.root/'next'),'--symbols','GRT']),0)
             self.assertNotEqual(commands[1].args[0][5],docker.call_args.args[0][5])
             self.assertEqual(json.loads((self.root/'next/settings.json').read_bytes())['tokens'],['GRT'])
-            self.assertEqual(Path(json.loads((run.parent/'.active-run.json').read_bytes())['path']),run)
+            self.assertEqual(Path(json.loads((run.parent/'.active-run.json').read_bytes())['path']),Path(run.name))
 
     def test_start_rejects_foreign_and_stopped_batch(self):
         # 消失、已結案或不屬於這個啟動器的目錄皆不交給 Docker。
