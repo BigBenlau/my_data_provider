@@ -14,6 +14,7 @@ import test_channel_archive as fixture
 
 gc = import_module('01_collector.storage.archive.reclaim')
 rotation = import_module('01_collector.deploy.rotate')
+handover = import_module('01_collector.deploy.handover')
 engine = rotation.engine
 publish,read = rotation.publish,rotation.read
 
@@ -153,6 +154,134 @@ class ReclaimTests(unittest.TestCase):
 def role(family,slot):
     # 建立固定的舊映像及角色供交接測試追蹤操作對象。
     return dict(id=f'{family}-{slot}',project='old',image='sha256:old',user='0:0')
+
+
+class HandoverCoverageTests(unittest.TestCase):
+    def setUp(self):
+        # 兩路常態來源各自持續寫盤，清算只有近期的控制訊息。
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root,self.now = Path(tmp.name),10000
+        self.cfg = rotation.group_config('binance',settings=dict(tokens=['BTC'],markets={
+            'binance-futures':['trade','depth@0ms','forceOrder']}))
+        self.meta = dict(run_id='test',identity=rotation.identity(self.cfg))
+        self.trade,self.depth,self.sparse = ['binance-futures/BTCUSDT/'+s for s in ('trade','depth@0ms','forceOrder')]
+        self.plan,self.states = dict(checked=self.now-15,samples={}),{}
+        (self.root/'_state').mkdir()
+        for slot in 'AB':
+            folder = self.root/'workers'/slot
+            folder.mkdir(parents=True)
+            publish(folder/'sealed.json',dict(run_id='test',worker=slot,stopped=False,last=18,boundary=self.now-6))
+            feeds = {n:dict(session=slot+n,connected=True,subscribed=True,session_started_us=self.us(500),
+                            last_control_us=self.us(5),last_activity_us=self.us(2)) for n in (self.trade,self.depth,self.sparse)}
+            state = dict(worker=slot,started=self.now-900,updated=self.now-15,identity=self.meta['identity'],
+                         written=18,enqueued=18,feeds=feeds,coverage={})
+            for n in (self.trade,self.depth):
+                feeds[n].update(last_data_us=self.us(16),last_delivery=18)
+            self.plan['samples'][slot] = rotation.snapshot(state,{},self.now-15,self.cfg['redundancy'])
+            for i,n in enumerate((self.trade,self.depth)):
+                feeds[n].update(last_data_us=self.us(2),last_delivery=19+i)
+            state.update(written=20,enqueued=20,updated=self.now-1)
+            self.states[slot] = state
+
+    def us(self, age):
+        # 以固定時鐘控制每路的接收時間，與測試機的時區及負載無關。
+        return (self.now-age)*1000000
+
+    def check(self):
+        # 走正式檔案入口，不以狀態表的 Down 摘要代替即時核對。
+        publish(self.root/'_state/ws-health.json',self.plan)
+        for slot,state in self.states.items():
+            publish(self.root/'workers'/slot/'health.json',state)
+        return rotation.worker_issues(self.root,self.cfg,self.meta,self.now)
+
+    def drop(self, slot, name, age=10):
+        # 斷線後進入新會話，前一條線的資料不能當成新線證據。
+        s = self.states[slot]
+        s['feeds'][name] = dict(connected=False,subscribed=False,session='reconnect')
+        s['coverage'][name] = dict(status='degraded',seats={slot:'unconfirmed'},since=self.now-age)
+
+    def test_complementary_seats_and_expired_grace(self):
+        # 兩席各缺一路仍可互補，較久的單席缺口必須明確列出來源。
+        self.drop('A',self.trade)
+        self.drop('B',self.depth)
+        self.assertEqual(self.check(),[])
+        self.drop('B',self.depth,61)
+        self.assertIn('B/'+self.depth,self.check()[0])
+
+    def test_common_loss_cannot_borrow_previous_sample_or_candidate(self):
+        # 即使上一輪兩邊都有進度和候選，現在同一來源雙斷仍禁止退役。
+        for slot in 'AB':
+            self.plan['samples'][slot]['feeds'][self.depth]['progress'] = True
+            self.states[slot]['lines'] = dict(candidate=dict(feeds=self.states[slot]['feeds'].copy()))
+            self.drop(slot,self.depth)
+        self.assertIn('A/B/'+self.depth,self.check()[0])
+
+    def test_reconnecting_does_not_restart_grace_or_invent_a_start_time(self):
+        # 重新握手和更新狀態不能把前一個探針已確認的長期異常洗掉。
+        self.drop('A',self.trade)
+        old = self.plan['samples']['A']['feeds'][self.trade]
+        old['unconfirmed_since'] = self.now-70
+        self.assertIn('A/'+self.trade,self.check()[0])
+        self.states['A']['coverage'].clear()
+        old.clear()
+        self.assertIn('A/'+self.trade,self.check()[0])
+
+    def test_only_recent_durable_progress_counts(self):
+        # 成交尚在來源自己的靜默門檻內。上一輪曾前進，仍須在最近一分鐘內實際收訊寫盤。
+        self.drop('B',self.depth)
+        self.states['B']['feeds'][self.trade].update(last_data_us=self.us(65),last_delivery=18)
+        self.plan['samples']['B']['feeds'][self.trade].update(progress=True,durable_us=self.us(65),data_us=self.us(65))
+        self.assertIn('B: no recent durable WS progress',self.check())
+
+    def test_each_seat_needs_current_ws_progress_even_if_rest_writes(self):
+        # REST 或控制寫入推高 written，單席 WS 沒有新落盤仍不能接手。
+        s = self.states['B']
+        for name in (self.trade,self.depth):
+            s['feeds'][name].update(last_delivery=18,last_data_us=self.us(16))
+        s['feeds']['rest'] = dict(session='rest',last_delivery=20,last_data_us=self.us(2))
+        self.assertIn('B: no recent durable WS progress',self.check())
+        self.plan['samples']['B']['feeds'][self.depth]['progress'] = True
+        self.assertEqual(self.check(),[])
+        s['feeds'][self.depth]['session'] = 'other'
+        self.assertIn('B: no recent durable WS progress',self.check())
+
+    def test_quiet_trade_needs_real_prior_data_and_depth_cannot_go_quiet(self):
+        # 低頻成交雙邊安靜需要當前會話過去落盤，深度與清算另按各自規則。
+        for slot in 'AB':
+            self.states[slot]['feeds'][self.trade]['last_data_us'] = self.us(180)
+        self.assertEqual(self.check(),[])
+        self.states['B']['feeds'][self.trade].update(session='empty',last_delivery=0,last_data_us=0)
+        self.assertIn('A/B/'+self.trade,self.check()[0])
+        for slot in 'AB':
+            self.states[slot]['feeds'][self.depth]['last_data_us'] = self.us(90)
+            self.states[slot]['feeds'][self.sparse].update(last_control_us=self.us(90),last_activity_us=0)
+        issues = ' '.join(self.check())
+        for n in (self.depth,self.sparse):
+            self.assertIn('A/B/'+n,issues)
+
+    def test_stale_or_restarted_seat_is_independently_blocked(self):
+        # 共同覆蓋不可繞過席位的新鮮度、程序身分或獨立探針時效。
+        a = self.states['A']
+        a['updated'] = self.now-30
+        self.assertIn('stale heartbeat',self.check()[0])
+        a.update(updated=self.now-1,started=self.now-5)
+        self.assertIn('this process',self.check()[0])
+        self.plan['checked'] = self.now-90
+        self.assertIn('health samples',self.check()[0])
+
+    def test_minute_boundary_allows_one_heartbeat_but_not_stale_receipt(self):
+        # 整分剛封段時心跳可短暫落後，重讀仍不符必須攔截。
+        path = self.root/'workers/A/sealed.json'
+        publish(path,dict(read(path),last=21,boundary=self.now))
+        with patch.object(handover.time,'sleep') as wait:
+            self.assertIn('behind sealed',self.check()[0])
+            wait.assert_called_once()
+        def update(seconds):
+            # 兩個檔案先後更新，模擬下一次健康心跳報告已寫完。
+            publish(path.with_name('health.json'),dict(self.states['A'],written=21,updated=self.now))
+        with patch.object(handover.time,'sleep',side_effect=update):
+            self.assertEqual(self.check(),[])
 
 
 class RotationTests(unittest.TestCase):

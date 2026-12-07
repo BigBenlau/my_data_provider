@@ -23,7 +23,7 @@ def prepare(args):
     return settings, plans
 
 
-def batch_directory(pointer, output, settings):
+def batch_directory(pointer, output, settings, *, image_code=None):
     # 一次選定新目錄，重複啟動或 Compose 局部失敗後重試都接續同一批次。
     if output:
         root = output.resolve()
@@ -35,7 +35,7 @@ def batch_directory(pointer, output, settings):
     root.mkdir(parents=True, exist_ok=True)
     stored = read_deployment(root/'release.json')
     project = stored.get('project') or 'step2-' + fingerprint(new_run_id())[:16]
-    release = dict(project=project, code=code_version(), settings=fingerprint(settings))
+    release = dict(project=project, code=image_code or code_version(), settings=fingerprint(settings))
     if stored and any(stored.get(k) != v for k,v in release.items()):
         raise ValueError(f'{root}: release or settings changed; use rotate --from for a full deployment')
     if not stored and any(root.iterdir()):
@@ -50,14 +50,14 @@ def batch_directory(pointer, output, settings):
     return root, project
 
 
-def layout(root, families, settings, *, previous=None, filtered=False):
+def layout(root, families, settings, *, previous=None, filtered=False, image_code=None):
     # 合併器使用固定專案及實體目錄，日常輪換只替換兩個收集席位。
     release = read_deployment(root/'release.json')
     base = root/'merged' if filtered else root.parent/'merged'
     merged = Path(release.get('merged',base))
     for family in families:
         target = (merged/family).resolve()
-        attach(root/family,target,group_config(family,settings=settings))
+        attach(root/family,target,group_config(family,settings=settings),image_code=image_code)
         if previous and not read(previous/family/'manifest.json').get('archive_id'):
             from ..storage.segments.predecessor import register
             register(target,previous/family)

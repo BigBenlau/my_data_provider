@@ -9,15 +9,16 @@ from common.channel_archive import archive_db, read_catalog
 from common.protocol import FAMILIES
 from ..ops import batch_docker as engine
 from ..ops.capture_health import archive_issues, rest_issues
-from ..ops.ws_health import covers_slot, snapshot
+from ..ops.ws_health import snapshot
 from ..runtime.network.handshake import legacy_window
 from ..runtime.network.transport import adapter
-from ..runtime.redundancy import COLLECTOR_ROOT, code_version, feed_groups, fingerprint, group_config, identity, load_settings, source_inventory
+from ..runtime.redundancy import COLLECTOR_ROOT, code_version, fingerprint, group_config, identity, load_settings, source_inventory
 from ..runtime.state import exclusive, new_run_id, publish, publish_deployment, read, read_deployment
 from ..storage.archive.reclaim import connect
 from ..storage.archive.retention import sync_directory
 from ..storage.segments.cohorts import archive_root, delivered, retire, schedule_path
 from .launch import batch_directory, compose_up, layout
+from .handover import worker_issues
 
 ERRORS = (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error, subprocess.CalledProcessError)
 
@@ -113,27 +114,6 @@ def launch_next(job, path):
     publish_deployment(path,job)
 
 
-def worker_issues(root, config, manifest, now):
-    # 分別核對 A/B 的本批心跳、已封段水位及每個 WS 的訂閱與持久化行情。
-    groups = {g['id']:g for g in feed_groups(config)}
-    plan = read(root/'_state/ws-health.json')
-    issues = []
-    for slot in ('A','B'):
-        mark = read(root/'workers'/slot/'sealed.json')
-        state = read(root/'workers'/slot/'health.json')
-        if (mark.get('run_id')!=manifest['run_id'] or mark.get('worker')!=slot or mark.get('stopped') is not False
-                or mark.get('last',0)<=0 or state.get('worker')!=slot or state.get('identity')!=manifest['identity']
-                or state.get('written',0)<mark['last'] or state.get('updated',0)>now):
-            issues.append(f'{slot}: waiting for current worker and sealed data')
-            continue
-        prev = plan.get('samples',{}).get(slot,{})
-        measured = snapshot(state,prev,now,config['redundancy'])
-        if not covers_slot(groups,config,state,measured,now,handover=True):
-            if (not prev or not 0<=now-plan.get('checked',0)<=60 or not covers_slot(groups,config,state,prev,now,handover=True)):
-                issues.extend(plan.get('issues',{}).get(slot) or [f'{slot}: missing recent durable WS coverage'])
-    return issues
-
-
 def overlap_issues(root, record, manifest, now, roles):
     # 新席位重啟後重新計算觀察期，只接受本次的身分及封段，拒絕錯誤掛載或 root。
     issues = []
@@ -177,9 +157,10 @@ def readiness(root, family, job, record):
             or cfg['family']!=family or m.get('status')!='running' or not m.get('run_id')
             or m['run_id']==record['old_id'] or m.get('archive_layout_version')!=2):
         raise ValueError(f'{root}: replacement manifest identity mismatch')
-    now = time.time()
     archive = archive_root(root) if m.get('archive_id') else root
-    issues = worker_issues(root,cfg,m,now) + archive_issues(archive,now)
+    issues = worker_issues(root,cfg,m)
+    now = time.time()
+    issues.extend(archive_issues(archive,now))
     if record.get('overlap_seconds'):
         issues.extend(overlap_issues(root,record,m,now,roles))
     expected_rest = {name for name,feed in source_inventory(cfg).items()

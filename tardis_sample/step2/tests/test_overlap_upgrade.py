@@ -234,6 +234,59 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(read(journal)['upgrade']['families']['binance']['receipt']['seq'],3)
             self.assertTrue(all(r['phase']=='queued' for k,r in read(journal)['upgrade']['families'].items() if k!='binance'))
 
+    def test_switching_resumes_on_compatible_host_and_keeps_image_for_next_market(self):
+        # 原版本停完舊寫入者後才更新主機。既有映像、正式歸檔和下一家的預期身分都必須延續。
+        self.items = self.inventory()
+        runtime = import_module('01_collector.runtime.redundancy')
+        tick = lambda: rotation.tick(self.base,None,24)
+        with (patch.object(engine,'containers',return_value=self.items),
+              patch.object(upgrade,'build_image',return_value='new-image') as build,
+              patch.object(upgrade,'compose_up',side_effect=self.launch),
+              patch.object(engine,'stop',side_effect=self.stop) as stop,
+              patch.object(engine,'remove_stopped') as removed,
+              patch.object(upgrade,'readiness',return_value=[]),
+              patch.object(upgrade,'verified_rest',side_effect=[[],[],['snapshot'],['snapshot'],[]])):
+            release = upgrade.prepare(self.base,False)
+            self.assertEqual(tick()['exchanges']['binance']['phase'],'overlap')
+            self.assertEqual(tick()['exchanges']['binance']['phase'],'switching')
+            stop.reset_mock()
+            files = {'01_collector/runtime/worker.py':'verified'}
+            updated = {**files,'01_collector/deploy/rotate.py':'new'}
+            with (patch.object(upgrade,'PINNED_CAPTURE',release['code']),
+                  patch.object(upgrade,'COMPATIBLE_RUNTIME',upgrade.fingerprint(files)),
+                  patch.object(upgrade,'code_hashes',return_value=updated),
+                  patch.object(runtime,'code_hashes',return_value=updated)):
+                self.assertIn('snapshot',tick()['exchanges']['binance']['waiting'][0])
+                removed.assert_not_called()
+                result = tick()
+                self.assertEqual(result['exchanges']['binance']['phase'],'complete')
+                self.assertEqual((result['target'],result['image']),(release['target'],release['image']))
+                job = upgrade.read_deployment(self.base/'.rotation.json')
+                record = job['upgrade']['families']['bybit']
+                with patch.object(upgrade,'advance',return_value=['waiting']):
+                    self.assertEqual(upgrade.stage(self.base,job,'bybit',record),[])
+                manifest = read(Path(job['target'])/'bybit/manifest.json')
+                self.assertEqual(manifest['identity'],record['expected'])
+                self.assertNotEqual(runtime.code_version(),record['expected']['code_hash'])
+            stop.assert_not_called()
+            self.assertEqual((build.call_count,removed.call_count),(1,2))
+
+    def test_pinned_release_rejects_unrelated_images_and_runtime_changes(self):
+        # 只有已核對的上一版可以續跑。不能以任何第三方映像或其他批次的身分跳過檢查。
+        code = upgrade.PINNED_CAPTURE
+        up = dict(image='original',code=code,families={ex:dict(expected=dict(code_hash=code)) for ex in upgrade.FAMILIES})
+        publish(self.target/'release.json',dict(image='original',code=code))
+        files = {'01_collector/deploy/compose.yaml':'original'}
+        with (patch.object(upgrade,'code_hashes',return_value=files),
+              patch.object(upgrade,'COMPATIBLE_RUNTIME',upgrade.fingerprint(files))):
+            upgrade.verify_release(self.target,up)
+            for wrong in (dict(up,image='other'),dict(up,code='other'),dict(up,families={})):
+                with self.assertRaisesRegex(ValueError,'checkout'):
+                    upgrade.verify_release(self.target,wrong)
+            files['01_collector/deploy/compose.yaml'] = 'changed'
+            with self.assertRaisesRegex(ValueError,'checkout'):
+                upgrade.verify_release(self.target,up)
+
     def test_stagger_never_registers_an_idle_pair_until_due(self):
         # 先替到期交易所掛載和啟動 A/B，這家未完成前不啟動第二家。
         journal = self.base/'.rotation.json'

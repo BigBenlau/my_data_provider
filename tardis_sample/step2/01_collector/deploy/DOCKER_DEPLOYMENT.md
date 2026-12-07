@@ -4,6 +4,21 @@
 
 批次指標與交接紀錄中的路徑相對於各自 JSON 所在目錄。例如 `.rotation.json` 的 `new` 是批次目錄名，`release.json` 的 `merged` 通常是 `../merged`。設定指紋使用 `exchange_info/<市場>.json` 和來源內容摘要。Compose 主機掛載以 `01_collector/deploy/compose.yaml` 所在目錄為基準。容器內掛載點由 Docker 指定。以下 cron 範例從執行帳號的家目錄起算。
 
+## 已在 feb37f9 執行重疊升級
+
+如果 `.rotation.json` 已登記 `upgrade`、目標批次和映像，請用原部署帳號在 `tardis_sample/step2` 更新。以下命令與 `rotate` 共用啟動鎖。更新期間如有一輪 cron 遇到鎖，下分鐘會再檢查。保留現有 cron、容器和交接檔案。
+
+```bash
+flock 01_collector/output/raw/.launch.lock git pull --ff-only origin main
+git log -1 --oneline
+python3 01_collector/01_collect.py status --exchange binance
+sudo journalctl -t step2-rotate -n 3 -o cat --no-pager
+```
+
+主機會沿用原目標、映像和五家已登記的版本身分。只接受已核對的 `feb37f9` 映像版本與相容程式組合，若程式、設定、專案或映像核對失敗，先查明差異。無須重建映像、重跑 `--upgrade-overlap` 或重啟採集。此交接完成後，下一次日常輪換會按當前程式版本選擇或建置映像。
+
+Binance 在 `switching` 時已完成舊寫入者的停止步驟，固定入口可能仍指向舊歸檔。確認日誌中 Binance 進入 `complete` 且 `errors` 為空，再看下一家。若仍在等待，依 `waiting` 所列的席位、來源或驗證項目追查。單次狀態表的 `Down=0` 只反映取樣當下。
+
 ## 已有兩代同時採集
 
 以下流程適用於原批 `20261202T181636Z-0192151e` 與中間批 `20261207T142859Z-0f22f63b` 仍由同一份 `.rotation.json` 交接的主機。程式讀取登記的批次及容器，不依名稱猜測。**保留兩代收集中的容器及資料**。進行版本更新時只暫停舊的輪換排程，以免 Git 切換途中由舊程式推進交接。不要執行 `start`、`--retry-empty`、`compose down` 或手動移除 SQLite、WAL、封段。
@@ -49,7 +64,14 @@ python3 01_collector/01_collect.py status --exchange binance --json | python3 -m
 journalctl -t step2-rotate -n 20
 ```
 
-按 Ctrl+C 結束觀察。交接中，`status` 優先報告已掛入的候選；02 在切換前仍讀原固定入口。首份封段約需一分鐘，之後有 300 秒緩衝，另加合併及核驗時間。初期的等待收據可正常出現。
+按 Ctrl+C 結束觀察。交接中，`status` 優先報告已掛入的候選。02 在切換前仍讀原固定入口。首份封段約需一分鐘，之後有 300 秒緩衝，另加合併及核驗時間。初期的等待收據可正常出現。
+
+交接時，`rotate` 逐一核對同一批 A/B 的市場、商品及原生 WS 頻道。兩席各自須有近期心跳、正確封段和最近 60 秒內的 WS 行情寫盤進度。剛封段而心跳落後時最多等一個心跳週期再讀一次。兩席都要通過容器健康檢查，重疊時間、歸檔收據、REST 和 Binance 快照接合仍需分別通過。
+
+- 某一路有一席有效且另一席可證明異常未滿 60 秒，允許交接。持續時間不明或達到 60 秒均等待。
+- 同一路兩席都失效時立即阻止交接。上一輪健康、試線、其他商品或 REST 的寫入都不能代替該路行情。
+- 深度及一檔等定期來源不能以雙邊安靜通過。非定期來源雙邊安靜時，兩席都要有當前連線的實際落盤紀錄與近期活動。稀疏清算另按有效訂閱和近期控制活動核對。
+- 整席故障重啟沿用獨立檢查，要求留下的單席能覆蓋必要來源。
 
 | 看到的情況 | 可執行的恢復步驟 |
 |---|---|

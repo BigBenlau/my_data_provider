@@ -57,13 +57,16 @@ def new_run_id():
     return utc(time.time_ns() // 1000, '%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
 
 
-def initialize_run(root, config, **metadata):
+def initialize_run(root, config, *, image_code=None, **metadata):
     # 兩個固定席位共用同一份設定與 run ID，啟動競爭不會覆寫 manifest。
     from ..storage.archive.channels import directory
     from .redundancy import identity
     from .replicas.replica_protocol import RULE_VERSION
     directory(root/'_state')
     expected = identity(config)
+    # 僅主機預建批次時可指定已核對的映像版本。容器啟動仍自行計算完整身分。
+    if image_code is not None:
+        expected['code_hash'] = image_code
     with exclusive(root/'_state'/'capture-init.lock',wait=True):
         path = root/'manifest.json'
         if path.exists():

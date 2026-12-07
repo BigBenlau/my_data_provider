@@ -248,7 +248,7 @@ def restart_own(slot, state):
     return True
 
 
-def covers_slot(groups, config, state, sample, now, *, handover=False):
+def covers_slot(groups, config, state, sample, now):
     # 整席重啟前核對每條 WS 訂閱。稀疏清算可以安靜，常態來源則須有近期持久行情。
     if (not sample['fresh'] or sample['stalled'] or state.get('draining') or state.get('started') != sample['started']
             or now - state.get('updated',0) > config['redundancy']['worker_timeout']):
@@ -267,10 +267,7 @@ def covers_slot(groups, config, state, sample, now, *, handover=False):
             if limit is None and 'last_control_us' in raw and now-activity(raw)>60:
                 return False
             if limit and not recently_durable(sample, name, now, limit):
-                quiet = state.get('coverage',{}).get(name,{}).get('status')=='quiet'
-                if not (handover and quiet and not periodic(feed) and measured.get('durable')
-                        and 0<=now-activity(raw)<=75):
-                    return False
+                return False
             advancing = advancing or measured.get('progress', False)
     return advancing
 

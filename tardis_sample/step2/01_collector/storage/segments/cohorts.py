@@ -10,7 +10,7 @@ from ..archive.channels import directory, catalog
 from ..delivery import MergeStore
 
 
-def attach(batch, archive, config):
+def attach(batch, archive, config, *, image_code=None):
     # 啟動 worker 前先登記其批次；同一鎖使合併器永遠在固定的來源集合上推進。
     from ...runtime.state import initialize_run
     source = archive/'inputs'/batch.parent.name
@@ -18,11 +18,11 @@ def attach(batch, archive, config):
     with exclusive(archive/'_state/merge.lock',wait=True):
         if batch.exists() and batch.resolve()!=source.resolve():
             raise ValueError(f'{batch}: use rotate --from to adopt an existing collector')
-        initialize_run(source,config)
+        initialize_run(source,config,image_code=image_code)
         incoming = read(source/'manifest.json')
         manifest = read(archive/'manifest.json')
         if not manifest:
-            initialize_run(archive,config,continuous=True)
+            initialize_run(archive,config,continuous=True,image_code=image_code)
             manifest = read(archive/'manifest.json')
         if not manifest.get('continuous') or manifest['config']['family']!=config['family']:
             raise ValueError(f'incompatible continuous archive: {archive}')

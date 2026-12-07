@@ -11,7 +11,7 @@ from common.protocol import FAMILIES
 from ..ops import batch_docker as engine
 from ..runtime.network.rest_schedule import Schedule
 from ..runtime.network.handshake import legacy_window
-from ..runtime.redundancy import code_version, group_config, identity, load_settings, source_inventory
+from ..runtime.redundancy import code_hashes, code_version, fingerprint, group_config, identity, load_settings, source_inventory
 from ..runtime.state import exclusive, new_run_id, publish, publish_deployment, read, read_deployment
 from ..storage.archive.reclaim import connect
 from ..storage.archive.retention import sync_directory
@@ -88,14 +88,34 @@ def check_quota(roles, inventory, expected):
             raise ValueError('wrong or read-only shared quota mount')
 
 
+# 只允許已發布的 feb37f9 映像與這次核對過的程式接續交接。新建批次仍使用完整程式指紋。
+PINNED_CAPTURE = '9fcb4793da39c9a5ea18650bdb0c98b391470adbd2fefac09bc836206bfeadc1'
+COMPATIBLE_RUNTIME = '5cc8ad01fdd90abae145a85f0707598f8a08d09e830f7ea19a5a0681ac29876d'
+
+
+def verify_release(target, up):
+    # 主機的交接條件可獨立更新。沿用舊映像必須逐一核對已發布版本、映像及五家預期身分。
+    hashes = code_hashes()
+    if up['code']==fingerprint(hashes):
+        return
+    runtime = {k:v for k,v in hashes.items() if not (k.startswith('01_collector/deploy/') and k.endswith('.py'))}
+    release = read_deployment(target/'release.json')
+    if (up['code']!=PINNED_CAPTURE or fingerprint(runtime)!=COMPATIBLE_RUNTIME
+            or not up.get('image') or up['image']!=release.get('image') or release.get('code')!=up['code']
+            or set(up['families'])!=set(FAMILIES)
+            or any(r['expected']['code_hash']!=up['code'] for r in up['families'].values())):
+        raise ValueError('restore the checkout recorded in .rotation.json before resuming')
+
+
 def provision(parent, job, up):
     # 在建立任何候選之前把實體目錄、映像與舊席位身分寫進原交接紀錄。
     target = Path(job['target'])
-    root,project = batch_directory(parent/'.active-run.json',target,up['settings'])
+    verify_release(target,up)
+    root,project = batch_directory(parent/'.active-run.json',target,up['settings'],image_code=up['code'])
     if not up.get('image'):
         up.update(project=project,image=build_image(root,project))
         publish_deployment(parent/'.rotation.json',job)
-    if project!=up['project'] or up['code']!=code_version():
+    if project!=up['project']:
         raise ValueError('upgrade checkout or target project changed')
     prior = read_deployment(Path(job['new'])/'release.json')
     release = read_deployment(root/'release.json')
@@ -104,10 +124,10 @@ def provision(parent, job, up):
                        merged=str(parent/'merged'),merger_project=prior['merger_project'],merger_projects=projects))
 
 
-def fresh_layout(parent, target, cfg, quota):
+def fresh_layout(parent, target, cfg, quota, *, image_code=None):
     # 新實體目錄與舊 merged 同層，獨立正式序號，唯一共享的資料是出口排程。
     dst = parent/('fresh-'+target.name)/'binance'
-    attach(target/'binance',dst,cfg)
+    attach(target/'binance',dst,cfg,image_code=image_code)
     manifest = read(dst/'manifest.json')
     if manifest.get('predecessor') or not manifest['continuous']:
         raise ValueError('fresh archive cannot have a predecessor')
@@ -162,9 +182,9 @@ def stage(parent, job, ex, record):
     quota = schedule_path(middle/ex)
     legacy_window(quota,253402300799)
     if ex=='binance':
-        archive = fresh_layout(parent,target,group_config(ex,settings=up['settings']),quota)
+        archive = fresh_layout(parent,target,group_config(ex,settings=up['settings']),quota,image_code=up['code'])
     else:
-        layout(target,[ex],up['settings'],previous=middle)
+        layout(target,[ex],up['settings'],previous=middle,image_code=up['code'])
         archive = archive_root(target/ex)
     rid = read(archive/'manifest.json')['run_id']
     if (rid==record['previous_archive']) != (ex!='binance'):
@@ -375,8 +395,6 @@ def resume(parent, job):
     up = job['upgrade']
     if up['owner']!=f'{os.getuid()}:{os.getgid()}' or os.getuid()==0:
         raise ValueError('resume using the original non-root deployment account')
-    if up['code']!=code_version():
-        raise ValueError('restore the checkout recorded in .rotation.json before resuming')
     provision(parent,job,up)
     errors = {}
     for ex in FAMILIES:
