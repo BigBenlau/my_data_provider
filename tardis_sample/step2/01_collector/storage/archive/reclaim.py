@@ -181,8 +181,9 @@ def reclaim(root):
             receipt = dict(status='verified',run_id=m['run_id'],raw_records=m['raw_records'],archive_sha256=archive_sha,
                            incidents=incidents, files=checkpoint_files(root,databases), verified_us=time.time_ns()//1000)
             publish(path,receipt)
+        # 已移交的排程庫由新席位持續寫入，只檢查本次要回收的工作庫及其附屬檔。
         remaining = [root/n for n in databases if (root/n).exists()]
-        if any(has_sidecar(root/n) for n in DATABASES) or any(file_id(p)!=receipt['files'].get(str(p.relative_to(root))) for p in remaining):
+        if any(has_sidecar(root/n) for n in databases) or any(file_id(p)!=receipt['files'].get(str(p.relative_to(root))) for p in remaining):
             raise ValueError('work database changed after verification')
         for target in remaining:
             target.unlink()

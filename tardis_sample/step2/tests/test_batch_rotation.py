@@ -72,6 +72,25 @@ class ReclaimTests(unittest.TestCase):
         self.assertTrue(fixture.csv_bytes(before))
         self.assertEqual(fixture.csv_bytes(before),fixture.csv_bytes(after))
 
+    def test_reclaim_while_replacement_uses_transferred_schedule(self):
+        # 首次交接後新席位持續使用舊排程庫，回收及重試都要保留其 WAL 與共用配額。
+        schedule = self.root / '_state/schedule.sqlite'
+        publish(self.root / '_state/schedule-owner.json', dict(archive_id='merged'))
+        config = fixture.old.config()
+        with closing(fixture.old.Schedule(schedule, config)) as worker:
+            worker.pause_ws(60)
+            self.assertTrue(gc.has_sidecar(schedule))
+            receipt = gc.reclaim(self.root)
+            self.assertEqual(receipt['status'], 'complete')
+            self.assertNotIn('_state/schedule.sqlite', receipt['files'])
+            self.assertFalse(self.db.exists())
+            self.assertEqual(gc.reclaim(self.root), receipt)
+            # 回收後由原連線更新，再從另一席的新連線查證冷卻時間。
+            worker.pause_ws(120)
+            with gc.connect(schedule) as db:
+                until, = db.execute("SELECT until FROM cooldown WHERE scope='ws-handshake'").fetchone()
+                self.assertGreater(until, worker.now() + 60)
+
     def test_corrupt_archive_foreign_watermark_and_live_writer_keep_database(self):
         # 原檔損壞、標記混入另一批與現役寫入者任一條件都須保留工作庫。
         with gc.exclusive(self.root/'.collector.lock',shared=True):
