@@ -16,7 +16,7 @@ def attach(batch, archive, config):
     source = archive/'inputs'/batch.parent.name
     directory(archive/'_state')
     with exclusive(archive/'_state/merge.lock',wait=True):
-        if batch.exists() and batch.resolve()!=source:
+        if batch.exists() and batch.resolve()!=source.resolve():
             raise ValueError(f'{batch}: use rotate --from to adopt an existing collector')
         initialize_run(source,config)
         incoming = read(source/'manifest.json')
@@ -89,7 +89,10 @@ def collect(root, manifest, buffer_seconds, limit, report, finalize):
         if not marks or not all(marks.values()):
             report.update(waiting_for=[key for key,mark in marks.items() if not mark],groups=0)
             return report
-        return merge_marked(store,manifest,marks,buffer_seconds,limit,observed,report,False)
+        result = merge_marked(store,manifest,marks,buffer_seconds,limit,observed,report,False)
+        if getattr(store,'legacy_backlog',False) and store.cursor('legacy')==marks['legacy']['last']:
+            result['more_ready'] = True
+        return result
 
 
 def publish_coverage(store, marks, result):
@@ -123,6 +126,8 @@ def backlog(store, marks):
                    peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*(1 if sys.platform=='darwin' else 1024))
     if Path('/proc/self/statm').exists():
         metrics['rss_bytes'] = int(Path('/proc/self/statm').read_text().split()[1])*os.sysconf('SC_PAGE_SIZE')
+    metrics['verified_inputs'] = {k:row[0] for k in marks if
+                                  (row:=store.db.execute('SELECT last FROM verified_inputs WHERE worker=?',(k,)).fetchone())}
     return metrics
 
 

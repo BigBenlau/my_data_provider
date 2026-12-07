@@ -21,6 +21,7 @@ class Collector(BaseCollector):
     replica_strong_channels = ('matches', 'ticker')
     continuity_channels = {}
     replica_silence_seconds = {}
+    handshake_limits = (300, 5)
     connection_limits = ((1, 8),)
     @staticmethod
     def default_symbols(market): 
@@ -44,7 +45,7 @@ class Collector(BaseCollector):
         # heartbeat 只用於來源監控，正式輸出仍維持既有 channel。
         # 用 product_ids 選商品，並在同一連線觀察訂閱與心跳。
         return {'type': 'subscribe', 'product_ids': [f['symbol'] for f in feeds],
-                'channels': [feeds[0]['channel'], 'heartbeat']}
+                'channels': ['matches', 'heartbeat'] if feeds[0]['channel']=='matches' else [feeds[0]['channel']]}
 
     @staticmethod
     def replica_symbol(obj, channel):

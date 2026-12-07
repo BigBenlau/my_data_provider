@@ -196,7 +196,9 @@ class AdapterTests(unittest.TestCase):
             for group in groups:
                 market, channel, bucket, index = group['id'].split('/')
                 suffix = '-SWAP' if market == 'okex-swap' else ''
-                expected = {'BTC': symbols[:1], 'ETH': symbols[1:2], 'others': symbols[2:], 'market': symbols}
+                expected = {'BTC': symbols[:1], 'ETH': symbols[1:2], 'others': symbols[2:], 'market': symbols, 'all': symbols}
+                if market=='binance-futures' and channel=='bookTicker':
+                    expected['others'] = symbols[1:]
                 self.assertEqual(set(group['lookup']), {s + suffix for s in expected[bucket]})
                 self.assertEqual(index, '0')
             # 每個設定的 WS 來源恰好訂閱一次，所有 worker 都得到相同的佈局。
@@ -208,17 +210,16 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(feed_groups(cfg), groups)
 
     def test_other_group_capacity_and_new_products(self):
-        # 同時檢查設定容量及 Bybit 現貨上限，新增商品不能擠進 BTC 或 ETH。
+        # 同時檢查設定容量及 Bybit 現貨上限，新增商品仍受每組上限限制。
         cfg = group_config('bybit')
         settings = cfg['market_settings']['bybit-spot']
         settings.update(channels=['publicTrade'], symbols=['BTCUSDT', 'ETHUSDT', 'BTCXYZ'])
         settings['base_assets'] = {'BTCXYZ': 'BTC'}
         settings['symbols'] += [f'ALT{i:02}USDT' for i in range(21)]
-        for size, expected in [(100, [10, 10, 1]), (7, [7, 7, 7])]:
+        for size, expected in [(100, [10, 10, 4]), (7, [7, 7, 7, 3])]:
             cfg['redundancy']['group_size'] = size
             groups = [g for g in feed_groups(cfg) if g['id'].startswith('bybit-spot/')]
-            self.assertEqual([len(g['feeds']) for g in groups if '/others/' in g['id']], expected)
-            self.assertEqual(set(groups[0]['lookup']), {'BTCUSDT', 'BTCXYZ'})
+            self.assertEqual([len(g['feeds']) for g in groups if '/all/' in g['id']], expected)
             self.assertCountEqual([s for g in groups for s in g['lookup']], settings['symbols'])
 
     def test_ack_and_control_by_exchange(self):
@@ -246,6 +247,7 @@ class AdapterTests(unittest.TestCase):
         module = importlib.import_module('01_collector.runtime.worker')
         worker = module.Worker.__new__(module.Worker)
         worker.generation, worker.spool, worker.event = 'test', Mock(), Mock()
+        worker.first_market_us = None
         groups = [g for g in feed_groups(group_config('okx')) if g['feeds'][0]['channel'] == 'liquidation-orders']
         self.assertEqual(len(groups), 1)
         group = groups[0]

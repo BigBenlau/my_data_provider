@@ -35,7 +35,7 @@ def drain(args):
         groups += result.get('groups',0)
         segments += result.get('segments',0)
         cleaned += result.get('cleaned',0)
-        if max(result.get('groups',0),result.get('segments',0)) < 64:
+        if not result.get('more_ready') and max(result.get('groups',0),result.get('segments',0)) < 64:
             break
     if args.finalize:
         result = merge_once(args.input,args.buffer_seconds,finalize=True)

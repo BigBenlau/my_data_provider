@@ -1,5 +1,26 @@
 # Tardis 原碼核對紀錄
 
+## 2026-12-08 Coinbase 多來源簿與重播期間的歸檔身分
+
+對照 [GitHub 0f1521cca50f84f18523b27b143d7a9db41fb315](https://github.com/tardis-dev/tardis-node/commit/0f1521cca50f84f18523b27b143d7a9db41fb315)。報告的 `reviewed_upstream_commit` 標示此次檢視，`commit` 與 `sources` 仍指向本地保存的映射基準。未改動第三方檔案。
+
+[Coinbase](../mappers/coinbase.py) 與 [PendingBooks](../books/pending.py) 共用來源簿。每商品最近六份在記憶體，其他來源寫入此次重播的暫存表。保留十進位價量、最後有效時間、ready 和原文 seq。快照重建，零量刪檔，一檔價量變更才輸出。缺段、切換 run 或重置時同步失效。[重播](../normalization.py) 固定實體目錄與 run_id。CSV 的 local_timestamp 仍是原文接收時間，跨來源維持原先時間及同時刻的選擇。
+
+有意保留既有差異。新版上游 Coinbase 會以有效快照初始化時間，非正的增量時間可回退到前值或本機時間。本地仍以各 session 的有效增量時間回退，無前值時略過，缺少或負數快照時間使用本機時間。Binance trade 用 T，一檔用 E 或接收時間，沒有引入新版 asQuoteSideOrUndefined 的空邊轉換。其餘市場的欄位、快照銜接、ticker 變動觸發及缺值政策維持原狀。上游共用價位樹與本地十進位價位堆實作不同。
+
+| 原檔 | SHA-256 |
+|---|---|
+| [mappers/binance.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/mappers/binance.ts) | `f48ac6607ab8853170fdea06281d78da97e5705d37002289d88fd1dbd0a4e390` |
+| [mappers/coinbase.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/mappers/coinbase.ts) | `ef1ba10e17db3c1b10d8cfa14d27276349df0a44cefa8e88813f9dad2523f679` |
+| [mappers/mapper.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [computable/booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/computable/booksnapshot.ts) | `26d66e07d0e0e8340956df38e41bc57323c578a2479fa040a344f7af0d9baf02` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/orderbook.ts) | `6b3cf366991605e84d0007d649bb891e38db6e021132325a32d922a34ed70069` |
+| [handy.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/handy.ts) | `0fe435bac00b1e86d902643f26049945573ad3b566eb5e4574967c142e6c5474` |
+| [priceleveltree.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/priceleveltree.ts) | `3b1da947f1b7b24f621c4e1a7fed50f5d3cdb8596c643b936288992d598dd99c` |
+| [mappers/bybit.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/mappers/bybit.ts) | `8d509c8a3a5175db9284ab13f58c2bc868d81f5bc78a6fb1bfb808d942a27016` |
+| [mappers/okex.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/mappers/okex.ts) | `e43289c5dcc10bb89908df1b7017a43093a954f4f9f2e84a2209070ba884a5fe` |
+| [mappers/upbit.ts](https://github.com/tardis-dev/tardis-node/blob/0f1521cca50f84f18523b27b143d7a9db41fb315/src/mappers/upbit.ts) | `42e41efa1a6a426d0974c5205d669d1b6a3f52f0f693e9bc89dc62424c2212ac` |
+
 ## 2026-12-07 固定歸檔入口與跨批重播
 
 重新核對 GitHub commit `4e98c599026c2b40c36dbee9679fe03d830dddef` 的九份原碼，內容與本地檔逐位元組相同。Binance 成交使用 T、t、m 及 p/q，接收時間另列。一檔以 E 為事件時間，缺 E 時回退至接收時間。歸檔去重只在 Binance trade 比較時排除 data.E。五家沿用各自快照、增量接合、最佳價量觸發與 ticker 合併規則。固定入口先凍結已驗證的正式序號，跨採集批次不額外重設 mapper。接收日期分檔與 CSV 事件日期獨立。[輸入驗證](../replay_input.py) · [原文引用](../../common/legacy_archive.py) · [報告及映射](../normalization.py) · [Binance](../mappers/binance.py)

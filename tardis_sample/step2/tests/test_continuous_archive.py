@@ -364,12 +364,13 @@ class ContinuousTests(unittest.TestCase):
         # 清算不等真實爆倉，訂閱及心跳缺一不可，逾時則只撤掉候選。
         cfg = old.config()
         groups = old.feed_groups(cfg)
-        worker = SimpleNamespace(config=cfg,groups=groups,worker_id='A',event=Mock())
+        worker = SimpleNamespace(config=cfg,groups=groups,worker_id='A',event=Mock(),spool=SimpleNamespace(written=1),options=cfg['redundancy'])
         group = next(g for g in groups if g['feeds'][0]['channel']=='forceOrder')
         line = GroupLines(worker,group)
         state = {f'{f["exchange"]}/{f["symbol"]}/{f["channel"]}':
-                 dict(connected=True,subscribed=True) for f in group['feeds']}
-        line.active,line.candidate,line.scheduled_until = 'old',(state,'new'),1100
+                 dict(connected=True,subscribed=True,session='new') for f in group['feeds']}
+        line.opened,line.reason = 980,'expiry'
+        line.active,line.candidate,line.scheduled_until = (state,'old'),(state,'new'),1100
         self.assertFalse(line.ready(1000))
         for v in state.values():
             v['last_control_us'] = 999_000_000
@@ -377,7 +378,7 @@ class ContinuousTests(unittest.TestCase):
         line.close = AsyncMock()
         asyncio.run(line.refresh(1101))
         line.close.assert_awaited_once_with((state,'new'))
-        self.assertEqual(line.active,'old')
+        self.assertEqual(line.active,(state,'old'))
         self.assertIsNone(line.candidate)
 
     def test_refresh_stagger_and_durable_promotion(self):
@@ -391,18 +392,23 @@ class ContinuousTests(unittest.TestCase):
             for group in groups:
                 line = GroupLines(worker,group)
                 t = line.next_refresh(1000)
-                self.assertAlmostEqual(line.next_refresh(t+1)-t,600)
+                self.assertGreaterEqual(t-1000,23*3600+40*60)
+                self.assertLessEqual(t-1000,23*3600+50*60)
                 offsets.add(round(t,4))
         self.assertEqual(len(offsets),2*len(groups))
         group = next(g for g in groups if g['feeds'][0]['channel']=='trade')
         line = GroupLines(worker,group)
+        worker.options = cfg['redundancy']
+        worker.schedule = SimpleNamespace(call=AsyncMock(return_value=True))
         state = {f'{f["exchange"]}/{f["symbol"]}/{f["channel"]}':
-                 dict(first_delivery=2,last_data_us=1000000000,connected=True,subscribed=True) for f in group['feeds']}
-        line.active,line.candidate,line.scheduled_until = 'old',(state,'new'),1100
+                 dict(first_delivery=2,last_data_us=1000000000,connected=True,subscribed=True,session='new',
+                      probe=[[990+i,str(i),2,True] for i in range(3)]) for f in group['feeds']}
+        line.opened,line.reason = 980,'expiry'
+        line.active,line.candidate,line.scheduled_until = (state,'old'),(state,'new'),1100
         line.close = AsyncMock()
         asyncio.run(line.refresh(1000))
         line.close.assert_not_called()
         worker.spool.written = 2
         asyncio.run(line.refresh(1001))
-        line.close.assert_awaited_once_with('old')
+        line.close.assert_awaited_once_with((state,'old'))
         self.assertEqual(line.active,(state,'new'))

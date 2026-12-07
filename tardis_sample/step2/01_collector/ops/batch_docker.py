@@ -47,7 +47,9 @@ def running_roles(root, family, inventory, project=None):
     roles = seats(root,family,inventory,project)
     release = read_deployment(root/'release.json')
     if release.get('merged'):
-        other = seats(Path(release['merged']),family,inventory,release['merger_project'])
+        owner = release.get('merger_projects',{}).get(family,release['merger_project'])
+        physical = (root/family).resolve().parents[1] if (root/family).is_symlink() else Path(release['merged'])/family
+        other = seats(physical.parent,family,inventory,owner)
         if other.keys()-{'merge'} or 'merge' in roles:
             raise ValueError(f'{family}: unexpected collector layout')
         roles.update(other)

@@ -228,6 +228,7 @@ CREATE TABLE IF NOT EXISTS snapshot_requests(gap INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS variants(seq INTEGER PRIMARY KEY,digest TEXT,category TEXT);
 CREATE TABLE IF NOT EXISTS segments(name TEXT PRIMARY KEY,first_seq INTEGER,last_seq INTEGER,compressed INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS segment_cursor ON segments(last_seq);
+CREATE TABLE IF NOT EXISTS coverage_changes(worker,feed,received,details,PRIMARY KEY(worker,feed,received));
 CREATE TABLE IF NOT EXISTS transport_log(id INTEGER PRIMARY KEY,worker TEXT,feed TEXT,event TEXT,details TEXT,received INTEGER);
 CREATE TABLE IF NOT EXISTS sealed_at(name TEXT PRIMARY KEY,closed REAL NOT NULL);
 CREATE TRIGGER IF NOT EXISTS segment_clock AFTER INSERT ON segments BEGIN
@@ -371,6 +372,9 @@ class MergeStore:
         disk_guard(self.root, self.options['min_free_gib'])
         cursors = {worker: self.cursor(worker) for worker in {item[0] for item in batch}}
         self.duplicate_floor = {}
+        self.counters.clear()
+        if self.continuous:
+            self.archive.counts = {}
         try:
             with self.db:
                 # 固定這一批的讀寫交易，一併提交原生身分、輸入游標及輸出。
@@ -385,6 +389,10 @@ class MergeStore:
                     self.input_seq = seq
                     self.consume(worker, record)
                     cursors[worker] = seq
+                if self.continuous:
+                    self.archive.commit_counts()
+                self.db.executemany('INSERT INTO totals VALUES(?,?) ON CONFLICT(name) DO UPDATE SET '
+                                    'value=value+excluded.value',self.counters.items())
                 for worker, cursor in cursors.items():
                     self.db.execute('INSERT OR REPLACE INTO inputs VALUES(?,?)', (worker,cursor))
                     if worker in self.duplicate_floor:
@@ -407,6 +415,10 @@ class MergeStore:
         # 連線事件只進狀態日誌；正式輸出只包含原生行情及 REST 回應。
         # 對行情交由 adapter 拆出可識別事件，再由合併器決定哪些記錄要提交。
         if record.get('kind') == 'event':
+            if record.get('event')=='coverage_changed':
+                self.db.execute('INSERT OR IGNORE INTO coverage_changes VALUES(?,?,?,?)',
+                                (worker,key(record),record['local_timestamp'],stable_json(record['details'])))
+                return
             if record.get('event') in ('disconnected','connect_attempt','ws_rate_limited'):
                 self.db.execute('INSERT INTO transport_log(worker,feed,event,details,received) VALUES(?,?,?,?,?)',
                                 (worker,key(record),record['event'],stable_json(record.get('details',{})),record['local_timestamp']))
@@ -452,7 +464,7 @@ class MergeStore:
             self.duplicate_floor[worker] = min(existing,self.duplicate_floor.get(worker,existing))
         if existing is None:
             if not event['strong']:
-                self.db.execute("INSERT INTO totals VALUES('identity_unverified',1) ON CONFLICT(name) DO UPDATE SET value=value+1")
+                self.counters['identity_unverified'] = self.counters.get('identity_unverified',0)+1
             # 合併來源跨 worker session 持續觀察，兩路同時重連也不能隱藏缺口。
             if event['marker']:
                 merged = dict(event, record=dict(record, session='merged'))
@@ -477,6 +489,8 @@ class MergeStore:
                                 (existing, feed, m['u'], m['previous'], m['first'], m['reset']))
         if self.continuous:
             self.archive.record(worker,feed_id,existing,self.input_seq,duplicate)
+            if record.get('archive_warmup'):
+                self.archive.snapshot(record,existing)
             if not duplicate and not conflict and event.get('trade_clock'):
                 tid,stamp = event['trade_clock']
                 if record['local_timestamp'] - stamp > WINDOW_US:
@@ -521,6 +535,8 @@ class MergeStore:
     def stage(self, record, conflict=False):
         # 對外 session 是邏輯市場／商品，不隨 A/B 換代；原生內容與收訊時間不變。
         self.sequence += 1; sequence = self.sequence
+        if sequence==1 and self.continuous:
+            self.db.execute("INSERT OR IGNORE INTO totals VALUES('first_received_us',?)",(record['local_timestamp'],))
         clean = {k: v for k, v in record.items() if k not in ('worker_id', 'boot_id', 'seq')}
         clean.update(seq=sequence, session=f'merged:{record["exchange"]}:{record["symbol"]}',
                      merged=True, merge_schema_version=3, source_session=record.get('session'))

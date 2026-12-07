@@ -128,8 +128,15 @@ def prepare(store, manifest, marks):
             if row[1]!=last+1:
                 raise ValueError(f'{old}: missing predecessor data after {last}')
             last,boundary = import_segment(store,info,row,boundary)
+    store.legacy_backlog = last>0 and bool(source_more(old,info,last))
     done = m['status']=='stopped' and last==m.get('raw_records')
     marks['legacy'] = dict(run_id=info['run_id'],worker='legacy',last=last,boundary=boundary,stopped=done,retiring=done)
+
+
+def source_more(old, info, last):
+    # 只讀取下一份已驗證收據，避免等待新段時反覆解壓整批歷史。
+    with read_catalog(archive_db(old),info['run_id']) as source:
+        return source.execute('SELECT 1 FROM sources WHERE cleaned=1 AND last>? LIMIT 1',(last,)).fetchone()
 
 
 def legacy_stream(store, mark, batch):

@@ -16,6 +16,7 @@ from .redundancy import feed_groups, identity, source_inventory
 from .replicas.replica_protocol import subscription, classify_group, atoms
 from .network.rest_schedule import Schedule
 from .network.ws_rotation import GroupLines
+from .heartbeat import Pulse
 from .network.capture_probe import sample
 
 
@@ -32,9 +33,13 @@ class Worker:
         from .state import read
         manifest = read(self.root/'manifest.json')
         self.owner = f"{manifest.get('run_id','')}/{worker_id}"
-        self.schedule = Schedule(schedule_path(self.root), config)
+        self.schedule = Schedule(schedule_path(self.root), config, manifest.get('archive_id'))
         self.groups = feed_groups(config); self.draining = False
         self.route_cooldowns = {}
+        self.loop_lag_ms = self.max_loop_lag_ms = 0
+        self.uncovered = set()
+        self.probe_group = None
+        self.first_market_us = self.first_market_delivery = None
         self.lines = {g['id']: GroupLines(self,g) for g in self.groups}
         self.stats = {name: dict(connected=False, subscribed=False, received=0, session='', last_data_us=None)
                       for name in source_inventory(config)}
@@ -54,29 +59,38 @@ class Worker:
         while not self.stop.is_set():
             excluded = [url for (name,url),until in self.route_cooldowns.items() if name == group['id'] and until > time.monotonic()]
             endpoint = await self.schedule.call('endpoint', group, excluded)
-            if not endpoint or not await self.schedule.call('connection', group['feeds'][0]['exchange']):
-                spacing = adapter(group['feeds'][0]['exchange']).connection_spacing
-                await asyncio.sleep(spacing*random.uniform(.8,1.5) if spacing else 1)
+            if not endpoint:
+                await asyncio.sleep(random.uniform(1,2))
                 continue
+            line = self.lines[group['id']]
+            priority = line.priority(group,failures)
+            delay = await self.schedule.call('connection_delay',group['feeds'][0]['exchange'],priority)
+            if delay:
+                await line.wait_quota(delay+random.uniform(.005,.12),group,priority,failures)
+                continue
+            if group.get('attempted'):
+                line.metrics['reconnects'] += 1
+            group['attempted'] = True
+            line.metrics['attempts'] += 1
             session = uuid.uuid4().hex; received = 0
             self.event(group['feeds'][0], 'connect_attempt', endpoint=endpoint, group=group['id'], session=session)
             for feed in group['feeds']:
                 group.get('stats', self.stats)[key(feed)].update(connected=False, subscribed=False, session=session, last_data_us=None, first_data_us=None,
                                              session_started_us=time.time_ns() // 1000, received=0, last_delivery=0,
-                                             first_delivery=0, last_control_us=0, probe=[])
-            repaired = False; error = None
+                                             first_delivery=0, disk_confirmed_us=0, last_control_us=0, durable=0, durable_us=0, last_activity_us=0, probe=[], probe_u=None, probe_snapshot=0, chain_ok=True)
+            error = None
             try:
                 async with self.ws_http.ws_connect(endpoint, params=adapter(group['feeds'][0]['exchange']).query(group['feeds'][0]),
                         autoping=False, heartbeat=None, proxy=self.proxy, max_msg_size=8 * 1024**2) as ws:
                     received = await self.receive(ws, group, endpoint, session)
-            except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as exc:
-                repaired = str(exc) == 'peer_ahead_repair'
+            except (aiohttp.ClientError, OSError, TimeoutError, ValueError, ConnectionError) as exc:
+                line.metrics['disconnects'] += 1
                 error = exc
                 self.event(group['feeds'][0], 'disconnected', group=group['id'], session=session, endpoint=endpoint, reason=reason(exc))
             finally:
                 for feed in group['feeds']: group.get('stats', self.stats)[key(feed)]['connected'] = False
             valid = any(group.get('stats', self.stats)[key(f)]['last_data_us'] for f in group['feeds'])
-            if not valid and not repaired: await self.route_failed(group, endpoint, error, failures)
+            if not valid: await self.route_failed(group, endpoint, error, failures)
             failures = 0 if valid else failures + 1
             await asyncio.sleep(random.uniform(.5, min(30, 2 ** min(failures + 1, 5))))
 
@@ -93,39 +107,10 @@ class Worker:
         self.route_cooldowns[(group['id'],endpoint)] = time.monotonic() + min(30,2 ** min(failures+1,5))
 
     async def receive(self, ws, group, endpoint, session):
-        # 主動 ping 不受行情流量影響；資料與雙向連線健康分開判斷。
-        # 在同一個接收迴圈處理行情、協議控制及逾時，維護每個 feed 的連線狀態。
-        for feed in group['feeds']: group.get('stats', self.stats)[key(feed)]['connected'] = True
+        # 傳送一次多商品訂閱，之後只保留一個讀取者及一個期限計時器。
         await ws.send_json(subscription(group))
-        started = last_ping = last_app = time.monotonic(); pong_deadline = None
-        feed = group['feeds'][0]
-        cls = adapter(feed['exchange'])
-        receive = asyncio.create_task(ws.receive()); count = 0
-        try:
-            while not self.stop.is_set():
-                now = time.monotonic()
-                if not count and now - started > 20 and feed['channel'] in cls.probe_channels:
-                    raise TimeoutError('route_probe_no_matching_data')
-                if pong_deadline and now > pong_deadline: raise TimeoutError('ping_timeout')
-                if now - last_ping >= 20:
-                    await ws.ping(); last_ping = now; pong_deadline = now + 10
-                heartbeat = cls.application_heartbeat
-                if heartbeat and now - last_app >= 20:
-                    await ws.send_str(heartbeat); last_app = now
-                done, _ = await asyncio.wait([receive], timeout=.5)
-                if not done:
-                    self.check_subscription(group, started); continue
-                msg = receive.result(); receive = asyncio.create_task(ws.receive())
-                if msg.type == aiohttp.WSMsgType.PING: await ws.pong(msg.data); self.control(group); continue
-                if msg.type == aiohttp.WSMsgType.PONG: pong_deadline = None; self.control(group); continue
-                if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
-                    raise ConnectionError(f'websocket_closed code={ws.close_code} error={ws.exception()}')
-                previous = count; count += self.message(msg, group, endpoint, session)
-                if not previous and count: await self.schedule.call('route_result', group, endpoint, True)
-                self.check_subscription(group, started)
-            return count
-        finally:
-            receive.cancel(); await asyncio.gather(receive, return_exceptions=True)
+        self.lines[group['id']].connected(group)
+        return await Pulse(self,group,session).run(ws,endpoint)
 
     def control(self, group):
         # 控制封包只更新傳輸健康，不增加行情筆數或交接共同事件數。
@@ -147,18 +132,21 @@ class Worker:
         received = time.time_ns() // 1000
         if msg.data in adapter(group['feeds'][0]['exchange']).text_heartbeat_replies:
             self.control(group)
+            if 'pulse' in group:
+                group['pulse'].pong()
             return 0
         feed = group['feeds'][0]
         cls = adapter(feed['exchange'])
         if feed['channel'] in cls.market_wide_channels:
-            return sum(self.route_message(raw, group, endpoint, session, received, initial)
-                       for raw, initial in cls.market_frames(msg.data, group['lookup'], group, session))
+            return sum(self.route_message(raw,group,endpoint,session,received,initial,obj)
+                       for raw,initial,obj in cls.market_frames(msg.data,group['lookup'],group,session))
         return self.route_message(msg.data, group, endpoint, session, received)
 
-    def route_message(self, raw, group, endpoint, session, received, initial=False):
+    def route_message(self, raw, group, endpoint, session, received, initial=False, obj=None):
         # 將已路由的商品原文交給 spool，同一原始封包沿用同一接收時間。
         binary = isinstance(raw, bytes)
-        obj = decode_frame(raw)
+        if obj is None:
+            obj = decode_frame(raw)
         kind, matching = classify_group(group, obj)
         if kind == 'error': raise ValueError(str(obj))
         if kind == 'ack':
@@ -172,6 +160,9 @@ class Worker:
         record = dict(feed, kind='ws', session=session, local_timestamp=received, endpoint=endpoint,
                       worker_generation=self.generation, encoding='base64' if binary else 'utf8',
                       raw=base64.b64encode(raw).decode() if binary else raw)
+        if feed['channel'] in adapter(feed['exchange']).optional_channels:
+            for member in group['feeds']:
+                group.get('stats',self.stats)[key(member)]['last_activity_us'] = received
         if initial:
             record['initial_channel_message'] = True
         record.pop('urls', None)
@@ -179,9 +170,11 @@ class Worker:
         delivery = self.spool.emit(record)
         state = group.get('stats', self.stats)[key(feed)]
         state['last_delivery'] = delivery
-        if getattr(self,'probe_group',None) and group['id']==self.probe_group:
+        if group.get('pulse') and (group['id']==self.probe_group or group['pulse'].line.candidate):
             sample(feed,obj,state,received,delivery)
         if state['last_data_us'] is None:
+            if self.first_market_us is None:
+                self.first_market_us,self.first_market_delivery = received,delivery
             state['first_delivery'] = delivery
             state['first_data_us'] = received
             self.event(feed, 'first_message', session=session, endpoint=endpoint)
@@ -195,6 +188,8 @@ class Worker:
         # 只有 adapter 認得的控制欄位才更新對應來源的健康狀態。
         if not isinstance(obj, dict):
             return
+        if 'pulse' in group and (obj.get('op')=='pong' or obj.get('ret_msg')=='pong'):
+            group['pulse'].pong()
         for feed in group['feeds']:
             fields = adapter(feed['exchange']).control_fields(feed, obj)
             if fields is not None:
@@ -248,6 +243,8 @@ class Worker:
                               time_unit=policy.time_unit, generated=True, session='rest', request_id=job['request_id'],
                               generation=started, worker_generation=self.generation, endpoint=endpoint,
                               request_started_us=started, local_timestamp=received)
+                if job.get('warmup'):
+                    record['archive_warmup'] = True
                 atoms(record); sequence = self.spool.emit(record)
                 # 租約完成前確保原文已進持久緩衝，避免下輪排程掩蓋未落盤回應。
                 while self.spool.written < sequence:
@@ -263,8 +260,10 @@ class Worker:
         # 每個來源保留自己的收訊時間；REST 的健康由獨立探針讀取共用排程取得。
         # 回報程序起點、各線 session、已寫與已確認序號，獨立探針據此比較兩次心跳的進度。
         if self.spool.error: raise self.spool.error
-        return dict(worker=self.worker_id, pid=os.getpid(), started=self.started, updated=time.time(), identity=self.identity,
-                    draining=self.draining, feeds=self.stats, lines={g:v.status() for g,v in self.lines.items() if v.token or v.completed}, enqueued=self.spool.seq, written=self.spool.written,
+        return dict(first_market_us=self.first_market_us,first_market_delivery=self.first_market_delivery,
+                    loop_lag_ms=self.loop_lag_ms,max_loop_lag_ms=self.max_loop_lag_ms,
+                    queue_peak=self.spool.high_water,worker=self.worker_id, pid=os.getpid(), started=self.started, updated=time.time(), identity=self.identity,
+                    draining=self.draining, feeds=self.stats, lines={g:v.status() for g,v in self.lines.items() }, enqueued=self.spool.seq, written=self.spool.written,
                     ack=self.spool.ack, pending_bytes=self.spool.bytes, memory_bytes=self.spool.queued_bytes,
                     spool_capacity_waits=self.spool.capacity_waits, written_bytes=self.spool.written_bytes, pending_records=self.spool.written-self.spool.ack,
                     oldest_pending_s=max(0, time.time() - self.spool.oldest_us / 1e6) if self.spool.oldest_us else 0)
@@ -273,8 +272,12 @@ class Worker:
         # 定期檢查背景 spool 寫入錯誤，觸發席位正常收尾。
         # 看到本 worker 的 .drain 檔就設定停止事件，讓收訊任務走正常收尾。
         while not self.stop.is_set():
-            self.status()
+            if self.spool.error:
+                raise self.spool.error
+            start = time.monotonic()
             await asyncio.sleep(1)
+            self.loop_lag_ms = round(max(0,time.monotonic()-start-1)*1000,2)
+            self.max_loop_lag_ms = max(self.max_loop_lag_ms,self.loop_lag_ms)
 
     async def execute(self):
         # WS 與 REST 分開連線池，避免長連線佔滿 REST 的連線名額。
@@ -301,9 +304,10 @@ class Worker:
         finally:
             # 取消行情任務並等它們離開後，sender 仍有機會補交最後已落盤的批次。
             self.draining = True; self.stop.set()
-            for task in [watcher, stop, *captures]: task.cancel()
-            await asyncio.gather(watcher, stop, *captures, return_exceptions=True)
+            # 控制程序也會交付狀態事件。確認所有生產者都已退出才固定最後一個序號。
+            producers = [watcher,stop,control,*captures]
+            for task in producers:
+                task.cancel()
+            await asyncio.gather(*producers,return_exceptions=True)
             self.capture_end_us_exclusive = time.time_ns()//1000 + 1
-            try: await self.finish(sender)
-            finally:
-                control.cancel(); await asyncio.gather(control, return_exceptions=True)
+            await self.finish(sender)

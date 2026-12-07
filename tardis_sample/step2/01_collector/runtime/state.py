@@ -34,7 +34,7 @@ def publish(path, value):
     sync_directory(path.parent)
 
 
-DEPLOYMENT_PATHS = ('path','old','new','merged','previous')
+DEPLOYMENT_PATHS = ('path','old','new','merged','previous','target')
 
 
 def read_deployment(path):

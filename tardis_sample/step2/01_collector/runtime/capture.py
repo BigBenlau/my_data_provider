@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import signal
+import sqlite3
 import time
 
 from common import LOG
@@ -32,6 +33,10 @@ class Capture(Worker):
 
     async def control_sender(self):
         # 將行情及真實持久寫入進度交給獨立檢查器；收數無需等它回覆。
+        from ..ops.ws_health import worker_state,feed_snapshot
+        from ..ops.status import observe
+        previous = await asyncio.to_thread(worker_state,self.root,self.worker_id)
+        peer = 'A' if self.worker_id=='B' else 'B'
         while True:
             try:
                 decision = await asyncio.to_thread(read,self.root/'_state'/'ws-health.json')
@@ -40,7 +45,27 @@ class Capture(Worker):
             except (ValueError,AttributeError,OSError):
                 apply_order(self,{})
                 LOG.exception('event=ws_health_decision_unreadable worker=%s',self.worker_id)
+            for line in self.lines.values():
+                for current in (line.active,line.candidate):
+                    if current:
+                        latest = max((v.get('last_data_us') or 0 for v in current[0].values()),default=0)
+                        for raw in current[0].values():
+                            raw['last_activity_us'] = max(latest,raw.get('last_activity_us',0))
+            for name,value in self.stats.items():
+                old = previous.get('feeds',{}).get(name,{})
+                receipt = feed_snapshot(value,old,self.spool.written)
+                if receipt['durable'] and receipt['durable']!=value.get('durable'):
+                    value['disk_confirmed_us'] = time.time_ns()//1000
+                value.update(durable=receipt['durable'],durable_us=receipt['durable_us'],
+                             seq=receipt['seq'],data_us=receipt['data_us'])
             status = deepcopy(self.status())
+            other = await asyncio.to_thread(worker_state,self.root,peer)
+            try:
+                status.update(await self.schedule.call('telemetry'))
+            except sqlite3.Error as exc:
+                status['telemetry_error'] = str(exc)
+            observe(self,status,other,previous)
+            previous = status
             try:
                 await asyncio.to_thread(publish,self.folder/'health.json',status)
             except OSError:

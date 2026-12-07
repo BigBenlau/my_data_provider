@@ -13,10 +13,20 @@ def sample(feed, obj, state, received, delivery):
         cls.validate_event(data,feed['channel'],feed['symbol'])
         values = data.get(cls.batch_field) if cls.batch_field else None
         item = values[0] if isinstance(values,list) else values if cls.unwrap_single and isinstance(values,dict) else data
-        ident, strong, _, _ = cls.replica_identity(feed['channel'],item,obj)
+        ident, strong, marker, snapshot = cls.replica_identity(feed['channel'],item,obj)
         token = hashlib.blake2b(json.dumps(ident,separators=(',',':')).encode(),digest_size=12).hexdigest()
     except (ValueError,KeyError,IndexError,TypeError,AttributeError):
         return
+    if snapshot:
+        state['probe_snapshot'] = delivery
+    if marker is not None:
+        previous = state.get('probe_u')
+        if snapshot or marker.get('reset'):
+            state['chain_ok'] = True
+        elif previous is not None and marker['u'] != previous:
+            valid = marker['previous']==previous if marker['previous'] is not None else (marker['first'] or 0)<=previous+1
+            state['chain_ok'] = state.get('chain_ok',True) and valid
+        state['probe_u'] = marker['u']
     samples = state.setdefault('probe',[])
     bucket = received//1_000_000
     entry = [bucket,token,delivery,strong]

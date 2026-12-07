@@ -86,7 +86,7 @@ class CaptureHealthTests(unittest.TestCase):
             for who in health.SLOTS:
                 self.state(who,now,5,700)
             issues = self.tick(now)
-            self.assertTrue(any('stale' in msg for msg in issues))
+            self.assertEqual(issues,[])
         self.assertFalse(self.decision().get('trial'))
         self.config['market_settings']['binance-futures']['channels'] = ['forceOrder']
         self.name = 'binance-futures/BTCUSDT/forceOrder'

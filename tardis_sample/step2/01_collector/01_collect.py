@@ -34,6 +34,9 @@ def command_parser():
     rotate = commands.add_parser('rotate', help='檢查是否到期，推進批次交接及工作庫回收')
     rotate.add_argument('--from', dest='previous', type=Path, help='立即交接指定的既有五家固定 A/B 批次')
     rotate.add_argument('--retry-empty', action='store_true', help='修正版首次交接時隔離未落盤的失敗候選，須指定 --from')
+    rotate.add_argument('--upgrade-overlap',action='store_true',help='從正在交接的兩批升級')
+    rotate.add_argument('--fresh-archive',choices=['binance'],help='舊 Binance 全部保留，獨立起算新歸檔')
+    rotate.add_argument('--dry-run',action='store_true',help='只預檢交接中升級，不建置或變更部署')
     rotate.add_argument('--hours', type=int, default=24, help='每批採集的小時數，預設 24')
     reclaim = commands.add_parser('reclaim', help='驗證已結案交易所的歸檔，回收該批工作庫')
     reclaim.add_argument('--input', required=True, type=Path)
@@ -44,6 +47,10 @@ def command_parser():
     worker.add_argument('--slot', required=True, choices=['A','B'])
     worker.add_argument('--output', required=True, type=Path)
     worker.add_argument('--config', type=Path)
+    inspect = commands.add_parser('status',help='唯讀查詢目前 A/B、配額、Docker 及正式歸檔')
+    inspect.add_argument('--exchange',choices=sorted(FAMILIES))
+    inspect.add_argument('--watch',type=int,metavar='SECONDS')
+    inspect.add_argument('--json',action='store_true')
     add_merge(commands)
     return parser
 
@@ -64,10 +71,20 @@ def main(argv=None):
         return asyncio.run(capture(args))
     from .deploy.launch import prepare, start_stack
     try:
+        if args.command=='status':
+            from .ops.status import status
+            return status(args)
         if args.command in ('rotate','reclaim'):
             if args.command=='rotate':
                 from .deploy.rotate import rotate
-                result = rotate(args.previous,args.hours,args.retry_empty)
+                if args.upgrade_overlap or args.fresh_archive or args.dry_run:
+                    if not (args.upgrade_overlap and args.fresh_archive) or args.previous or args.retry_empty:
+                        parser.error('use --upgrade-overlap --fresh-archive binance [--dry-run] without --from or --retry-empty')
+                    from .deploy.upgrade import upgrade
+                    from .runtime.redundancy import COLLECTOR_ROOT
+                    result = upgrade(COLLECTOR_ROOT/'output/raw',args.dry_run)
+                else:
+                    result = rotate(args.previous,args.hours,args.retry_empty)
             else:
                 from .storage.archive.reclaim import reclaim
                 result = reclaim(args.input)

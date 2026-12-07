@@ -25,6 +25,17 @@ def silence(config, feed):
     return limit or config.get('ws_quiet_seconds',120)
 
 
+def activity(value):
+    # 稀疏來源可依實際控制回覆或同市場級訂閱的合法推播證明存活。
+    return max(value.get('last_control_us') or 0,value.get('last_activity_us') or 0)/1e6
+
+
+def periodic(feed):
+    # 這些來源有更新節奏或深度鏈，兩席停滯須確認，不以安靜成交解釋。
+    return feed['channel'] in ('depth@0ms','depth@100ms','bookTicker','books','bbo-tbt',
+                               'orderbook.1','orderbook.50','markPrice@1s','level2_batch','orderbook')
+
+
 def feed_snapshot(value, old, written):
     # 最近一筆在佇列中時，仍可用同一 session 的上一筆確認落盤及收訊時間。
     session = value.get('session')
@@ -34,7 +45,7 @@ def feed_snapshot(value, old, written):
     durable = previous.get('durable', 0)
     durable_us = previous.get('durable_us', 0)
     first = value.get('first_delivery') or 0, value.get('first_data_us') or 0
-    for number, received in (first,(previous.get('seq', 0), previous.get('data_us', 0)), (seq, data_us)):
+    for number, received in (first,(value.get('durable',0),value.get('durable_us',0)),(previous.get('seq', 0), previous.get('data_us', 0)), (seq, data_us)):
         if 0 < number <= written and number >= durable:
             durable, durable_us = number, received
     advanced = bool(previous.get('seq') and durable > previous.get('durable', 0))
@@ -74,6 +85,15 @@ def reconnect_issue(raw, sample, old, now, limit):
     return 'waiting for durable market data after reconnect' if confirmed else 'disconnected or subscription unconfirmed'
 
 
+def joint_silence(feed, raw, peer, other, now, limit):
+    # 同商品兩席都保持訂閱且均無新成交才列為安靜，缺少任一證據仍列異常。
+    return (not periodic(feed) and raw.get('connected') and raw.get('subscribed') and
+            peer.get('connected') and peer.get('subscribed') and other['fresh'] and not other['stalled']
+            and all('last_activity_us' not in lane or now-max(activity(lane),(lane.get('session_started_us') or 0)/1e6)<=75
+                    for lane in (raw,peer))
+            and not recently_durable(other,key(feed),now,limit or 60))
+
+
 def diagnose(config, groups, states, samples, prev, now):
     # 心跳、磁碟、雙邊靜默與單邊落後分開呈報；控制訊息無法滿足收訊條件。
     issues = {who:[] for who in SLOTS}
@@ -95,9 +115,10 @@ def diagnose(config, groups, states, samples, prev, now):
                 baseline = prev.get(who,{})
                 old = baseline.get('feeds',{}).get(name,{}) if baseline.get('started') == own['started'] else {}
                 limit = silence(config,feed)
-                problem = reconnect_issue(raw, s, old, now, limit)
+                peer_raw = states[peer].get('feeds',{}).get(name,{})
+                quiet = joint_silence(feed,raw,peer_raw,other,now,limit)
+                problem = reconnect_issue(raw, s, old, now, None if quiet else limit)
                 if problem:
-                    peer_raw = states[peer].get('feeds',{}).get(name,{})
                     max_age = min(limit, RECONNECT_GRACE_SECONDS) if limit else RECONNECT_GRACE_SECONDS
                     covered = (peer_raw.get('connected') and peer_raw.get('subscribed')
                                and recently_durable(other, name, now, max_age))
@@ -115,8 +136,12 @@ def diagnose(config, groups, states, samples, prev, now):
                 if s['streak']>=2 and not own['stalled']:
                     issues[who].append(f'{who}/{name}: peer receiving durable events while this feed is stalled')
                     choices.append((who,group['id'],name,s['session']))
-                elif limit and age>limit:
+                elif limit and age>limit and not quiet:
                     issues[who].append(f'{who}/{name}: market data stale')
+                    if periodic(feed) and not own['stalled'] and not recently_durable(other,name,now,limit):
+                        choices.insert(0,(who,group['id'],name,s['session']))
+                elif limit is None and 'last_control_us' in raw and now-activity(raw)>60:
+                    issues[who].append(f'{who}/{name}: sparse control overdue')
     return issues,choices
 
 
@@ -126,34 +151,53 @@ def durable_samples(value, state, since):
             if second>=since and seq<=state.get('written',0)}
 
 
+def candidate_ready(feed, cand, other, written, peer_written, opts, now, since):
+    # 真實收訊與已落盤的原生身分分開核對，候選重連會重算驗證時間。
+    born = max(since,(cand.get('session_started_us') or 0)/1e6)
+    if (not cand.get('connected') or not cand.get('subscribed') or not cand.get('session') or
+            now-born<opts['verify_seconds'] or not cand.get('chain_ok',True)):
+        return False
+    if feed['channel'] in SPARSE:
+        return 0<=now-activity(cand)<=60
+    if feed['channel'] in ('level2_batch','books','orderbook.50','orderbook.1'):
+        if not 0<cand.get('probe_snapshot',0)<=written:
+            return False
+    recent = max(born,now-max(opts['verify_seconds'],2*opts['repair_grace_seconds']))
+    active = (other.get('connected') and other.get('subscribed') and
+              (other.get('last_data_us') or 0)>=recent*1e6)
+    if (cand.get('last_data_us') or 0)<recent*1e6:
+        # 安靜的商品也要有本會話真實行情落盤，單靠其他商品的 ACK 不可退舊線。
+        return (not active and not periodic(feed) and other.get('connected') and other.get('subscribed')
+                and 0<=now-activity(cand)<=75 and 0<cand.get('first_delivery',0)<=written
+                and (cand.get('first_data_us') or 0)>=born*1e6)
+    a = durable_samples(cand,dict(written=written),recent)
+    if not a:
+        return False
+    if not active:
+        # 兩路失效時不等不存在的交集，深度仍需本次連續或重設證據。
+        return len(a)>=opts['match_events'] and (not periodic(feed) or cand.get('chain_ok',False))
+    b = durable_samples(other,dict(written=peer_written),recent)
+    if any(a.values()) or any(b.values()):
+        return sum(bool(a[t] and b.get(t)) for t in a)>=opts['match_events']
+    return min(len(a),len(b))>=opts['match_events']
+
+
 def verified(trial, group, states, samples, opts, now):
-    # 群組每個訂閱都核對候選與另一席，強身分需重疊，弱身分需雙邊多筆真實行情。
+    # 只容許指定候選，對側失聯不能阻止恢復首條可用線。
     who = trial['worker']
     peer = 'B' if who=='A' else 'A'
     reply = states[who].get('lines',{}).get(group['id'],{})
-    if reply.get('token')!=trial['token'] or now-trial['since']<opts['verify_seconds']:
+    if reply.get('token')!=trial['token'] or not samples[who]['fresh'] or samples[who]['stalled']:
         return
     sessions = set()
     for feed in group['feeds']:
         name = key(feed)
         cand = reply['feeds'].get(name,{})
-        other = states[peer].get('feeds',{}).get(name,{})
-        if not all(v.get('connected') and v.get('subscribed') for v in (cand,other)):
+        other = states[peer].get('feeds',{}).get(name,{}) if samples[peer]['fresh'] and not samples[peer]['stalled'] else {}
+        if not candidate_ready(feed,cand,other,states[who]['written'],states[peer].get('written',0),opts,now,trial['since']):
             return
-        sessions.add(cand.get('session'))
-        recent = max(trial['since'],now-max(opts['verify_seconds'],2*opts['repair_grace_seconds']))
-        if any((v.get('last_data_us') or 0)<recent*1e6 for v in (cand,other)):
-            return
-        a = durable_samples(cand,states[who],recent)
-        b = durable_samples(other,states[peer],recent)
-        if not a or not b:
-            return
-        if any(a.values()) or any(b.values()):
-            if sum(a[t] and b.get(t,False) for t in a)<opts['match_events']:
-                return
-        elif min(len(a),len(b))<opts['match_events']:
-            return
-    if len(sessions)==1 and all(v['fresh'] and not v['stalled'] for v in samples.values()):
+        sessions.add(cand['session'])
+    if len(sessions)==1:
         return sessions.pop()
 
 
@@ -167,8 +211,10 @@ def update_trial(plan, groups, states, samples, choices, opts, now):
         reply = own.get('lines',{}).get(trial['group'],{})
         completed = reply.get('completed')==trial['token']
         expired = now>=trial['expires'] or raw.get('session')!=trial['old_session']
-        recovered = raw.get('last_data_us',0) and raw['last_data_us']>trial['since']*1e6
-        if completed or expired or recovered or not all(v['fresh'] and not v['stalled'] for v in samples.values()):
+        evidence = samples[who]['feeds'].get(trial['feed'],{})
+        recovered = (raw.get('connected') and raw.get('subscribed') and
+                     evidence.get('durable_us',0)>trial['since']*1e6)
+        if completed or expired or recovered or not samples[who]['fresh'] or samples[who]['stalled']:
             plan.update(trial=None,cooldown_until=now+opts['repair_cooldown_seconds'],
                         last_result='promoted' if completed else 'cancelled',last_worker=who)
         elif trial['action']=='open':
@@ -202,7 +248,7 @@ def restart_own(slot, state):
     return True
 
 
-def covers_slot(groups, config, state, sample, now):
+def covers_slot(groups, config, state, sample, now, *, handover=False):
     # 整席重啟前核對每條 WS 訂閱。稀疏清算可以安靜，常態來源則須有近期持久行情。
     if (not sample['fresh'] or sample['stalled'] or state.get('draining') or state.get('started') != sample['started']
             or now - state.get('updated',0) > config['redundancy']['worker_timeout']):
@@ -218,10 +264,13 @@ def covers_slot(groups, config, state, sample, now):
                     or measured.get('durable',0) > state.get('written',0)):
                 return False
             limit = silence(config, feed)
-            if limit is None and 'last_control_us' in raw and now-(raw.get('last_control_us') or 0)/1e6>60:
+            if limit is None and 'last_control_us' in raw and now-activity(raw)>60:
                 return False
             if limit and not recently_durable(sample, name, now, limit):
-                return False
+                quiet = state.get('coverage',{}).get(name,{}).get('status')=='quiet'
+                if not (handover and quiet and not periodic(feed) and measured.get('durable')
+                        and 0<=now-activity(raw)<=75):
+                    return False
             advancing = advancing or measured.get('progress', False)
     return advancing
 

@@ -1,6 +1,7 @@
 """第 02 階段共用的離線重播、版本追蹤、價位索引與 CSV 輸出。"""
 from collections import Counter, OrderedDict
-from contextlib import closing, ExitStack
+from contextlib import closing, ExitStack, contextmanager
+import fcntl
 import csv
 import hashlib
 import heapq
@@ -49,7 +50,8 @@ def reference_metadata(family):
         local.append(root / 'binance_workers.py')
     else:
         local.append(root / 'market_mapping.py')
-    return {'commit': commit, 'reviewed_on': '2026-12-07', 'sources': sources,
+    return {'commit': commit, 'reviewed_on': '2026-12-08', 'sources': sources,
+            'reviewed_upstream_commit': '0f1521cca50f84f18523b27b143d7a9db41fb315',
             'comparison_notes': str((root / 'reference' / 'README.md').relative_to(STEP2_ROOT)),
             'policy': 'tardis_mapping_with_strict_local_book_checks',
             'implementation_sha256': {str(p.relative_to(STEP2_ROOT)): digest(p) for p in sorted(local)}}
@@ -333,7 +335,7 @@ def checked_runs(source, mapper_class, recover, journal, day, end):
     # 建立輸出前拒絕錯誤交易所，也保留採集鎖和即時封段檢查。
     # 逐個載入 manifest，先核對各 run 的市場與可重播範圍才交給處理迴圈。
     for candidate in run_roots(Path(source)):
-        root, manifest = next(read_runs(candidate, recover, journal, day, through_us=end+MARGIN_US if end is not None else None))
+        root, manifest = next(read_runs(candidate.resolve(), recover, journal, day, through_us=end+MARGIN_US if end is not None else None))
         markets = manifest.get('config', {}).get('markets', [manifest['exchange']] if 'exchange' in manifest else [])
         check_markets(markets, mapper_class)
         plan_archive(root,manifest)
@@ -443,6 +445,23 @@ def retry_in_order(mapper_class, output, window, batch_size, result, plan, revis
         return recovered
 
 
+@contextmanager
+def pinned_archive(root, manifest):
+    # 保持實體歸檔目錄的共同鎖。首次切換只能在重播結束後改名，日常追加不受影響。
+    if not manifest.get('continuous'):
+        yield
+        return
+    fd = os.open(root,os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_SH)
+        current = json.loads((root/'manifest.json').read_bytes())
+        if current['run_id'] != manifest['run_id'] or not os.path.samestat(os.fstat(fd),root.stat()):
+            raise ValueError('archive identity changed during replay planning')
+        yield
+    finally:
+        os.close(fd)
+
+
 def replay_sources(mapper_class, runs, writer, options, report, issues, workers=None):
     # 同一組重播共享成交索引，完成後釋放磁碟和檔案控制代碼，再開始下一個來源。
     index = writer.root / '.dedup.sqlite'
@@ -454,7 +473,8 @@ def replay_sources(mapper_class, runs, writer, options, report, issues, workers=
                 mapper.trades = type(mapper.trades)(writer.journal.db)
             try:
                 for root, manifest in runs:
-                    replay_run(root, manifest, mapper, writer, options, report, workers)
+                    with pinned_archive(root,manifest):
+                        replay_run(root, manifest, mapper, writer, options, report, workers)
             finally:
                 issues.update(mapper.issues)
                 writer.close()

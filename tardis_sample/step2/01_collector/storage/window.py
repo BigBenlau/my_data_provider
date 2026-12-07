@@ -16,6 +16,8 @@ class WindowIndex:
         # 正式歸檔負責保存原文，工作庫只為近期事件建立身分索引。
         self.db = db
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS snapshot_links(feed TEXT PRIMARY KEY,request_id TEXT,update_id INTEGER,
+                snapshot_seq INTEGER,matched_seq INTEGER);
             CREATE INDEX IF NOT EXISTS seen_time ON seen(received);
             CREATE TEMP VIEW all_edges AS SELECT * FROM edges;
             CREATE TEMP TABLE expired(seq INTEGER PRIMARY KEY);
@@ -29,9 +31,36 @@ class WindowIndex:
         """)
 
     def record(self, worker, feed, seq, delivery, duplicate):
-        # 三路或四路的副本各自確認到正式序號，只增加來源計數。
-        self.db.execute('INSERT INTO source_counts VALUES(?,?,?,?,1,?) ON CONFLICT(worker,feed) DO UPDATE SET '
-                        'received=received+1,duplicates=duplicates+excluded.duplicates',(worker,feed,delivery,seq,int(duplicate)))
+        # 原始游標及其正式序號必須成對保存，重複事件也可形成可靠交付收據。
+        row = self.counts.setdefault((worker,feed),[delivery,seq,0,0])
+        row[2] += 1
+        row[3] += int(duplicate)
+
+    def commit_counts(self):
+        # 同一批只對每個來源寫一次，與輸入游標及 outbox 共用提交或回滾。
+        self.db.executemany('INSERT INTO source_counts VALUES(?,?,?,?,?,?) ON CONFLICT(worker,feed) DO UPDATE SET '
+                            'received=received+excluded.received,duplicates=duplicates+excluded.duplicates',
+                            ((*key,*row) for key,row in self.counts.items()))
+
+    def snapshot(self, record, seq):
+        # 只記錄新歸檔暖機回應，避免舊排程的進度被認成新資料。
+        name = '/'.join((record['exchange'],record['symbol'],'depthSnapshot'))
+        update = int(decode(record)['lastUpdateId'])
+        self.db.execute('INSERT OR REPLACE INTO snapshot_links VALUES(?,?,?,?,NULL)',
+                        (name,record['request_id'],update,seq))
+
+    def confirm_links(self):
+        # 用保留的深度邊核對快照附近確有接合證據，不建立 L2，也不推論整天沒有缺口。
+        rows = self.db.execute('SELECT feed,update_id FROM snapshot_links WHERE matched_seq IS NULL').fetchall()
+        for name,update in rows:
+            market,symbol,_ = name.split('/')
+            spot = market=='binance'
+            depth = '/'.join((market,symbol,'depth@100ms' if spot else 'depth@0ms'))
+            target = update+int(spot)
+            row = self.db.execute('SELECT seq FROM edges WHERE feed=? AND u>=? AND (first<=? OR previous=?) '
+                                  'ORDER BY u LIMIT 1',(depth,target,target,update)).fetchone()
+            if row:
+                self.db.execute('UPDATE snapshot_links SET matched_seq=? WHERE feed=?',(row[0],name))
 
     def prune(self, boundary, verified, limit):
         # 以所有輸入已消費的接收時間為準，分頁回收，整批歸檔未驗證前保留摘要。

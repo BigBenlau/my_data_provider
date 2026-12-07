@@ -16,7 +16,7 @@ DEFAULTS = {
     'worker_timeout': 20,
     'segment_seconds': 60, 'spool_max_bytes': 2 * 1024**3, 'min_free_gib': 2,
     'batch_size': 2048, 'flush_seconds': .25, 'group_size': 100,
-    'ws_attempts_per_5min': 150, 'rest_concurrency': 6,
+    'rest_concurrency': 6,
     'repair_grace_seconds': 15, 'repair_cooldown_seconds': 60,
     'index_hot_seconds': 86400, 'archive_batch_size': 4096, 'index_maintenance_seconds': 5,
     'batch_max_bytes': 16 * 1024**2,
@@ -48,7 +48,7 @@ def code_hashes():
     for directory in ('collectors', 'runtime', 'storage', 'deploy'):
         paths.extend((COLLECTOR_ROOT / directory).rglob('*.py'))
     # 容器內執行的探針屬於採集版本；僅在主機讀 Docker 日誌的工具可獨立更新。
-    paths.extend(COLLECTOR_ROOT/'ops'/name for name in ('capture_health.py','ws_health.py'))
+    paths.extend(COLLECTOR_ROOT/'ops'/name for name in ('capture_health.py','ws_health.py','status.py','batch_docker.py'))
     paths.extend(COLLECTOR_ROOT/'deploy'/name for name in ('compose.yaml','Dockerfile'))
     hashes = {str(path.relative_to(STEP2_ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
     for market in ADAPTERS:
@@ -146,19 +146,21 @@ def configured_feeds(config):
 
 
 def feed_groups(config):
-    # 在同一市場、來源及路由中，BTC、ETH 與其餘商品分別建立連線。
+    # 只合併同市場、同路由、同協議選項的商品，頻道與高流量隔離策略由交易所決定。
     buckets = defaultdict(list)
     for feed in configured_feeds(config):
         market, symbol = feed['exchange'], feed['symbol']
         overrides = config['market_settings'][market].get('base_assets', {})
         asset = overrides.get(symbol) or adapter(market).ws_asset(symbol.upper())
-        bucket = asset.upper() if asset and asset.upper() in ('BTC', 'ETH') else 'others'
+        isolated = adapter(market).isolated_assets.get((market,feed['channel']), ())
+        bucket = asset.upper() if asset and asset.upper() in isolated else ('others' if isolated else 'all')
         if feed['channel'] in adapter(market).market_wide_channels:
             bucket = 'market'
-        buckets[(market, feed['channel'], tuple(feed['urls']), bucket)].append(feed)
+        buckets[(market, feed['channel'], tuple(feed['urls']), bucket, stable_json(adapter(market).query(feed)))].append(feed)
     groups = []
+    offsets = defaultdict(int)
     # 把同類來源按訂閱上限切成多組，每組維護自己的商品對照表。
-    for (market, channel, urls, bucket), items in sorted(buckets.items()):
+    for (market, channel, urls, bucket, query), items in sorted(buckets.items()):
         # 每組獨立套用訂閱上限；固定排序讓所有副本產生相同的訂閱與修復目標。
         size = min(config['redundancy']['group_size'], adapter(market).replica_limit(market))
         if bucket == 'market':
@@ -166,7 +168,10 @@ def feed_groups(config):
         items.sort(key=lambda f: f['symbol'])
         for start in range(0, len(items), size):
             members = items[start:start + size]
-            groups.append({'id': f'{market}/{channel}/{bucket}/{start // size}', 'feeds': members,
+            prefix = f'{market}/{channel}/{bucket}'
+            index = offsets[prefix]
+            offsets[prefix] += 1
+            groups.append({'id': f'{prefix}/{index}', 'feeds': members,
                            'urls': list(urls), 'lookup': {f['symbol']: f for f in members}})
     return groups
 

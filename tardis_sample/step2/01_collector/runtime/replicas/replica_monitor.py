@@ -50,7 +50,8 @@ class Monitor:
     def snapshot_requests(self):
         # 歷史缺口不會被新快照補回；每個缺口只要求一次重新初始化。
         # 回傳缺口的資料列 ID 和來源名稱，供排程器只提升相關商品的快照優先級。
-        return self.db.execute('SELECT rowid,feed FROM gaps WHERE resolved=2 AND rowid NOT IN (SELECT gap FROM snapshot_requests)').fetchall()
+        return self.db.execute("SELECT rowid,feed FROM gaps WHERE worker='__merged__' AND resolved=2 "
+                               "AND rowid NOT IN (SELECT gap FROM snapshot_requests)").fetchall()
 
     def stopped(self):
         # 停止時分開記錄必要、靜默選用來源及未覆蓋的歷史缺口。

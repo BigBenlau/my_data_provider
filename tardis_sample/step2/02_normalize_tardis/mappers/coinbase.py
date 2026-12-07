@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from datetime import datetime, timezone
 import re
+import json
 from common import dec
 from ..market_mapping import NativeMapper, OrderBook, SPOT, best_row
 
@@ -26,6 +27,45 @@ class Mapper(NativeMapper):
     family = 'coinbase'
     types = {'coinbase': SPOT}
     limitations = ('level2_batch 無連續序號，按來源 session 重建，無法證明兩次報價之間沒有漏訊。',)
+
+    def reset(self):
+        # 同一重播資料庫可處理多批，硬邊界必須同步清除已換出的來源簿。
+        super().reset()
+        self.db.execute('CREATE TEMP TABLE IF NOT EXISTS coinbase_books('
+                        'market,symbol,channel,source,payload,PRIMARY KEY(market,symbol,channel,source)) WITHOUT ROWID')
+        self.db.execute('DELETE FROM coinbase_books')
+
+    def invalidate(self, key):
+        # 壞行情及來源缺口只清除此商品，避免其他商品丟失暖機狀態。
+        super().invalidate(key)
+        if key[2]=='level2_batch':
+            self.db.execute('DELETE FROM coinbase_books WHERE market=? AND symbol=? AND channel=?',key)
+
+    def source_book(self, key, source, snapshot=False):
+        # PendingBooks 與實際更新共用同一 LRU，讀回時按十進位原值重建價位索引。
+        books = self.channels.setdefault(key, {}).setdefault('sources', OrderedDict())
+        source = source or ''
+        if source in books:
+            books.move_to_end(source)
+            return books[source]
+        where = ' WHERE market=? AND symbol=? AND channel=? AND source=?'
+        row = self.db.execute('SELECT payload FROM coinbase_books'+where, (*key,source)).fetchone()
+        if not row and not snapshot:
+            return None
+        book = OrderBook()
+        if row:
+            if not snapshot:
+                bids,asks,stamp,seq,ready,last = json.loads(row[0])
+                book.apply(True,bids,asks,stamp,seq)
+                book.ready,book.last_update_time = ready,last
+            self.db.execute('DELETE FROM coinbase_books'+where, (*key,source))
+        if len(books) >= 6:
+            name,old = books.popitem(last=False)
+            levels = [[[str(p),str(q)] for p,q in side.values.items()] for side in (old.bids,old.asks)]
+            payload = json.dumps([*levels,old.timestamp,old.sequence,old.ready,old.last_update_time],separators=(',',':'))
+            self.db.execute('INSERT INTO coinbase_books VALUES(?,?,?,?,?)',(*key,name,payload))
+        books[source] = book
+        return book
 
     def map_message(self, key, record, obj):
         # last_match 是訂閱初始通知，上游只把 match 當作新成交。
@@ -73,19 +113,12 @@ class Mapper(NativeMapper):
     def depth(self, key, record, obj, ts):
         # 各條 level2_batch 可有不同批次邊界，各自從快照建簿，不能混套兩路增量。
         state = self.channels.setdefault(key, {})
-        sessions = state.setdefault('sources', OrderedDict())
-        source = record.get('source_session') or record.get('session')
+        source = record.get('source_session') or record.get('session') or ''
         snapshot = obj['type'] == 'snapshot'
-        # 每商品保存最近使用的最多三份來源簿，跨來源只接受時間向前的報價。
-        if source not in sessions:
-            if not snapshot:
-                self.issues['depth_before_snapshot'] += 1
-                return None
-            if len(sessions) >= 3:
-                sessions.popitem(last=False)
-            sessions[source] = OrderBook()
-        book = sessions[source]
-        sessions.move_to_end(source)
+        book = self.source_book(key, source, snapshot)
+        if book is None:
+            self.issues['depth_before_snapshot'] += 1
+            return None
         if snapshot:
             bid, ask = self.snapshot_levels(obj['bids']), self.snapshot_levels(obj['asks'])
             ts = record['local_timestamp'] if ts is None or ts < 0 else ts
@@ -100,7 +133,7 @@ class Mapper(NativeMapper):
             if book.last_update_time is not None and ts < book.last_update_time:
                 return None
             book.last_update_time = ts
-        row = book.apply(snapshot, bid, ask, ts)
+        row = book.apply(snapshot, bid, ask, ts, record.get("seq"))
         # 跨路只發布時間往前的簿；同時間保留已選來源自身的連續更新。
         if ts < state.get('timestamp', ts) or (ts == state.get('timestamp') and source != state['source']):
             return None

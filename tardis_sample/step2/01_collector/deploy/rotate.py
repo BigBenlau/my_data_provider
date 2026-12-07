@@ -10,6 +10,7 @@ from common.protocol import FAMILIES
 from ..ops import batch_docker as engine
 from ..ops.capture_health import archive_issues, rest_issues
 from ..ops.ws_health import covers_slot, snapshot
+from ..runtime.network.handshake import legacy_window
 from ..runtime.network.transport import adapter
 from ..runtime.redundancy import COLLECTOR_ROOT, code_version, feed_groups, fingerprint, group_config, identity, load_settings, source_inventory
 from ..runtime.state import exclusive, new_run_id, publish, publish_deployment, read, read_deployment
@@ -48,6 +49,11 @@ def begin(old, parent, forced, hours):
     families = {ex:dict(old_id=m['run_id'],expected=expected[ex],roles=roles[ex],phase='overlap') for ex,m in manifests.items()}
     job = dict(old=str(old),new=str(parent/new_run_id()),code=code,settings=settings,
                image=images.pop() if reuse else None,families=families)
+    if all(m.get('archive_id') for m in manifests.values()):
+        job['stagger'] = True
+        for ex,record in families.items():
+            record.update(phase='queued',overlap_seconds=600,
+                          due=0 if forced else manifests[ex]['started_us']/1e6+hours*3600)
     publish_deployment(parent/'.rotation.json',job)
     return job
 
@@ -55,6 +61,8 @@ def begin(old, parent, forced, hours):
 def launch(job, path):
     # 首次建置後固定實際映像 ID，之後同一 checkout 每日輪換免重建。
     new = Path(job['new'])
+    if job.get('stagger'):
+        return launch_next(job,path)
     if job.get('launched'):
         services = engine.containers()
         missing = [ex for ex in job['families'] if len(roles:=engine.running_roles(new,ex,services,job['project']))!=3
@@ -66,12 +74,42 @@ def launch(job, path):
         raise ValueError('checkout changed during initial launch; restore the release used to start this rotation')
     root,project = batch_directory(path.parent/'.active-run.json',new,job['settings'])
     layout(root,job['families'],job['settings'],previous=Path(job['old']))
+    for ex,record in job['families'].items():
+        if read(Path(job['old'])/ex/'manifest.json').get('archive_id'):
+            continue
+        legacy_window(schedule_path(root/ex),253402300799)
+        record['legacy_quota'] = True
     if compose_up(root,project,job['families'],job['image']):
         raise RuntimeError(f'could not launch replacement {root}')
     image = job['image'] or engine.docker('image','inspect','--format','{{.Id}}',project+'-collector').strip()
     release = read_deployment(root/'release.json')
     publish_deployment(root/'release.json',dict(release,image=image,previous=job['old']))
     job.update(image=image,project=project,launched=True)
+    publish_deployment(path,job)
+
+
+def launch_next(job, path):
+    # 正常每天只附加一家，先起雙席再等交付。尚未輪到的交易所不登記空水位。
+    from .launch import build_image
+    if job['code']!=code_version():
+        raise ValueError('checkout changed during staggered rotation')
+    pending = [(v['due'],ex) for ex,v in job['families'].items() if v['phase']!='complete']
+    if not pending:
+        return
+    due,ex = min(pending)
+    record = job['families'][ex]
+    if record['phase']!='queued' or time.time()<due:
+        return
+    root,project = batch_directory(path.parent/'.active-run.json',Path(job['new']),job['settings'])
+    image = job.get('image') or build_image(root,project)
+    job.update(project=project,image=image)
+    publish_deployment(path,job)
+    layout(root,[ex],job['settings'],previous=Path(job['old']))
+    release = read_deployment(root/'release.json')
+    publish_deployment(root/'release.json',dict(release,image=image,previous=job['old']))
+    if compose_up(root,project,[ex],image,replace=record['roles']['merge']['image']!=image):
+        raise RuntimeError(f'{ex}: failed to launch replacement')
+    record.update(phase='overlap')
     publish_deployment(path,job)
 
 
@@ -90,9 +128,32 @@ def worker_issues(root, config, manifest, now):
             continue
         prev = plan.get('samples',{}).get(slot,{})
         measured = snapshot(state,prev,now,config['redundancy'])
-        if not covers_slot(groups,config,state,measured,now):
-            if (not prev or not 0<=now-plan.get('checked',0)<=60 or not covers_slot(groups,config,state,prev,now)):
+        if not covers_slot(groups,config,state,measured,now,handover=True):
+            if (not prev or not 0<=now-plan.get('checked',0)<=60 or not covers_slot(groups,config,state,prev,now,handover=True)):
                 issues.extend(plan.get('issues',{}).get(slot) or [f'{slot}: missing recent durable WS coverage'])
+    return issues
+
+
+def overlap_issues(root, record, manifest, now, roles):
+    # 新席位重啟後重新計算觀察期，只接受本次的身分及封段，拒絕錯誤掛載或 root。
+    issues = []
+    user = f'{os.getuid()}:{os.getgid()}'
+    verified = read(archive_root(root)/'_state/archive-health.json').get('verified_inputs',{})
+    if any(r['user']!=user for r in roles.values()):
+        issues.append('unexpected replacement container user')
+    for slot in ('A','B'):
+        state = read(root/'workers'/slot/'health.json')
+        # 新席重啟後，舊程序已驗證的序號不能證明這次交付。舊版心跳沒有此欄位。
+        if 'first_market_delivery' in state:
+            first_seq = state['first_market_delivery']
+            if not first_seq or first_seq>verified.get(manifest['run_id']+'/'+slot,0):
+                issues.append(f'{slot}: awaiting verified delivery from this worker process')
+        first = state.get('first_market_us',state.get('started',0)*1e6)
+        if not first or not state.get('started') or now-max(first/1e6,state['started']) < record['overlap_seconds']:
+            issues.append(f'{slot}: waiting for ten minutes of overlapping capture')
+    if archive_root(root).joinpath('manifest.json').is_file():
+        if read(archive_root(root)/'manifest.json').get('run_id') != manifest['archive_id']:
+            raise ValueError('wrong continuous archive')
     return issues
 
 
@@ -119,6 +180,8 @@ def readiness(root, family, job, record):
     now = time.time()
     archive = archive_root(root) if m.get('archive_id') else root
     issues = worker_issues(root,cfg,m,now) + archive_issues(archive,now)
+    if record.get('overlap_seconds'):
+        issues.extend(overlap_issues(root,record,m,now,roles))
     expected_rest = {name for name,feed in source_inventory(cfg).items()
                      if (policy:=adapter(feed['exchange']).rest_policy) and feed['channel'] in policy.channels}
     if expected_rest:
@@ -201,6 +264,8 @@ def finish_previous(job, ex, record, root, manifest, roles):
     if receipt.get('status')!='complete' or receipt.get('run_id')!=record['old_id']:
         raise ValueError(f'{root}: missing completed reclamation receipt')
     engine.remove_stopped(roles)
+    if record.get('legacy_quota'):
+        legacy_window(schedule_path(replacement),time.time()+300)
     record.update(phase='complete',removed_bytes=receipt['removed_bytes'])
     return []
 
@@ -210,6 +275,11 @@ def tick(parent, previous, hours):
     journal,pointer = parent/'.rotation.json',parent/'.active-run.json'
     job = read_deployment(journal)
     active = read_deployment(pointer).get('path')
+    if job.get('upgrade'):
+        from .upgrade import resume
+        return resume(parent,job)
+    if job.get('code') and job['code']!=code_version():
+        raise ValueError('checkout changed during handover; for an existing bootstrap use --upgrade-overlap --fresh-archive binance --dry-run')
     if hours<=0:
         raise ValueError('--hours must be positive')
     if previous:
@@ -229,7 +299,7 @@ def tick(parent, previous, hours):
     launch(job,journal)
     errors = {}
     for ex,record in job['families'].items():
-        if record['phase']!='complete':
+        if record['phase'] not in ('complete','queued'):
             try:
                 record['waiting'] = advance(job,ex,record)
             except ERRORS as exc:

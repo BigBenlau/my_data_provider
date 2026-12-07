@@ -51,7 +51,7 @@ class PendingBooks:
         state = self.mapper.channels.get(key[:3], {})
         if key[2] == 'orderbook.1':
             return (state['timestamp'],None) if 'ask' in state else None
-        book = state.get('sources', {}).get(key[3]) if key[2] == 'level2_batch' else state.get('book')
+        book = self.mapper.source_book(key[:3],key[3]) if key[2] == 'level2_batch' else state.get('book')
         return (book.timestamp,book.sequence) if book and book.ready else None
 
     def consume(self, record):

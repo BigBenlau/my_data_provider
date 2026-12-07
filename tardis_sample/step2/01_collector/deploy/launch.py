@@ -56,7 +56,7 @@ def layout(root, families, settings, *, previous=None, filtered=False):
     base = root/'merged' if filtered else root.parent/'merged'
     merged = Path(release.get('merged',base))
     for family in families:
-        target = merged/family
+        target = (merged/family).resolve()
         attach(root/family,target,group_config(family,settings=settings))
         if previous and not read(previous/family/'manifest.json').get('archive_id'):
             from ..storage.segments.predecessor import register
@@ -66,7 +66,8 @@ def layout(root, families, settings, *, previous=None, filtered=False):
     if not merger:
         archive_id = read(merged/min(families)/'manifest.json')['run_id']
         merger = 'step2-merge-' + fingerprint(archive_id)[:16]
-    publish_deployment(root/'release.json',dict(release,merged=str(merged),merger_project=merger))
+    projects = release.get('merger_projects',prior.get('merger_projects',{}))
+    publish_deployment(root/'release.json',dict(release,merged=str(merged),merger_project=merger,merger_projects=projects))
 
 
 def bind_source(path):
@@ -74,15 +75,40 @@ def bind_source(path):
     return './' + os.path.relpath(path,COLLECTOR_ROOT/'deploy')
 
 
-def compose_up(root, project, families, image=None):
+def compose_command(project):
+    # 主機的 Compose 設定與掛載來源都以相對路徑表示。
+    return ['docker','compose','-f',os.path.relpath(COLLECTOR_ROOT/'deploy/compose.yaml'),'-p',project]
+
+
+def build_image(root, project):
+    # 以唯一新專案建置一次，重試時直接使用已建置的不可變 image ID。
+    from ..ops import batch_docker as engine
+    env = dict(os.environ,DATA_ROOT=bind_source(root),COLLECTOR_USER=f'{os.getuid()}:{os.getgid()}')
+    env.pop('COLLECTOR_IMAGE',None)
+    name = project+'-collector'
+    def image_id():
+        # 只接受本專案的精確映像名稱。
+        return engine.docker('image','inspect','--format','{{.Id}}',name).strip()
+    try:
+        return image_id()
+    except RuntimeError:
+        subprocess.run([*compose_command(project),'build','collector'],env=env,check=True)
+        return image_id()
+
+
+def compose_up(root, project, families, image=None, *, replace=False):
     # 同版輪換沿用目前在跑的映像 ID，只有新版本才需建置。
-    command = ['docker','compose','-f',os.path.relpath(COLLECTOR_ROOT/'deploy/compose.yaml'),'-p',project]
+    command = compose_command(project)
     env = dict(os.environ, DATA_ROOT=bind_source(root), COLLECTOR_USER=f'{os.getuid()}:{os.getgid()}')
     release = read_deployment(root/'release.json')
     merged = Path(release['merged'])
     env.update(MERGED_ROOT=bind_source(merged),RAW_ROOT=bind_source(merged.parent))
+    writers = {}
     for family in families:
-        env['QUOTA_'+family.upper()] = bind_source(schedule_path(merged/family).parent)
+        physical = (root/family).resolve().parents[1]
+        owner = release.get('merger_projects',{}).get(family,release['merger_project'])
+        writers.setdefault((owner,physical.parent),[]).append(family)
+        env['QUOTA_'+family.upper()] = bind_source(schedule_path(physical).parent)
     env.pop('COLLECTOR_IMAGE',None)
     if image:
         env['COLLECTOR_IMAGE'] = image
@@ -96,8 +122,13 @@ def compose_up(root, project, families, image=None):
     result = subprocess.run([*command,*up,*workers],env=env)
     if result.returncode:
         return result.returncode
-    merger_up = up if image else up[:-1]
-    return subprocess.run([*command[:-1],release['merger_project'],*merger_up,*families],env=env).returncode
+    merger_up = up if image and not replace else up[:-1]
+    for (owner,base),names in writers.items():
+        env = dict(env,MERGED_ROOT=bind_source(base),RAW_ROOT=bind_source(base.parent))
+        result = subprocess.run([*command[:-1],owner,*merger_up,*names],env=env)
+        if result.returncode:
+            return result.returncode
+    return 0
 
 
 def start_stack(settings, plans, output, *, filtered=False):

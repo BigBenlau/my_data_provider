@@ -13,18 +13,18 @@ python3 tardis_sample/step2/01_collector/01_collect.py
 
 | 交易所 | 市場 ID | 四幣的商品 × 頻道組合 | 每席 WS 連線組數 |
 |---|---|---:|---:|
-| Binance | binance、binance-futures | 48 | 27 |
-| Bybit | bybit-spot、bybit | 32 | 24 |
-| OKX | okex、okex-swap | 48 | 34 |
-| Coinbase | coinbase | 12 | 9 |
-| Upbit | upbit | 8 | 6 |
+| Binance | binance、binance-futures | 48 | 12 |
+| Bybit | bybit-spot、bybit | 32 | 8 |
+| OKX | okex、okex-swap | 48 | 12 |
+| Coinbase | coinbase | 12 | 3 |
+| Upbit | upbit | 8 | 2 |
 
-表中組合包含 REST。是否實際收到每個來源，要查該批的收訊紀錄。特定作業可用 `--markets` 和 `--symbols` 縮小設定範圍，例如 `01_collect.py plan --markets okex-swap upbit --symbols GRT`。兩個選項同樣適用於 `start`。
+每席共 136 路 WebSocket 來源，分成 37 組。另有 Binance 8 路深度快照和 4 路 Open Interest，由兩席共用 12 路 REST 任務。是否實際收到每個來源，要查該批的收訊紀錄。特定作業可用 `--markets` 和 `--symbols` 縮小設定範圍，例如 `01_collect.py plan --markets okex-swap upbit --symbols GRT`。兩個選項同樣適用於 `start`。
 
 ## 啟動到歸檔
 
-1. `start` 保存設定快照並啟動兩個 Compose 專案。五家各有 A/B 和一個固定合併器，平時共 15 個容器。每日只換十個採集席位。[啟動器](deploy/launch.py) · [Compose](deploy/compose.yaml)
-2. 每組 WebSocket 約 600 秒更新一次，各組及 A/B 錯開。候選線完成訂閱且每個常態來源有本次 session 的首筆持久寫入才接手。清算等稀疏來源查訂閱與心跳。候選逾時保留原線。輪換時同交易所所有席位共用一份請求租約、限流與冷卻狀態。[換線](runtime/network/ws_rotation.py) · [排程](runtime/network/rest_schedule.py)
+1. `start` 保存設定快照並分開管理採集及合併專案。五家各有 A/B 和一個固定合併器，平時共 15 個容器。每日只換十個採集席位。[啟動器](deploy/launch.py) · [Compose](deploy/compose.yaml)
+2. 同一市場、頻道、端點和查詢參數的商品共用連線，按交易所限制切組。Binance 期貨一檔拆出 BTC，期貨深度另拆出 BTC 和 ETH。健康時持續使用，Binance 在連線存續 23 小時 40 至 50 分鐘間錯峰建立候選。候選失敗保留現役。A/B 共用退役許可及出口配額。[分組](runtime/redundancy.py) · [換線](runtime/network/ws_rotation.py) · [排程](runtime/network/rest_schedule.py)
 3. 每席先寫獨立 spool，預設每 60 秒發布封段與 SHA-256。合併器每輪完成後預設等 30 秒，有積壓會接續處理。只讀已封段且經過 180–300 秒緩衝的資料，預設 300 秒。各路預讀一筆，以已確認接收水位及席內交付順序交錯合併。每批最多 2,048 筆或 16 MiB，單筆過大時單獨提交。[封段](storage/segments/worker.py) · [合併](storage/segments/merge.py)
 4. `來源 run_id / 席位 / delivery_sequence` 定位輸入，`市場 / 商品 / 原生 channel / 事件 ID` 加內容摘要辨別副本，正式 `seq` 跨採集批次遞增。單席資料直接保存。相同可靠 ID 的每種內容各一份，保留最早的原文及接收時間。批量訊息按成員比對，缺可靠 ID 者逐筆保留，REST 用 `request_id`。[副本規則](runtime/replicas/replica_protocol.py)
 5. Binance 現貨與 USDⓈ-M `trade` 只有 `data.E` 不同時合併。原文保留最早版本的 E，T、價量、方向、X 及其他欄位仍參與比對。其他頻道的發布時間沿用各自規則。真正的內容衝突記錄變動欄位和兩側序號。[提交與衝突](storage/delivery.py)
@@ -46,13 +46,29 @@ merged/binance/
 <批次>/release.json               worker 專案、固定合併專案及設定指紋
 ```
 
-主機 cron 每五分鐘執行 `rotate`，滿 24 小時啟動新 A/B。新舊席位共用合併器，所有重疊段都參與排序。每家獨立核對接手證據，兩個新席位即使全是副本，能指出已驗證的正式序號亦可接手。舊席正常封尾、等待緩衝、排空並核對 spool 後移除舊容器及暫存庫。02 一直讀 `output/raw/merged/<交易所>`，簿和 ticker 在換批時延續。[部署及回收指令](deploy/DOCKER_DEPLOYMENT.md#定期輪換與磁碟回收)
+主機 cron 每分鐘執行 `rotate`，各家滿 24 小時後依次啟動新 A/B，至少重疊收訊十分鐘。新舊席位共用合併器，所有重疊段都參與排序。每家獨立核對接手證據，兩個新席位即使全是副本，能指出已驗證的正式序號亦可接手。舊席正常封尾、等待緩衝、排空並核對 spool 後移除舊容器及暫存庫。02 一直讀 `output/raw/merged/<交易所>`，簿和 ticker 在換批時延續。[部署及回收指令](deploy/DOCKER_DEPLOYMENT.md#定期輪換與磁碟回收)
 
 首次接手舊版時，原歸檔仍是歷史資料的一部分，請保留原目錄。舊檔不重寫。交接期的 `archive_ref` 指向原收據和原序號，若新線先到且文字不同，`raw_patch` 還原最早原文。用 02 或 `common.raw_reader.read_records` 可直接讀回完整行情。[舊版接手](storage/segments/predecessor.py) · [歷史引用](../common/legacy_archive.py)
 
 ## 健康與缺口
 
-Docker 每 30 秒檢查 A/B 和合併器，啟動期過後連續 3 次失敗才標記 `unhealthy`。單席 WebSocket 重連時，若另一席同市場、商品、頻道的訂閱有效，且近期行情已落盤，從首次觀察到失聯起給 60 秒寬限。重試握手沿用同一個起點。雙路失聯、心跳過期、寫盤停滯和 REST 逾期會在當次探針列出。各群組的定期換線獨立於健康修復。[健康檢查](ops/capture_health.py) · [受控修復](ops/ws_health.py)
+從 `tardis_sample/step2` 執行 `python3 01_collector/01_collect.py status`。加 `--exchange binance` 看單家，`--watch 10` 每十秒刷新，`--json` 讀取每路證據。此指令僅讀既有健康檔及 Docker 狀態。兩代交接時請先讀[升級及恢復步驟](deploy/DOCKER_DEPLOYMENT.md#已有兩代同時採集)。
+
+| 交易所 | 主動探測與訂閱 | 每秒 / 每五分鐘握手預算 |
+|---|---|---|
+| Binance | 回應服務端 Ping。入站靜默 45 秒才探測。現貨、期貨共用預算 | 4 / 240 |
+| Bybit | 每 20 秒一次 JSON ping | 5 / 400 |
+| OKX | 靜默 20 秒才送文字 ping。trades-all 走 business，清算按 SWAP 訂閱 | 2 / 450 |
+| Coinbase | 僅 matches 附帶 heartbeat。各線靜默 45 秒才探測 | 5 / 300 |
+| Upbit | 靜默 60 秒才探測。二進位行情確認訂閱 | 3 / 300 |
+
+各家均原樣回覆服務端 Ping。每條線只有一個待確認探測。逾期先核對有無新行情落盤，仍在收訊時再確認一次。持續異常先建候選。候選至少觀察 10 秒，可配對的活躍來源需有三個共同的已落盤原生事件，無可靠 ID 時查兩側各自的持久進度。快照型深度須確認本次快照。對照席也斷線時依本線收訊、持久進度及可得的更新鏈復原。靜默的常態商品仍需本會話曾有持久行情，清算依訂閱及近期控制回應或合法推播判斷。[心跳](runtime/heartbeat.py) · [候選證據](ops/ws_health.py)
+
+上表是本機預算，另受端點限制及 429 冷卻約束。五分鐘窗口內，共同失效、單席失效、新批或一般到期更新、非必要維護可用比例分別為 100%、90%、75%、60%。接近硬期限會提升優先級。過渡期間維持舊版 150 次，雙寫舊用量鍵，同一窗口取最大值。最後舊席退出再過 300 秒才解除。更改上限不重置既有用量。[配額](runtime/network/handshake.py)
+
+`healthy` 表示近期持久行情，`quiet` 表示訂閱仍有效但本段安靜，`suspect` 正在確認傳輸，`degraded` 僅有一席可用，`uncovered` 雙席缺少有效覆蓋，`recovering` 正在試線。安靜及健康都不能單獨證明整段行情完整。日誌每分鐘彙總，異常及復原會記錄來源、兩席交付序號及時間；合併後可在 `_state/merge.sqlite` 的 `coverage_changes` 追溯。整台機器、磁碟或共同網絡故障仍可能造成不可恢復的缺口。
+
+Docker 每 30 秒檢查 A/B 和合併器，啟動期過後連續 3 次失敗才標記 `unhealthy`。單席 WebSocket 重連時，若另一席同市場、商品、頻道的訂閱有效，且近期行情已落盤，從首次觀察到失聯起給 60 秒寬限。重試握手沿用同一個起點。雙路失聯、心跳過期、寫盤停滯和 REST 逾期會在當次探針列出。每席約每 5 秒更新健康檔，雙席同時失去覆蓋時優先恢復。[健康檢查](ops/capture_health.py) · [受控修復](ops/ws_health.py)
 
 持續的單路故障先由 worker 重連，探針也可開一組候選 WebSocket，驗證候選與另一席的行情都已落盤再換線。只有整席心跳超過 3 倍 `worker_timeout`（預設 60 秒），且對席所有 WebSocket 訂閱和常態來源的持久收訊通過檢查，才允許該席正常退出交給 Docker 重啟。單次程序生命週期最多請求一次。[部署與故障處理](deploy/DOCKER_DEPLOYMENT.md#健康告警與重啟)
 
@@ -61,3 +77,34 @@ Docker 每 30 秒檢查 A/B 和合併器，啟動期過後連續 3 次失敗才�
 用 `docker logs <容器>` 查看固定 A/B 和合併器的運行日誌，`docker inspect -f '{{.LogPath}}' <容器>` 可查主機上的實際路徑。主機上的 `ops/container_logs.py cleanup` 核對後直接回收退役容器。需要匯出日誌分析時，另外執行 `ops/container_logs.py collect`。[日誌位置、回收條件與排程](deploy/DOCKER_DEPLOYMENT.md#收集歷史日誌與回收容器)
 
 已識別的發布欄位變體按 UTC 分鐘、市場、原生頻道與類型彙總為 INFO `variant_summary`。兩個原文版本與衝突序號仍可追查。取得完整序號鏈時記 INFO `single_path_gap_covered`，未覆蓋的缺口記 ERROR `uncovered_sequence_gap`，其他內容衝突按事件記錄。[部署、觀察與收尾命令](deploy/DOCKER_DEPLOYMENT.md)
+
+## 本機負載驗證
+
+2026-12-08 以本機 `binance-3min-1YzRNr` 的 2026-12-04 日檔重播。每次讀取 482,871 筆 WS，依連線配置分派到獨立佇列，再走實際的解碼、商品路由和 SQLite spool。每個方案的每路原文及順序摘要都相符。相同速度的三個方案同時執行。P99 在各組每 32 筆取樣一次，從原始接收時間推算的目標時刻計至解碼派送完成。CPU 秒包含讀取、解壓和排程，RSS 為程序峰值，佇列峰值為單組最高筆數。固定步調輸入涵蓋讀檔及寫盤成本，未測量外部網絡延遲或交易所吞吐極限。
+
+| 播放速度 | Binance 分組 | 筆／秒 | CPU 秒 | RSS MiB | 收訊佇列峰值 | spool 峰值 | P99 毫秒 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 原速 | 27 | 2,698 | 36.23 | 101.4 | 103 | 2,542 | 5.43 |
+| 原速 | 12 | 2,698 | 36.23 | 101.7 | 111 | 2,512 | 5.37 |
+| 原速 | 9 | 2,698 | 35.99 | 100.8 | 112 | 1,154 | 5.35 |
+| 六倍 | 27 | 16,185 | 13.05 | 124.5 | 224 | 7,257 | 70.92 |
+| 六倍 | 12 | 16,185 | 13.06 | 124.6 | 224 | 8,257 | 67.44 |
+| 六倍 | 9 | 16,185 | 13.00 | 125.7 | 242 | 7,890 | 66.52 |
+
+三種分組使用相同收訊實作。這組數據沒有顯示顯著的 CPU 或記憶體下降。12 組保留高頻商品的故障隔離，六倍速時 spool 峰值較高，需留意正式環境寫盤速度。此批原文由更新前後的 02 分別處理，32 份相對路徑相同的 CSV 共 453,041 列，逐檔 SHA-256 一致。
+
+從 Step2 目錄以本機樣本重現，樣本不隨原始碼發布。
+
+```bash
+sample=01_collector/output/raw/binance-3min-1YzRNr/binance/archive/2026-12-04.jsonl.gz
+for speed in 1 6; do
+  for mode in previous planned dense; do
+    python3 tests/bench_capture.py "$sample" "$mode" "$speed" &
+  done
+  wait
+done
+python3 -m unittest discover -s tests
+python3 -m unittest discover -s 02_normalize_tardis/tests
+```
+
+五家本機 WebSocket 測試涵蓋同線四商品路由、ACK、協議 Pong 和 Upbit 二進位訊息。另做約 30 秒外部連線短測，本機對五家均被重置，沒有取得可用行情。Docker Compose 已透過 `config` 展開核對掛載及程式指紋，交接故障測試以模擬 Docker 操作跑實際檔案和 SQLite。實際網絡、容器、30 分鐘穩態及每日輪換需在 server 驗收。

@@ -21,6 +21,9 @@ class Collector(BaseCollector):
     replica_strong_channels = ('publicTrade', 'orderbook.1', 'orderbook.50')
     continuity_channels = {}
     replica_silence_seconds = {'orderbook.1': 15}
+    handshake_limits = (400, 5)
+    idle_seconds = 20
+    fixed_ping = True
     connection_limits = ((300, 500), (1, 10))
     @staticmethod
     def replica_limit(market):

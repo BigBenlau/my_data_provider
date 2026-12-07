@@ -181,6 +181,7 @@ def merge_streams(store, marks, cutoff, limit, observed, report, progress):
             _, record, size = heads[slot]
             batch.add(slot, record, size)
             heads[slot] = next(streams[slot])
+        report['more_ready'] = batch.completed>=limit and any(row is not None for _,row,_ in heads.values())
         batch.flush()
         store.seal()
     return batch.completed
@@ -338,12 +339,19 @@ def merge_marked(store, manifest, marks, buffer_seconds, limit, observed, report
     store.db.executescript(SCHEMA)
     groups = merge_streams(store, marks, observed-buffer_seconds, limit, observed, report, progress)
     check_gaps(store)
+    if manifest.get('fresh_archive') and not manifest.get('first_received_us'):
+        # 只在獨立新歸檔依第一筆正式原文起算，建置和等待配額的時間不納入覆蓋。
+        row = store.db.execute("SELECT value FROM totals WHERE name='first_received_us'").fetchone()
+        if row:
+            publish(root/'manifest.json',dict(manifest,started_us=row[0],first_received_us=row[0]))
     result = archive_run(root,buffer_seconds,limit=limit,progress=progress)
     cleaned = clean_workers(store,result['verified_through_seq'],result['previous_verified_seq'],progress)
     if finalize and manifest['status'] != 'stopped':
         finalize_run(store,manifest)
     if store.continuous:
         from .cohorts import publish_coverage
+        with store.db:
+            store.archive.confirm_links()
         boundary = publish_coverage(store,marks,result)
         maintenance = store.archive.prune(boundary,result['verified_through_seq'],store.options['archive_batch_size'])
         from .cohorts import backlog

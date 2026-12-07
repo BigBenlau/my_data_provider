@@ -1,7 +1,7 @@
 """各席位依健康探針的決策管理現役及候選 WebSocket。"""
 import asyncio
 import time
-from common.protocol import FAMILIES
+from collections import Counter
 from .transport import key
 
 
@@ -15,58 +15,119 @@ class GroupLines:
         self.token = None
         self.order = {}
         self.wake = asyncio.Event()
+        self.priority_changed = asyncio.Event()
         self.completed = None
         self.scheduled_until = 0
-        self.refresh_at = 0
+        self.refresh_at = self.expires_at = None
+        self.reason = None
+        self.failed_session = None
+        self.metrics = Counter()
 
     def next_refresh(self, now):
-        # 兩席相隔約半個週期，各組均勻分布，重啟後仍沿用不同的時間槽。
-        groups = [group['id'] for group in self.worker.groups]
-        spacing = 600 / len(groups)
-        # 各交易所的第一組也分散起連時間，避免同一台主機整點一起握手。
-        phase = tuple(FAMILIES).index(self.worker.config['family']) * 1.1
-        offset = groups.index(self.base['id']) * spacing + phase
-        if self.worker.worker_id == 'B':
-            offset += (len(groups)//2 + .5) * spacing
-        return now + 600 - (now - offset) % 600
+        # 只有 Binance 有 24 小時硬期限。兩席分開，在 23:40 至 23:50 間啟動候選。
+        if self.worker.config['family']!='binance':
+            return None
+        ids = [group['id'] for group in self.worker.groups]
+        offset = ids.index(self.base['id'])*300/len(ids)
+        return now+23*3600+40*60+offset+(300 if self.worker.worker_id=='B' else 0)
+
+    def connected(self, group):
+        # 重連後從新會話重新計算期限；候選在通過驗證前不能覆蓋現役時鐘。
+        if self.active and self.active[0] is group['stats']:
+            self.failed_session = None
+            self.refresh_at = self.expires_at = self.next_refresh(time.time())
+            self.reason = None
+            self.wake.set()
+
+    def priority(self, group, failures):
+        # 開機及正常期限換線留有預算，故障復原優先。
+        if any(key(f) in self.worker.uncovered for f in self.base['feeds']):
+            return 0
+        if failures or self.failed_session or self.token or any(s.get('session') for s in group['stats'].values()):
+            return 1
+        if self.active and self.candidate:
+            born = next(iter(self.active[0].values())).get('session_started_us',0)
+            if born and time.time()-born/1e6>=23*3600+50*60:
+                return 1
+        return 2
+
+    async def wait_quota(self, delay, group, priority, failures):
+        # 雙席共同失效時喚醒低優先級的等待者，仍須通過硬上限及 429 冷卻。
+        self.priority_changed.clear()
+        if self.priority(group,failures)<priority:
+            return
+        try:
+            await asyncio.wait_for(self.priority_changed.wait(),delay)
+        except asyncio.TimeoutError:
+            pass
+
+    def suspect(self, session):
+        # 活躍線缺 Pong 不直接關閉，候選失聯則交給其獨立重試迴圈。
+        if not self.active or next(iter(self.active[0].values()))['session']!=session:
+            return False
+        if not self.failed_session:
+            self.failed_session = session
+            self.reason = 'probe'
+            self.refresh_at = time.time()
+            self.wake.set()
+        return True
+
+    def recovered(self, session):
+        # 只有原本標記的會話能撤銷心跳異常。
+        if self.failed_session==session:
+            self.failed_session = None
+            self.reason = None
+            self.refresh_at = self.expires_at
+            self.wake.set()
 
     def ready(self, now):
-        # 常態來源確認本次會話的首筆已落盤，清算等稀疏來源則核對訂閱及近期心跳。
-        from ...ops.ws_health import silence
+        # 期限換線使用同席現役與候選的已落盤交集，無可用對照時另依復原證據判斷。
+        from ...ops.ws_health import candidate_ready
         for feed in self.base['feeds']:
             state = self.candidate[0][key(feed)]
-            if not state['connected'] or not state['subscribed']:
-                return False
-            limit = silence(self.worker.config,feed)
-            if limit is None:
-                if not state.get('last_control_us') or not 0<=now-state['last_control_us']/1e6<=60:
-                    return False
-            elif (not 0 < state.get('first_delivery',0) <= self.worker.spool.written or
-                  now - (state.get('last_data_us') or 0)/1e6 > limit):
+            other = self.active[0][key(feed)]
+            written = self.worker.spool.written
+            if not candidate_ready(feed,state,other,written,written,self.worker.options,now,self.opened):
                 return False
         return True
 
+    async def promote(self):
+        # 相同來源 A/B 退役互斥，等待配額時若候選已重連則重新驗證。
+        sessions = [s.get('session') for s in self.candidate[0].values()]
+        if not await self.worker.schedule.call('switch_permit',self.base['id']):
+            return False
+        if any(not s['connected'] or not s['subscribed'] or s['session']!=expected
+               for s,expected in zip(self.candidate[0].values(),sessions)):
+            return False
+        old,self.active = self.active,self.candidate
+        self.worker.stats.update(self.active[0])
+        self.candidate = self.failed_session = None
+        self.refresh_at = self.expires_at = self.next_refresh(self.opened)
+        self.reason = None
+        self.worker.event(self.base['feeds'][0],'ws_refreshed',group=self.base['id'])
+        await self.close(old)
+        return True
+
     async def refresh(self, now):
-        # 到期只開候選，驗證逾期保留現役；每條線獨立等待其下一個時槽。
-        if not self.refresh_at:
-            self.refresh_at = self.next_refresh(now)
+        # 健康線無例行重建。候選逾時只撤掉候選，故障或硬期限則錯峰重試。
         if self.candidate and self.scheduled_until:
-            if self.ready(now):
-                old,self.active = self.active,self.candidate
-                self.worker.stats.update(self.active[0])
-                self.candidate = None
-                self.worker.event(self.base['feeds'][0],'ws_refreshed',group=self.base['id'])
-                await self.close(old)
-            elif now >= self.scheduled_until:
+            if self.reason is None:
                 await self.close(self.candidate)
                 self.candidate = None
+            elif now>=self.scheduled_until:
+                await self.close(self.candidate)
+                self.candidate = None
+                self.refresh_at = now+30
                 self.worker.event(self.base['feeds'][0],'ws_refresh_timeout',group=self.base['id'])
+            elif self.ready(now):
+                await self.promote()
             if not self.candidate:
                 self.scheduled_until = 0
-        elif now >= self.refresh_at:
-            self.refresh_at = self.next_refresh(now+0.1)
+        elif self.refresh_at is not None and now>=self.refresh_at:
+            self.reason = 'probe' if self.failed_session else 'expiry'
+            self.opened = now
             self.candidate = self.start()
-            self.scheduled_until = now + self.worker.options['candidate_timeout']
+            self.scheduled_until = now+self.worker.options['candidate_timeout']
 
     def start(self):
         # 為此連線獨立配置狀態，以免候選重連清除現役 session。
@@ -79,7 +140,10 @@ class GroupLines:
     def status(self):
         # 控制通道按世代回報候選收訊；舊指令不能停止新的現役連線。
         # 回報 token、候選來源狀態及已完成的操作，讓健康檢查器對應到正確的換線請求。
-        return dict(token=self.token, feeds=self.candidate[0] if self.candidate else {}, completed=self.completed)
+        return dict(token=self.token,feeds=self.candidate[0] if self.candidate else {},completed=self.completed,
+                    active=bool(self.active and any(s['connected'] for s in self.active[0].values())),
+                    candidate=bool(self.candidate and any(s['connected'] for s in self.candidate[0].values())),
+                    suspect=self.failed_session,refresh_at=self.refresh_at,metrics=dict(self.metrics))
 
     async def close(self, line):
         # 取消網路接收並等候連線關閉，已收訊資料仍由 spool 交付。
@@ -112,16 +176,15 @@ class GroupLines:
             return
         if cmd['action'] == 'open' and self.token != cmd['token']:
             await self.close(self.candidate)
+            self.opened = time.time()
             self.candidate = self.start()
             self.token = cmd['token']
         if cmd['action'] == 'promote' and self.token == cmd['token'] and self.candidate:
             if not all(s['connected'] and s['subscribed'] and s['session'] == cmd['new_session']
                        for s in self.candidate[0].values()):
                 return
-            old, self.active = self.active, self.candidate
-            self.worker.stats.update(self.active[0])
-            self.completed, self.token, self.candidate = self.token, None, None
-            await self.close(old)
+            if await self.promote():
+                self.completed,self.token = self.token,None
 
     def command(self,order):
         # 只有控制意圖改變才喚醒群組，健康線可一直等待網路事件。
@@ -144,9 +207,9 @@ class GroupLines:
                 if self.scheduled_until:
                     timeout = 1
                 elif self.order and self.candidate:
-                    timeout = max(0,self.order['expires']-time.time())
+                    timeout = min(2,max(0,self.order['expires']-time.time()))
                 else:
-                    timeout = max(1,self.refresh_at-time.time()) if self.refresh_at else None
+                    timeout = max(0,self.refresh_at-time.time()) if self.refresh_at and not self.order else None
                 try:
                     done,_ = await asyncio.wait([changed,*lines],timeout=timeout,return_when=asyncio.FIRST_COMPLETED)
                     for task in done:

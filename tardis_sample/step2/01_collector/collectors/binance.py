@@ -123,18 +123,15 @@ class Collector(BaseCollector):
     probe_channels = ('trade', 'bookTicker', 'depth@0ms', 'depth@100ms', 'ticker', 'markPrice@1s')
     variant_fields = {('binance', 'depth@100ms'): ({'E'}, 'publication_timestamp_variant')}
     validate_event = staticmethod(validate)
-
-
-
-
-
-
     capability = 'binance_full_sources'
     connection_spacing = .04
     # 僅列出具可靠原生事件身分的來源；身分不等於連續性保證。
     replica_strong_channels = ('trade', 'bookTicker', 'depth@100ms', 'depth@0ms')
     continuity_channels = {'depth@100ms': 'U/u range', 'depth@0ms': 'pu/u predecessor'}
     replica_silence_seconds = {'ticker': 15, 'markPrice@1s': 10}
+    isolated_assets = {('binance-futures','bookTicker'): ('BTC',),
+                       ('binance-futures','depth@0ms'): ('BTC','ETH')}
+    handshake_limits = (240, 4)
     connection_limits = ((300, 300), (1, 5))
     @staticmethod
     def configure(config, market):
@@ -163,7 +160,7 @@ class Collector(BaseCollector):
         return names + (['ticker', 'markPrice@1s', 'openInterest', 'forceOrder'] if market == 'binance-futures' else [])
     @classmethod
     def feeds(cls, config, market):
-        # 展開每個商品／channel 的端點與時間單位，每個來源各自建立連線。
+        # 展開每個商品／channel 的端點與時間單位，由共用分組器依頻率及負載安排連線。
         # 每個 feed 帶有市場、原生商品代碼、channel、可用路由及時間單位。
         result = []
         for symbol in config['symbols']:

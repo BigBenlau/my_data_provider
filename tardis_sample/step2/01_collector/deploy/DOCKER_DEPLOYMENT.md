@@ -1,8 +1,90 @@
 # 固定 A/B 採集部署
 
-主機需要 Bash、Python 3.10+、Docker Engine、Compose v2 和 cron。下列指令從 server 的 Step2 目錄執行。所有資料都在專案相對路徑 `01_collector/output/raw/`。日常採集共十個 worker 和五個固定合併器，分別由兩個 Compose 專案管理。
+主機需要 Bash、Python 3.10+、Docker Engine、Compose v2 和 cron。下列指令從 server 的 Step2 目錄執行。所有資料都在專案相對路徑 `01_collector/output/raw/`。日常採集共十個 worker 和五個固定合併器，採集與合併使用獨立專案，Binance 獨立起算後另有自己的合併專案。
 
 批次指標與交接紀錄中的路徑相對於各自 JSON 所在目錄。例如 `.rotation.json` 的 `new` 是批次目錄名，`release.json` 的 `merged` 通常是 `../merged`。設定指紋使用 `exchange_info/<市場>.json` 和來源內容摘要。Compose 主機掛載以 `01_collector/deploy/compose.yaml` 所在目錄為基準。容器內掛載點由 Docker 指定。以下 cron 範例從執行帳號的家目錄起算。
+
+## 已有兩代同時採集
+
+以下流程適用於原批 `20261202T181636Z-0192151e` 與中間批 `20261207T142859Z-0f22f63b` 仍由同一份 `.rotation.json` 交接的主機。程式讀取登記的批次及容器，不依名稱猜測。**保留兩代收集中的容器及資料**。進行版本更新時只暫停舊的輪換排程，以免 Git 切換途中由舊程式推進交接。不要執行 `start`、`--retry-empty`、`compose down` 或手動移除 SQLite、WAL、封段。
+
+### 1. 更新並預覽
+
+以 `mc05427` 從 server 的 `tardis_sample/step2` 執行。預覽只查核目前掛載、容器身分、排程可寫性、歸檔及訂閱。沒有新建目錄、資料庫或容器。尚未正式登記時，預覽的候選批次名稱僅供參考。
+
+```bash
+(
+  set -eu
+  test "$(id -u):$(id -g)" = 1001:1001
+  git pull --ff-only origin main
+  git log -1 --oneline
+  docker compose version
+  df -h 01_collector/output/raw
+  python3 01_collector/01_collect.py plan
+  python3 01_collector/01_collect.py rotate --upgrade-overlap --fresh-archive binance --dry-run
+)
+```
+
+核對 `status=preview`、`old`、`current`、`fresh_archive=binance` 及五個交易所。必須是原交接仍存在、Binance 仍在 overlap、原來的中間批與共享 `/quota` 掛載符合登記的情況。若檢查失敗，保留現場，先解決錯誤列出的掛載、權限或版本問題。已完成首次升級時會回報 `complete`。
+
+### 2. 啟動一次並定期推進
+
+```bash
+python3 01_collector/01_collect.py rotate --upgrade-overlap --fresh-archive binance
+python3 01_collector/01_collect.py status
+```
+
+第一次執行會保存 `target`、設定、程式指紋和建置的映像 ID。此後以同一使用者在 `crontab -e` 放入[定期輪換](#定期輪換與磁碟回收)的單一 `rotate` 排程。**每次指令只推進一輪**，沒有 cron 時手動執行 `python3 01_collector/01_collect.py rotate` 可接續。監察命令只查詢，無法代替輪換排程。
+
+- Binance 先在 `fresh-<target>/binance` 建立獨立合併器、歸檔 ID 及從 1 起的正式序號。第一筆正式原文的接收時間決定起點。共用舊出口資料庫，另行登記新歸檔的快照任務。新側以同一把持久租約接手 OI，保留原有間距。只認可新歸檔的 8 份深度快照、相應更新邊、4 路 OI，以及新 A/B 各自已驗證的輸入。兩席各自本次程序的第一筆行情也須通過歸檔驗證。達標且兩席已實際收訊至少十分鐘，才分別停止原批和中間批 Binance。兩代舊席停妥及封尾後，以同檔案系統的原子交換切換 `merged/binance`。舊固定入口移到 `preserved-<target>/binance`，原批維持原位，保留既有引用、工作庫和待驗證段。**不補舊積壓，也不回收舊 Binance 工作庫。**
+- Bybit、OKX、Coinbase、Upbit 延續正式 `run_id` 和 `seq`。可完成的上一輪先交接。需要新候選時，同時啟動該家 A/B，沿用原合併專案更新唯一寫入者。Coinbase 先預留每商品的訂閱容量，重複 heartbeat 過多時等待第一代安全退出。舊批僅在完成緩衝、排空及驗證後回收，歷史 `manifest.json`、`archive/` 和共用排程保留。
+- 新部署使用當前非 root 帳號寫檔。第一代既有目錄的離線封尾和驗證回收沿用原容器的檔案身分。不要更動正在使用的共用排程所有權。升級依交易所逐家進行，若前一家尚未完成，後面仍在舊部署繼續採集。舊兩代尚在運行時總數會高於平日 15 個。
+- 全部交接成功後，`<target>/upgrade-receipts.json` 留下各家的容器身分、映像、歸檔及交付收據，切換 `.active-run.json` 後移除交接紀錄。之後正常每日輪換使用同一組固定合併器。
+
+### 3. 監察及中斷恢復
+
+```bash
+python3 01_collector/01_collect.py status --watch 10
+python3 01_collector/01_collect.py status --exchange binance --json | python3 -m json.tool
+journalctl -t step2-rotate -n 20
+```
+
+按 Ctrl+C 結束觀察。交接中，`status` 優先報告已掛入的候選；02 在切換前仍讀原固定入口。首份封段約需一分鐘，之後有 300 秒緩衝，另加合併及核驗時間。初期的等待收據可正常出現。
+
+| 看到的情況 | 可執行的恢復步驟 |
+|---|---|
+| 建置或啟動中斷，`launching` 未完成 | 排除 Docker 或磁碟問題，保持同一版本及 UID，再執行 `rotate`。程式沿用同一批次、專案和已建置映像。 |
+| `overlap` 持續等待 | 查看 `waiting`、`status --json`、新舊兩側心跳、實際封段及已驗證輸入。等待配額、WS 恢復或 REST 收據。缺口快照無法接合時只重排該商品。不要手動停舊席。 |
+| `switching` 遇到鎖佔用 | 讓既有 02 重播結束，下輪接續。若交換已生效而尚未改回舊批連結，重試會核對新舊身分並完成連結。不要手動移動這些目錄。 |
+| `buffer` 長時間不前進 | 核對舊席 `sealed.json`、歸檔錯誤、待驗證封段及舊前綴完成收據。驗證失敗時原檔保留，排除根因再執行 `rotate`。 |
+| 身分、路徑、程式雜湊或映像不符 | 中止自動推進，核對登記的完整容器 ID、checkout 及掛載。恢復同一版本和掛載再續跑。保留已有收訊，不可重置 journal 強行通過。 |
+
+切換後至少觀察 30 分鐘，再驗收完整一輪每日換批。穩態目標為 15 個容器及 74 條現役 WS。檢查 `Down` 是否有持續未解決項目、`archive.verified_through_seq` 是否前進、`archive.pending_inputs` 與 `lag_seconds` 是否持續擴大。配額的 `windows.300`、`next_at`、各席 `loop_lag_ms`、`queue_peak`、`pending_bytes`、`docker` 記憶體及重啟次數要一併看。以相同批次及程序的兩次 `workers.*.lines.*.metrics.pings_sent` 總數差除觀察分鐘數，核對每分鐘主動探測低於原先約 948 次的四分之一。換批及重啟時分段計算。不要把服務端要求的 Pong 計成主動探測。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import json, os
+from itertools import chain
+p = Path("01_collector/output/raw")
+j = p/".rotation.json"
+job = json.loads(j.read_text()) if j.exists() else {}
+target = job.get("target") or job.get("new") or json.loads((p/".active-run.json").read_text())["path"]
+owner = os.getuid(), os.getgid()
+for root in (p/target, p/"merged", (p/"merged/binance").resolve()):
+    if not root.exists():
+        continue
+    wrong = []
+    for f in chain([root], root.rglob("*")):
+        try:
+            st = f.lstat()
+        except FileNotFoundError:
+            continue
+        if (st.st_uid, st.st_gid) != owner:
+            wrong.append(os.path.relpath(f))
+    print(os.path.relpath(root), "擁有者異常", len(wrong), wrong[:5])
+PY
+```
 
 ## 啟動
 
@@ -10,7 +92,7 @@
 python3 01_collector/01_collect.py plan
 ```
 
-**已有舊 A/B 在運行時，直接按下一節交接。** 空白部署才執行以下命令。它使用目前 checkout 建置，按目前帳號的 UID/GID 寫檔。重複啟動相同版本和設定會沿用當前批次。`--markets`、`--symbols` 篩選測試另用獨立資料目錄，避免污染全量歸檔。
+**已有兩代重疊時按上節操作。只有一批舊 A/B 尚未開始交接時，使用下一節。** 空白部署才執行以下命令。它使用目前 checkout 建置，按目前帳號的 UID/GID 寫檔。重複啟動相同版本和設定會沿用當前批次。`--markets`、`--symbols` 篩選測試另用獨立資料目錄，避免污染全量歸檔。
 
 ```bash
 python3 01_collector/01_collect.py start
@@ -29,17 +111,18 @@ python3 01_collector/01_collect.py rotate --from "$OLD"
 `rotate` 每次推進一輪。用 `crontab -e` 加入以下一行，交接進行中也繼續執行。可用 `journalctl -t step2-rotate -n 20` 看結果。變更程式或訂閱時可用 `rotate --from <當前批次>` 立即啟動交接。新設定須涵蓋現有來源。
 
 ```cron
-*/5 * * * * cd ben/my_data_provider/tardis_sample/step2 && python3 01_collector/01_collect.py rotate 2>&1 | logger -t step2-rotate
+* * * * * cd ben/my_data_provider/tardis_sample/step2 && python3 01_collector/01_collect.py rotate 2>&1 | logger -t step2-rotate
 ```
 
 | 階段 | 依據及操作 |
 |---|---|
 | `collecting` | 目前批次未滿 24 小時。`next_rotation` 是下次到期的 Unix 秒數。 |
+| `queued` | 等待本家到期及前一家完成。不建立沒有 worker 的輸入水位。 |
 | `overlap` | 新 A/B 與舊 A/B 同時運行。各家檢查掛載、映像、探針、WS 訂閱、常態行情落盤、稀疏訂閱心跳、共用 REST 成功及新兩席已驗證交付。全副本段亦須指向有效正式序號。 |
 | `buffer` | 只停通過上述檢查那家舊 A/B，等 300 秒，繼續排空所有封段。固定合併器維持運行。首次升級另用舊映像完成舊歸檔，待固定入口確認接收末筆後才回收。 |
 | `complete` | 每席游標、最後封段、已驗證序號和 spool 一致後回收舊 spool 及舊容器。全部完成才切換 `.active-run.json` 並清理舊專案的空網路。 |
 
-交接中最多有 20 個 worker 和 5 個固定合併器。首次從舊架構接手時會暫時多 5 個舊合併器。`.rotation.json` 保存每家 `phase`、`waiting` 和 `errors`。有失敗時修復所列問題，再執行 `python3 01_collector/01_collect.py rotate`。同一交接會沿用已登記的新批次及映像。
+日常輪換同時僅處理一家。滿 24 小時的新舊席位至少重疊收訊十分鐘，同映像時一般共 12 個 worker 和 5 個固定合併器。第一次從單一舊批次接手時，會暫時有 20 個 worker 和 10 個合併器。`.rotation.json` 保存每家 `phase`、`waiting` 和 `errors`。有失敗時修復所列問題，再執行 `python3 01_collector/01_collect.py rotate`。同一交接會沿用已登記的新批次及映像。
 
 **首次升級的舊資料需保留。** 已驗證的歷史前綴沿用舊 `run_id`、序號範圍和摘要。交接期間只把新側獨有行情、不同版本及舊原文引用寫入新日檔。舊批結案後，逐段重算歸檔摘要、驗證 spool 和輸入游標，匯出 `_state/incidents.jsonl.gz`，才移除舊 `merge.sqlite`、`index_archive.sqlite` 和舊 spool。`_state/reclaim.json` 記錄結果與 `removed_bytes`。舊版原有 `schedule.sqlite` 仍服務所有新席位，`schedule-owner.json` 標示已移交。請保留該庫和舊 `manifest.json`、完整 `archive/`，備份時保留相對位置。舊庫約 199 GiB 的實際回收量以 server 收據為準。
 
@@ -55,20 +138,27 @@ python3 01_collector/01_collect.py rotate --from 01_collector/output/raw/2026120
 
 ## 觀察一個批次
 
-下列命令僅用於觀察。首次交接尚未完成時優先顯示候選。啟動、交接一律使用 `01_collect.py`，讓程式設定每個交易所的共用排程掛載。
+用 `status` 查實際角色及其掛載對應的健康檔。以下 Compose 輔助命令僅用於全批已切換、沒有交接作業時的觀察和維護。固定合併器可能分屬兩個專案。
 
 ```bash
+python3 01_collector/01_collect.py status
 RAW=01_collector/output/raw
-BATCH="$(python3 -c 'from pathlib import Path; import json,os,sys; p=Path(sys.argv[1]); j=p/".rotation.json"; print(os.path.relpath(p/(json.loads(j.read_text())["new"] if j.exists() else json.loads((p/".active-run.json").read_text())["path"])))' "$RAW")"
-PROJECT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["project"])' "$BATCH/release.json")"
-MERGER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["merger_project"])' "$BATCH/release.json")"
+BATCH=$(python3 -c 'import json,os; p="01_collector/output/raw"; print(os.path.relpath(os.path.join(p,json.load(open(p+"/.active-run.json"))["path"])))')
+release() { python3 -c 'import sys,json; r=json.load(open(sys.argv[1])); print(r.get("merger_projects",{}).get("binance",r["merger_project"]) if sys.argv[2]=="binance" else r[sys.argv[2]])' "$BATCH/release.json" "$1"; }
+PROJECT=$(release project)
+MERGER=$(release merger_project)
+BINANCE_MERGER=$(release binance)
 export DATA_ROOT="../../$BATCH" MERGED_ROOT="../../$RAW/merged" RAW_ROOT="../../$RAW"
 dc() { docker compose -p "$PROJECT" -f 01_collector/deploy/compose.yaml "$@"; }
-dm() { docker compose -p "$MERGER" -f 01_collector/deploy/compose.yaml "$@"; }
+dbin() { docker compose -p "$BINANCE_MERGER" -f 01_collector/deploy/compose.yaml "$@"; }
+dm() {
+  docker compose -p "$MERGER" -f 01_collector/deploy/compose.yaml "$@" || return
+  if [ "$MERGER" != "$BINANCE_MERGER" ]; then dbin "$@"; fi
+}
 dc ps
 dm ps
 dc logs --tail 30 binance-a binance-b
-dm logs --tail 30 binance
+dbin logs --tail 30 binance
 python3 -m json.tool "$RAW/merged/binance/_state/archive-health.json"
 ```
 
@@ -82,7 +172,7 @@ python3 -m json.tool "$RAW/merged/binance/_state/archive-health.json"
 docker inspect -f '{{.Name}} {{.State.Health.Status}} failures={{.State.Health.FailingStreak}}{{range .State.Health.Log}}{{println}}{{.End}} {{.Output}}{{end}}' "$(dc ps -q binance-a)"
 dc exec -T binance-a python /app/step2/01_collector/ops/capture_health.py --input /data --slot A
 dc exec -T binance-b python /app/step2/01_collector/ops/capture_health.py --input /data --slot B
-dm exec -T binance python /app/step2/01_collector/ops/capture_health.py --input /data --archive
+dbin exec -T binance python /app/step2/01_collector/ops/capture_health.py --input /data --archive
 ```
 
 | 觀察結果 | 處理方式 |
@@ -96,7 +186,7 @@ dm exec -T binance python /app/step2/01_collector/ops/capture_health.py --input 
 
 ## 暫停與恢復
 
-一般換批由 `rotate` 完成。需要整體暫停時，先確定沒有正在交接的 `.rotation.json`，暫停該 cron，使用 `dc stop -t -1` 等待 worker 封尾。保留固定合併器運行，讓最後一段通過緩衝及驗證。確認 `pending_inputs` 與 `pending_segments` 都歸零，再用 `dm stop -t -1`。恢復時先 `dm start` 再 `dc start`，確認穩定後恢復 cron。刻意停止兩席期間沒有行情保障。固定入口不執行 `--finalize` 或手動 `reclaim`。
+一般換批由 `rotate` 完成。不要用這些觀察用的 Compose 環境執行 `up` 或重建服務。需要整體暫停時，先確定沒有正在交接的 `.rotation.json`，暫停該 cron，使用 `dc stop -t -1` 等待 worker 封尾。保留固定合併器運行，讓最後一段通過緩衝及驗證。確認 `pending_inputs` 與 `pending_segments` 都歸零，再用 `dm stop -t -1`。恢復時先 `dm start` 再 `dc start`，確認穩定後恢復 cron。刻意停止兩席期間沒有行情保障。固定入口不執行 `--finalize` 或手動 `reclaim`。
 
 ## 收集歷史日誌與回收容器
 

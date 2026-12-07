@@ -15,6 +15,8 @@ class Collector(BaseCollector):
     replica_silence_seconds = {}
     # 平攤同一出口的握手，避免同時建立多條新線。
     connection_spacing = .35
+    handshake_limits = (300, 3)
+    idle_seconds = 60
     connection_limits = ((1, 4),)
     @staticmethod
     def ws_asset(symbol):

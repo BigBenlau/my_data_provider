@@ -1,5 +1,6 @@
 """OKX 現貨及永續的逐筆成交、深度、BBO、清算與衍生品 ticker 來源。"""
 from decimal import Decimal
+import time
 from common.okx import classify
 from ..runtime.network.transport import BaseCollector, decode_frame
 
@@ -16,6 +17,8 @@ class Collector(BaseCollector):
     replica_strong_channels = ('trades-all', 'books', 'bbo-tbt')
     continuity_channels = {'books': 'prevSeqId/seqId with reset'}
     replica_silence_seconds = {'books': 65}
+    handshake_limits = (450, 2)
+    idle_seconds = 20
     connection_limits = ((1, 2),)
     @staticmethod
     def default_symbols(market):
@@ -61,8 +64,13 @@ class Collector(BaseCollector):
         from ..storage.raw import json_text
         obj = decode_frame(raw, parse_float=Decimal)
         if not isinstance(obj, dict) or obj.get('arg', {}).get('channel') != 'liquidation-orders' or 'data' not in obj:
-            yield raw, False
+            yield raw, False, obj
             return
+        # 有效的市場級傳輸可證明存活；未選商品不計入任何一席的行情或交付。
+        if obj['arg'].get('instType')=='SWAP' and obj.get('data') and 'stats' in state:
+            stamp = time.time_ns()//1000
+            for value in state['stats'].values():
+                value['last_activity_us'] = stamp
         initial = state.get('liquidation_session') != session
         state['liquidation_session'] = session
         selected = {}
@@ -70,7 +78,8 @@ class Collector(BaseCollector):
             if item['instId'] in symbols:
                 selected.setdefault(item['instId'], []).append(item)
         for items in selected.values():
-            yield (raw if len(items) == len(obj['data']) else json_text(dict(obj, data=items))), initial
+            message = dict(obj,data=items)
+            yield (raw if len(items)==len(obj['data']) else json_text(message)),initial,message
 
     @staticmethod
     def replica_symbol(obj, channel):

@@ -7,13 +7,15 @@ import threading
 from ...storage.delivery import database
 from ..redundancy import stable_json
 from .transport import adapter
+from .handshake import acquire
 
 
 class Schedule:
     """由所有 worker 共用的排程；SQLite 交易只包配額計算，不包網路請求。"""
-    def __init__(self, path, config):
+    def __init__(self, path, config, archive_id=None):
         # 保存配置上限，實際 exchangeInfo 只能降低允許量，不越過使用者預算。
         # 共用 SQLite 登記任務租約、用量視窗及路由結果，使兩個 worker 可協調派送。
+        self.archive_id = archive_id
         self.config = config; self.db = database(path); self.lock = threading.RLock()
         self.epoch = time.time(); self.monotonic = time.monotonic()
         self.db.executescript('''
@@ -26,9 +28,13 @@ class Schedule:
         CREATE TABLE IF NOT EXISTS routes(id TEXT,endpoint TEXT,good INTEGER,cooldown REAL,PRIMARY KEY(id,endpoint));
         CREATE TABLE IF NOT EXISTS rate_windows(market TEXT,kind TEXT,period INTEGER,capacity INTEGER,
             PRIMARY KEY(market,kind,period));
+        CREATE TABLE IF NOT EXISTS startup(archive,id,market,symbol,due,lease DEFAULT 0,owner,request_id,success,
+            PRIMARY KEY(archive,id)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS progress(id TEXT PRIMARY KEY,last_success REAL);
         ''')
         self.initialize()
+        self.fresh = bool(archive_id and self.db.execute('SELECT 1 FROM startup WHERE archive=? LIMIT 1',(archive_id,)).fetchone())
+        self.next_transfer = 0
         # 同一批次的訂閱固定，只有已登記 REST 任務時才需要 worker 領取租約。
         self.has_rest_jobs = self.db.execute('SELECT 1 FROM jobs LIMIT 1').fetchone() is not None
 
@@ -102,6 +108,15 @@ class Schedule:
         self.db.execute('INSERT INTO usage VALUES(?,?,?,?)', (scope, now, weight, int(regular)))
         return True
 
+    def telemetry(self):
+        # 在背景執行緒讀取既有排程，status 只需開啟已發布的 JSON。
+        from .handshake import budget
+        plan = budget(self.db,self.config,self.now())
+        rest = dict(self.db.execute('SELECT id,last_success FROM progress'))
+        if self.fresh:
+            rest.update(self.db.execute('SELECT id,success FROM startup WHERE archive=?',(self.archive_id,)))
+        return dict(quota=plan,rest=rest)
+
     def pause_ws(self,seconds):
         # 429 與主動錯峰共用同一出口閘門，較晚的冷卻期限優先。
         # 使用持久的下一次握手時刻，讓另一個 worker 也遵守同一冷卻時間。
@@ -114,34 +129,68 @@ class Schedule:
         self.db.execute('INSERT INTO cooldown(scope,until) VALUES(?,?) ON CONFLICT(scope) '
                         'DO UPDATE SET until=max(until,excluded.until)',('ws-handshake',until))
 
-    def connection(self, market):
-        # 連線嘗試預算跨 A/B/C 共用，避免同時重連突破 IP 配額。
-        # 在同一交易內核對嘗試次數並登記花費，避免兩路同時看到最後一個名額。
-        self.db.execute('BEGIN IMMEDIATE')
-        try:
-            gate = self.db.execute("SELECT until FROM cooldown WHERE scope='ws-handshake'").fetchone()
-            if gate and gate[0] > self.now():
-                self.db.rollback()
-                return False
-            limits = [(300, self.config['redundancy']['ws_attempts_per_5min']), *adapter(market).connection_limits]
-            result = all(self.available(f'ws:{self.config["family"]}:{period}:{cap}', 1, cap, period) for period, cap in limits)
-            if result:
-                if adapter(market).connection_spacing:
-                    self.ws_gate(self.now()+adapter(market).connection_spacing)
-                self.db.commit()
-            else: self.db.rollback()
-            return result
-        except BaseException:
-            self.db.rollback(); raise
+    def connection(self, market, priority=0):
+        # 保留單次布林判定供非等待式檢查使用。
+        return self.connection_delay(market,priority)==0
+
+    def connection_delay(self, market, priority):
+        # 正式收訊程序取得延遲後直接休眠，不重複輪詢共用資料庫。
+        return acquire(self,market,priority)
+
+    def prepare_fresh(self, archive_id):
+        # 舊版只掃 jobs。新歸檔獨立暖機仍共用權重、冷卻、並行限制和請求租約。
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO startup(archive,id,market,symbol,due) '
+                            "SELECT ?,id,market,symbol,? FROM jobs WHERE channel='depthSnapshot'",
+                            (archive_id,self.now()))
+
+    def transfer_oi(self, now):
+        # 原請求未完成時不改 owner，釋放後在下一次到期前交給新歸檔，不改輪詢間距。
+        self.next_transfer = now+1
+        with self.db:
+            self.db.execute("UPDATE jobs SET lease=max(?,due)+5 WHERE channel='openInterest' "
+                            "AND owner IS NULL AND due IS NOT NULL AND lease<=?",(now,now))
+
+    def claim_snapshot(self, owner, ready, now):
+        # 先有新線深度才拿獨立快照，過期租約可由同一歸檔的另一席接手。
+        rows = self.db.execute('SELECT id,market,symbol FROM startup WHERE archive=? AND success IS NULL '
+                               'AND due<=? AND lease<=? ORDER BY due,id',(self.archive_id,now,now))
+        for name,market,symbol in rows:
+            channel = 'depthSnapshot'
+            if not ready or not ready(market,symbol,channel) or not self.reserve(market,channel,1):
+                continue
+            request = uuid.uuid4().hex
+            self.db.execute('UPDATE startup SET owner=?,lease=?,request_id=? WHERE archive=? AND id=?',
+                            (owner,now+self.config['rest_timeout']+15,request,self.archive_id,name))
+            return dict(id=name,market=market,symbol=symbol,channel=channel,interval=None,request_id=request,warmup=True)
+
+    def switch_permit(self, group):
+        # 只在候選已達標時登記退役，避免兩席同時關掉同組現役線。
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            now = self.now()
+            return bool(self.db.execute('INSERT INTO cooldown(scope,until) VALUES(?,?) ON CONFLICT(scope) '
+                                        'DO UPDATE SET until=excluded.until WHERE until<=?',
+                                        ('retire:'+group,now+30,now)).rowcount)
 
     def claim(self, owner, ready=None):
         # 每次派送才扣權重；逾時租約保守重試，不退回已消耗預算。
         now = self.now()
-        if not self.ready_jobs(now): return None
+        if self.fresh and now>=self.next_transfer:
+            self.transfer_oi(now)
+        warm = self.fresh and self.db.execute('SELECT 1 FROM startup WHERE archive=? AND success IS NULL '
+                                              'AND due<=? AND lease<=? LIMIT 1',(self.archive_id,now,now)).fetchone()
+        if not warm and not self.ready_jobs(now): return None
         # 回傳帶 owner 與請求識別的任務；取得租約後才可向交易所送出要求。
         self.db.execute('BEGIN IMMEDIATE')
         try:
-            active = self.db.execute('SELECT count(*) FROM jobs WHERE lease>?', (now,)).fetchone()[0]
+            active = self.db.execute('SELECT (SELECT count(*) FROM jobs WHERE lease>? AND owner IS NOT NULL)'
+                                     '+(SELECT count(*) FROM startup WHERE lease>?)',(now,now)).fetchone()[0]
+            if warm and active < self.config['redundancy']['rest_concurrency']:
+                job = self.claim_snapshot(owner,ready,now)
+                if job:
+                    self.db.commit()
+                    return job
             rows = [] if active >= self.config['redundancy']['rest_concurrency'] else self.ready_jobs(now)
             for name, market, symbol, channel, interval, priority in rows:
                 if ready and not ready(market, symbol, channel): continue
@@ -159,6 +208,10 @@ class Schedule:
         # 各優先佇列都取一批，避免五百個等配額的快照擋住較輕的 OI。
         # 只考慮已到期且可再領取的工作，再交由 claim 核對來源是否就緒。
         rows = []
+        if self.fresh:
+            # 空閒租約把下一次 OI 留給新 A/B。舊程式只看 lease，若新側全部失聯可在寬限後接管。
+            rows.extend(self.db.execute("SELECT id,market,symbol,channel,interval,priority FROM jobs WHERE "
+                                        "channel='openInterest' AND due<=? AND lease>? AND owner IS NULL",(now,now)))
         for priority in (0, 1):
             rows.extend(self.db.execute('SELECT id,market,symbol,channel,interval,priority FROM jobs WHERE due<=? AND lease<=? AND priority=? ORDER BY due LIMIT 100', (now, now, priority)).fetchall())
         return rows
@@ -166,6 +219,9 @@ class Schedule:
     def reserve(self, market, channel, priority):
         # 所有限制視窗須一次通過；回滾失敗嘗試，避免部分扣額造成假壅塞。
         policy = adapter(market).rest_policy
+        hold = self.db.execute('SELECT until FROM cooldown WHERE scope=?',('rest-hold:'+market,)).fetchone()
+        if hold and hold[0]>self.now():
+            return False
         cost = policy.cost(market, channel)
         self.db.execute('SAVEPOINT quota')
         if priority:
@@ -190,14 +246,21 @@ class Schedule:
             owned = self.db.execute('SELECT due FROM jobs WHERE id=? AND owner=? AND request_id=?',
                                     (job['id'], owner, job['request_id'])).fetchone()
             if cooldown:
-                self.db.execute('INSERT INTO cooldown VALUES(?,?,-1) ON CONFLICT(scope) DO UPDATE SET until=max(until,excluded.until),used=-1',
-                                ('rest:' + market, now + cooldown))
+                self.db.executemany('INSERT INTO cooldown VALUES(?,?,-1) ON CONFLICT(scope) DO UPDATE SET '
+                                    'until=max(until,excluded.until),used=-1',
+                                    [(prefix+market,now+cooldown) for prefix in ('rest:','rest-hold:')])
             elif headers:
                 value = {k.lower(): v for k, v in headers.items()}.get(adapter(market).rest_policy.used_weight_header)
                 if value is not None:
-                    self.db.execute('INSERT INTO cooldown VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET used=CASE WHEN until=excluded.until THEN max(used,excluded.used) ELSE excluded.used END,until=excluded.until',
-                                    ('rest:' + market, (int(now) // 60 + 1) * 60, int(value)))
+                    self.db.execute('INSERT INTO cooldown VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET used=CASE WHEN until=excluded.until THEN max(used,excluded.used) ELSE excluded.used END,until=excluded.until '
+                                    'WHERE used<>-1 OR until<=?',
+                                    ('rest:' + market, (int(now) // 60 + 1) * 60, int(value),now))
             # 過期租約的回應仍計入 IP 限流，但不得完成別人的新任務。
+            if job.get('warmup'):
+                self.db.execute('UPDATE startup SET owner=NULL, lease=0, due=?,success=? WHERE archive=? AND id=? '
+                                'AND owner=? AND request_id=?',(now+max(5,cooldown),now if success else None,
+                                self.archive_id,job['id'],owner,job['request_id']))
+                return
             if not owned: return
             if success: self.db.execute('INSERT OR REPLACE INTO progress VALUES(?,?)', (job['id'], now))
             interval = job['interval'] if success else max(5, cooldown)
@@ -205,8 +268,10 @@ class Schedule:
             # 若租約期間又收到缺口，完成舊快照後仍需再派一次。
             if owned[0] == 0 and success:
                 due = now
-            self.db.execute('UPDATE jobs SET due=?,owner=NULL,lease=0,priority=CASE WHEN ? THEN 0 ELSE priority END WHERE id=? AND owner=? AND request_id=?',
-                            (due, success and owned[0] != 0, job['id'], owner, job['request_id']))
+            lease = due+5 if self.fresh and job['channel']=='openInterest' and due is not None else 0
+            self.db.execute('UPDATE jobs SET due=?,owner=NULL,lease=?,priority=CASE WHEN ? THEN 0 ELSE priority END '
+                            'WHERE id=? AND owner=? AND request_id=?',
+                            (due,lease, success and owned[0] != 0, job['id'], owner, job['request_id']))
 
     def metadata(self, market, data):
         # 封存交易所限額及商品清單；未上市商品明確拒絕，不用空資料冒充成功。

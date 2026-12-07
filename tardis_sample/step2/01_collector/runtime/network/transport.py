@@ -75,6 +75,9 @@ class BaseCollector:
     replica_group_limit = 100
     continuity_channels = {}
     replica_silence_seconds = {}
+    isolated_assets = {}
+    idle_seconds = 45
+    fixed_ping = False
     connection_spacing = 0
     connection_limits = ((300, 150),)
     optional_channels = ()

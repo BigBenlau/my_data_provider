@@ -37,7 +37,7 @@ class CollectorDefaultsTests(unittest.TestCase):
     def test_default_and_filtered_plan(self):
         # 預設全收四幣八市場，選幣時仍按各家的原生商品命名。
         plan = self.plan()
-        expected = {'binance':(48,27),'bybit':(32,24),'okx':(48,34),'coinbase':(12,9),'upbit':(8,6)}
+        expected = {'binance':(48,12),'bybit':(32,8),'okx':(48,12),'coinbase':(12,3),'upbit':(8,2)}
         self.assertEqual({k:(p['sources'],p['websocket_groups']) for k,p in plan.items()},expected)
         config = json.loads((settings.COLLECTOR_ROOT/'settings.json').read_bytes())
         self.assertEqual(config['tokens'],['BTC','ETH','SOL','GRT'])
