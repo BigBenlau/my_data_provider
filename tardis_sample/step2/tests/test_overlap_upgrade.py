@@ -130,7 +130,7 @@ class UpgradeTests(unittest.TestCase):
         publish(first/'manifest.json',dict(run_id=oldid,config=cfg))
         cohorts.attach(middle,fixed,cfg)
         manifest = read(fixed/'manifest.json')
-        publish(fixed/'manifest.json',dict(manifest,predecessor=dict(run_id=oldid)))
+        publish(fixed/'manifest.json',dict(manifest,predecessor=dict(run_id=oldid,path=first.relative_to(self.base).as_posix())))
         publish(fixed/'_state/quota.json',dict(path=str(quota.parent.relative_to(self.base))))
         for name,folder,owner,archive in [('first',first,'first',first),('mid',middle,'merge',fixed)]:
             items = [container(name,family+'-'+s.lower(),folder,'capture','--exchange',family,'--slot',s,'--output','/data')
@@ -286,6 +286,171 @@ class UpgradeTests(unittest.TestCase):
             files['01_collector/deploy/compose.yaml'] = 'changed'
             with self.assertRaisesRegex(ValueError,'checkout'):
                 upgrade.verify_release(self.target,up)
+
+    def sealed_previous(self, job, ex, age=900):
+        # 還原第一代停收封尾後的現場。兩席有不同的最終序號，原合併器仍運行。
+        root = self.old/ex
+        prior = job['families'][ex]
+        prior.update(phase='buffer',after=time.time()-age+300)
+        publish(root/'manifest.json',dict(read(root/'manifest.json'),status='running'))
+        self.stop([prior['roles'][s] for s in 'AB'])
+        for s,last in zip('AB',(243321635,243361530)):
+            path = root/'workers'/s/'sealed.json'
+            stamp = time.time()-age
+            publish(path,dict(read(path),boundary=stamp,last=last))
+            os.utime(path,(stamp,stamp))
+
+    def stalled_upgrade(self):
+        # 建立真實交接檔、掛載及容器身分，第三代 A/B 正常，只有正式合併器因 legacy 等待而不健康。
+        self.items = self.inventory()
+        self.journal = self.base/'.rotation.json'
+        job = upgrade.read_deployment(self.journal)
+        with patch.object(engine,'containers',return_value=self.items):
+            up = job['upgrade'] = upgrade.preflight(self.base,job)
+        job['target'] = str(self.target)
+        _,project = upgrade.batch_directory(self.base/'.active-run.json',self.target,up['settings'])
+        up.update(project=project,image='new-image')
+        up['families']['binance']['phase'] = 'complete'
+        upgrade.provision(self.base,job,up)
+        self.sealed_previous(job,'bybit')
+        rec = up['families']['bybit']
+        archive = self.base/'merged/bybit'
+        cohorts.attach(self.target/'bybit',archive,old.group_config('bybit'))
+        writer = next(c for c in self.items if c['Id']==rec['roles']['merge']['id'])
+        writer.update(Id='replacement-writer',Image=up['image'])
+        writer['State']['Health']['Status'] = 'unhealthy'
+        for slot in 'AB':
+            item = container(project,'bybit-'+slot.lower(),self.target/'bybit','capture','--exchange','bybit',
+                             '--output','/data','--slot',slot)
+            item['Image'] = up['image']
+            item['Mounts'].append(dict(Destination='/quota',Type='bind',RW=True,Source=str(self.old/'bybit/_state')))
+            self.items.append(item)
+        rec.update(phase='overlap',archive_id=rec['previous_archive'],
+                   target_roles=engine.running_roles(self.target,'bybit',self.items,project))
+        publish(archive/'_state/archive-health.json',dict(ok=True,verified_through_seq=317000000))
+        upgrade.publish_deployment(self.journal,job)
+        return job
+
+    def legacy_offline(self, root, image, user, *cmd):
+        # 驗證結案使用第一代映像，回收另用新映像。實際檔案是下一輪 cron 的唯一依據。
+        self.assertEqual(root.parent,self.old)
+        m = read(root/'manifest.json')
+        if cmd[0]=='merge-once':
+            self.assertEqual((image,cmd),('image',('merge-once','--buffer-seconds','300','--finalize')))
+            publish(root/'manifest.json',dict(m,status='stopped',raw_records=316829659))
+            publish(root/'_state/archive-health.json',dict(ok=True,verified_through_seq=316829659))
+        else:
+            self.assertEqual((image,cmd),('new-image',('reclaim',)))
+            publish(root/'_state/reclaim.json',dict(run_id=m['run_id'],status='complete',removed_bytes=123))
+
+    def test_buffer_closes_before_merger_health_but_reclaim_and_retirement_still_wait(self):
+        # Bybit 原事故。新版不健康時必須釋放排序水位，不能提前刪原庫或停止第二代。
+        job = self.stalled_upgrade()
+        prior = job['families']['bybit']
+        tick = lambda: rotation.tick(self.base,None,24)['exchanges']['bybit']
+        with (patch.object(engine,'containers',return_value=self.items),
+              patch.object(engine,'stop',side_effect=self.stop) as stopped,
+              patch.object(engine,'offline',side_effect=self.legacy_offline) as offline,
+              patch.object(engine,'remove_stopped') as removed):
+            result = tick()
+            self.assertIn('merge: replacement container unhealthy',result['waiting'][0])
+            self.assertEqual((result['phase'],result['legacy_phase'],result['legacy_finalized_seq']),
+                             ('overlap','finalized',316829659))
+            self.assertEqual(tick(),result)
+            stopped.assert_called_once_with([prior['roles']['merge']])
+            self.assertEqual(offline.call_count,1)
+            removed.assert_not_called()
+            proof = self.base/'merged/bybit/_state/predecessor-complete.json'
+            with (patch.object(upgrade,'readiness',return_value=[]),
+                  patch.object(rotation,'readiness',return_value=['second pair stays'])):
+                for rid,seq in (('wrong',316829659),(prior['old_id'],316829658)):
+                    publish(proof,dict(run_id=rid,last=seq))
+                    self.assertIn('predecessor',tick()['waiting'][0])
+                self.assertEqual(offline.call_count,1)
+                removed.assert_not_called()
+                publish(proof,dict(run_id=prior['old_id'],last=316829659))
+                result = tick()
+                self.assertEqual(result['legacy_phase'],'complete')
+                self.assertEqual(result['waiting'],['second pair stays'])
+                self.assertEqual(offline.call_count,2)
+                removed.assert_called_once_with(prior['roles'])
+                self.assertEqual(stopped.call_count,1)
+
+    def test_interrupted_stop_keeps_buffer_and_recovers_manual_finalization(self):
+        # 停收後尚未更新 journal 即中斷，採最後一次封尾時間。人工已結案也不重跑離線命令。
+        job = self.stalled_upgrade()
+        prior = job['families']['bybit']
+        prior.update(phase='overlap')
+        del prior['after']
+        path = self.old/'bybit/workers/B/sealed.json'
+        os.utime(path,None)
+        upgrade.publish_deployment(self.journal,job)
+        tick = lambda: rotation.tick(self.base,None,24)['exchanges']['bybit']
+        with (patch.object(engine,'containers',return_value=self.items),patch.object(engine,'stop') as stop,
+              patch.object(engine,'offline') as offline,patch.object(engine,'remove_stopped') as removed):
+            self.assertEqual(tick()['legacy_phase'],'buffer')
+            stop.assert_not_called()
+            self.legacy_offline(self.old/'bybit','image','','merge-once','--buffer-seconds','300','--finalize')
+            self.stop([prior['roles']['merge']])
+            with patch.object(upgrade.time,'time',return_value=time.time()+305):
+                self.assertEqual(tick()['legacy_phase'],'finalized')
+            offline.assert_not_called()
+            removed.assert_not_called()
+
+    def test_unverified_finalize_retries_and_does_not_prevent_another_sealed_batch_closing(self):
+        # 指令退出但末端不符時原庫保留。另一家已停收的舊批可結案，不能啟動第二家新席位。
+        job = self.stalled_upgrade()
+        self.sealed_previous(job,'okx')
+        upgrade.publish_deployment(self.journal,job)
+        def partial(root,*args):
+            # 模擬舊程式只寫完 manifest，歸檔健康檔尚未完成。
+            self.legacy_offline(root,*args)
+            if root.name=='bybit':
+                publish(root/'_state/archive-health.json',dict(ok=True,verified_through_seq=1))
+        with (patch.object(engine,'containers',return_value=self.items),patch.object(engine,'stop',side_effect=self.stop),
+              patch.object(engine,'offline',side_effect=partial) as offline,patch.object(upgrade,'compose_up') as launch,
+              patch.object(engine,'remove_stopped') as removed):
+            result = rotation.tick(self.base,None,24)
+            self.assertIn('not verified',result['errors']['bybit'])
+            markets = result['exchanges']
+            self.assertEqual(markets['bybit']['legacy_phase'],'buffer')
+            self.assertEqual((markets['okx']['phase'],markets['okx']['legacy_phase']),('queued','finalized'))
+            offline.side_effect = self.legacy_offline
+            result = rotation.tick(self.base,None,24)
+            self.assertFalse(result['errors'])
+            self.assertEqual(result['exchanges']['bybit']['legacy_phase'],'finalized')
+            self.assertEqual(offline.call_count,3)
+            removed.assert_not_called()
+            launch.assert_not_called()
+
+    def test_wrong_stopped_marker_replaced_merger_or_restarted_worker_cannot_trigger_closure(self):
+        # 封尾與實際角色必須同時吻合。若有席位復活，重新回到一般接手檢查。
+        job = self.stalled_upgrade()
+        p = self.old/'bybit/workers/A/sealed.json'
+        original = read(p)
+        roles = job['families']['bybit']['roles']
+        items = {c['Id']:c for c in self.items}
+        writer = items[roles['merge']['id']]
+        tick = lambda: rotation.tick(self.base,None,24)
+        with (patch.object(engine,'containers',return_value=self.items),patch.object(engine,'stop') as stop,
+              patch.object(engine,'offline') as offline,patch.object(engine,'remove_stopped') as removed):
+            archive = self.base/'merged/bybit/manifest.json'
+            saved = read(archive)
+            publish(archive,dict(saved,predecessor=dict(saved['predecessor'],path='other/bybit')))
+            self.assertIn('archive identity changed',tick()['errors']['bybit'])
+            publish(archive,saved)
+            publish(p,dict(original,run_id='other'))
+            self.assertIn('not sealed',tick()['errors']['bybit'])
+            publish(p,original)
+            os.utime(p,(original['boundary'],)*2)
+            writer['Id'] = 'unregistered'
+            self.assertIn('containers changed',tick()['errors']['bybit'])
+            writer['Id'] = roles['merge']['id']
+            items[roles['A']['id']]['State']['Running'] = True
+            self.assertEqual(tick()['exchanges']['bybit']['legacy_phase'],'overlap')
+            stop.assert_not_called()
+            offline.assert_not_called()
+            removed.assert_not_called()
 
     def test_stagger_never_registers_an_idle_pair_until_due(self):
         # 先替到期交易所掛載和啟動 A/B，這家未完成前不啟動第二家。

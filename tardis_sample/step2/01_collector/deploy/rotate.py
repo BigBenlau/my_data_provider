@@ -197,6 +197,8 @@ def advance(job, ex, record):
     present = engine.seats(root.parent,ex,engine.containers(project),project)
     if any(r['id']!=roles[slot]['id'] for slot,r in present.items()):
         raise ValueError(f'{root}: old container was replaced during handover')
+    if record['phase']=='finalized' and any(r['running'] for r in present.values()):
+        raise ValueError(f'{root}: finalized capture restarted')
     if record['phase']=='buffer' and any(present.get(s,{}).get('running') for s in ('A','B')):
         record['phase'] = 'overlap'
     if record['phase']=='overlap':
@@ -222,22 +224,56 @@ def advance(job, ex, record):
         engine.remove_stopped({s:roles[s] for s in ('A','B')})
         record.update(phase='complete',removed_bytes=receipt['removed_bytes'])
         return []
-    return finish_previous(job,ex,record,root,manifest,roles)
+    return finish_previous(job,ex,record,root,roles)
 
 
-def finish_previous(job, ex, record, root, manifest, roles):
-    # 結案及回收的不同映像都使用舊批原有 UID；舊部署建立的 root 檔案也能核對。
-    receipt = read(root/'_state/reclaim.json')
+def finalized_count(root, record):
+    # 程序正常退出或一輪合併成功仍不足以結案。正式筆數與最後一輪歸檔驗證必須相符。
+    manifest = read(root/'manifest.json')
+    if manifest.get('run_id')!=record['old_id'] or manifest.get('status') not in ('running','stopped'):
+        raise ValueError(f'{root}: original capture identity or status changed')
     report = read(root/'_state/archive-health.json')
-    merger = roles['merge']
+    total = manifest.get('raw_records')
+    if (manifest['status']=='stopped' and type(total) is int and total>=0
+            and report.get('ok') is True and report.get('verified_through_seq')==total):
+        return total
+
+
+def finalize_previous(root, record):
+    # 停收後只結案舊寫入者。這步不停止任何 worker，也不授權回收工作庫。
+    count = finalized_count(root,record)
+    if record['phase']=='finalized':
+        if count is None or count!=record['finalized_seq']:
+            raise ValueError(f'{root}: original finalization receipt changed')
+        return count
+    merger = record['roles']['merge']
     engine.stop([merger])
-    if not receipt and (manifest.get('status')!='stopped' or report.get('ok') is not True
-                        or report.get('verified_through_seq')!=manifest.get('raw_records')):
+    if count is None:
+        if read(root/'_state/reclaim.json'):
+            raise ValueError(f'{root}: reclamation without verified finalization')
         engine.offline(root,merger['image'],merger['user'],'merge-once','--buffer-seconds','300','--finalize')
+        count = finalized_count(root,record)
+        if count is None:
+            raise ValueError(f'{root}: original finalization not verified')
+    record.update(phase='finalized',finalized_seq=count)
+    return count
+
+
+def finish_previous(job, ex, record, root, roles):
+    # 歸檔讀完舊批且收據吻合才回收。結案映像與回收映像仍使用原部署的 UID。
+    count = finalize_previous(root,record)
+    receipt = read(root/'_state/reclaim.json')
+    merger = roles['merge']
     replacement = Path(job['new'])/ex
-    if read(replacement/'manifest.json').get('archive_id'):
-        proof = read(archive_root(replacement)/'_state/predecessor-complete.json')
-        if proof.get('run_id')!=record['old_id'] or proof.get('last')!=read(root/'manifest.json').get('raw_records'):
+    archive_id = read(replacement/'manifest.json').get('archive_id')
+    if archive_id or record.get('legacy_archive_id') or record.get('legacy_quota'):
+        archive = archive_root(replacement)
+        published = read(archive/'manifest.json')
+        if (not archive_id or archive_id!=record.get('legacy_archive_id',archive_id)
+                or published.get('run_id')!=archive_id or published.get('predecessor',{}).get('run_id')!=record['old_id']):
+            raise ValueError(f'{ex}: replacement archive identity changed')
+        proof = read(archive/'_state/predecessor-complete.json')
+        if proof.get('run_id')!=record['old_id'] or proof.get('last')!=count:
             return ['waiting for verified predecessor archive references']
     if receipt.get('status')!='complete':
         engine.offline(root,job['image'],merger['user'],'reclaim')

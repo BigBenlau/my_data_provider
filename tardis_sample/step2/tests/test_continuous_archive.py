@@ -206,11 +206,17 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(cohorts.schedule_path(new),legacy/'_state/schedule.sqlite')
         seal(legacy,'A',[trade(2,10),trade(3,12)],first=2,stopped=True)
         seal(legacy,'B',[],stopped=True)
-        merge.merge_once(legacy,finalize=True)
+        merge.merge_once(legacy)
         saved = {p:p.read_bytes() for p in (legacy/'archive').glob('*.gz')}
         seal(new,'A',[trade(2,5,E=55),trade(4,14)])
         seal(new,'B',[trade(2,6),trade(3,13)])
+        # 第一代已無待合併段，仍須明確結案，否則新側超過 legacy 水位的獨有成交會一直等待。
+        blocked = merge.merge_once(self.root)
+        self.assertIn('legacy',blocked['blocked_by_frontier_us'])
+        self.assertFalse((self.root/'_state/predecessor-complete.json').exists())
+        merge.merge_once(legacy,finalize=True)
         report = merge.merge_once(self.root)
+        self.assertFalse(report.get('blocked_by_frontier_us'))
         self.assertEqual(report['verified_through_seq'],4)
         restored = list(records(self.root))
         self.assertEqual([json.loads(row['raw'])['data']['t'] for row in restored],[1,2,3,4])

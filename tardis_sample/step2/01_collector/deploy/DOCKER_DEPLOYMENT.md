@@ -4,20 +4,32 @@
 
 批次指標與交接紀錄中的路徑相對於各自 JSON 所在目錄。例如 `.rotation.json` 的 `new` 是批次目錄名，`release.json` 的 `merged` 通常是 `../merged`。設定指紋使用 `exchange_info/<市場>.json` 和來源內容摘要。Compose 主機掛載以 `01_collector/deploy/compose.yaml` 所在目錄為基準。容器內掛載點由 Docker 指定。以下 cron 範例從執行帳號的家目錄起算。
 
-## 已在 feb37f9 執行重疊升級
+## 已在 feb37f9 或 c49c441 執行重疊升級
 
 如果 `.rotation.json` 已登記 `upgrade`、目標批次和映像，請用原部署帳號在 `tardis_sample/step2` 更新。以下命令與 `rotate` 共用啟動鎖。更新期間如有一輪 cron 遇到鎖，下分鐘會再檢查。保留現有 cron、容器和交接檔案。
 
 ```bash
 flock 01_collector/output/raw/.launch.lock git pull --ff-only origin main
 git log -1 --oneline
-python3 01_collector/01_collect.py status --exchange binance
+python3 01_collector/01_collect.py status
 sudo journalctl -t step2-rotate -n 3 -o cat --no-pager
 ```
 
-主機會沿用原目標、映像和五家已登記的版本身分。只接受已核對的 `feb37f9` 映像版本與相容程式組合，若程式、設定、專案或映像核對失敗，先查明差異。無須重建映像、重跑 `--upgrade-overlap` 或重啟採集。此交接完成後，下一次日常輪換會按當前程式版本選擇或建置映像。
+主機會沿用原目標、映像和五家已登記的版本身分。可接續已核對的 `feb37f9` 和 `c49c441` 交接，若程式、設定、專案或映像核對失敗，先查明差異。無須重建映像、重跑 `--upgrade-overlap` 或重啟採集。此交接完成後，下一次日常輪換會按當前程式版本選擇或建置映像。
 
 Binance 在 `switching` 時已完成舊寫入者的停止步驟，固定入口可能仍指向舊歸檔。確認日誌中 Binance 進入 `complete` 且 `errors` 為空，再看下一家。若仍在等待，依 `waiting` 所列的席位、來源或驗證項目追查。單次狀態表的 `Down=0` 只反映取樣當下。
+
+### 第一代已停收，正式歸檔仍在等待 legacy
+
+Bybit、OKX、Coinbase、Upbit 分開顯示第一代的 `legacy_phase` 和新版的 `phase`。先讓進行中的人工結案命令結束，再更新主機程式。下一輪 cron 會辨認已有效結案的批次。不要修改 manifest、水位或交接紀錄。
+
+| 第一代進度 | 主機行為 |
+|---|---|
+| `buffer` | 核對舊容器、掛載、原批次與歸檔引用。兩席均已停止且封尾正確，等兩份封尾和原訂緩衝都滿 300 秒後，只停止該家第一代合併器，沿用其映像和執行身分離線結案。即使新版合併器不健康，這一步也能執行。 |
+| `finalized` | 舊 manifest 的 `status=stopped`、`run_id`、`raw_records` 與成功歸檔報告的 `verified_through_seq` 已核對。日誌的 `legacy_finalized_seq` 為舊批末端。正式合併器讀完舊批後可繼續處理積壓。 |
+| `complete` | 新版接手檢查已通過，正式歸檔的 `_state/predecessor-complete.json` 核對舊批身分與末端，第一代工作庫回收收據已確認。第二代停收仍受新版健康和交付檢查保護。 |
+
+看到 `worker_merge_complete` 或 `supervisor_health` 只能確認當輪合併結果。若仍是 `phase=overlap`，檢查 `waiting`、`errors` 及 `status --exchange bybit --json` 的歸檔進度。第一代既有末端與新版正式序號各自計數，無須相等。已在緩衝的其他交易所也可自行結案，新版 A/B 仍逐家啟動。
 
 ## 已有兩代同時採集
 

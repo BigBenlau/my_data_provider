@@ -8,6 +8,7 @@ import sys
 import time
 
 from common.protocol import FAMILIES
+from common.segments import validate_worker_mark
 from ..ops import batch_docker as engine
 from ..runtime.network.rest_schedule import Schedule
 from ..runtime.network.handshake import legacy_window
@@ -16,8 +17,9 @@ from ..runtime.state import exclusive, new_run_id, publish, publish_deployment, 
 from ..storage.archive.reclaim import connect
 from ..storage.archive.retention import sync_directory
 from ..storage.segments.cohorts import archive_root, attach, schedule_path
+from ..storage.segments.merge import marker
 from .launch import batch_directory, build_image, compose_up, layout
-from .rotate import ERRORS, advance, readiness
+from .rotate import ERRORS, advance, finalize_previous, readiness
 
 
 def validate_roles(root, ex, expected, inventory):
@@ -88,8 +90,9 @@ def check_quota(roles, inventory, expected):
             raise ValueError('wrong or read-only shared quota mount')
 
 
-# 只允許已發布的 feb37f9 映像與這次核對過的程式接續交接。新建批次仍使用完整程式指紋。
+# 已發布的 feb37f9 及 c49c441 交接可更新主機控制程式。新建批次仍使用完整程式指紋。
 PINNED_CAPTURE = '9fcb4793da39c9a5ea18650bdb0c98b391470adbd2fefac09bc836206bfeadc1'
+PINNED_HANDOVER = '746d87675b990ca535b1bd7a3799d7f1eb176d3f6a6efdfe177f6b1b08635b81'
 COMPATIBLE_RUNTIME = '5cc8ad01fdd90abae145a85f0707598f8a08d09e830f7ea19a5a0681ac29876d'
 
 
@@ -100,7 +103,7 @@ def verify_release(target, up):
         return
     runtime = {k:v for k,v in hashes.items() if not (k.startswith('01_collector/deploy/') and k.endswith('.py'))}
     release = read_deployment(target/'release.json')
-    if (up['code']!=PINNED_CAPTURE or fingerprint(runtime)!=COMPATIBLE_RUNTIME
+    if (up['code'] not in (PINNED_CAPTURE,PINNED_HANDOVER) or fingerprint(runtime)!=COMPATIBLE_RUNTIME
             or not up.get('image') or up['image']!=release.get('image') or release.get('code')!=up['code']
             or set(up['families'])!=set(FAMILIES)
             or any(r['expected']['code_hash']!=up['code'] for r in up['families'].values())):
@@ -340,9 +343,56 @@ def confirm_target(target, ex, up, record):
     return []
 
 
+def seal_deadline(root, manifest, prior):
+    # 封尾檔在最後一個 ready 段之後發布。即使停止後尚未更新交接紀錄就中斷，仍等足五分鐘。
+    due = prior.get('after',0)
+    for slot in ('A','B'):
+        folder = root/'workers'/slot
+        mark = marker(folder,slot)
+        if not mark or not mark['stopped'] or mark.get('run_id')!=prior['old_id']:
+            raise ValueError(f'{root.name}/{slot}: original worker has not sealed')
+        validate_worker_mark(manifest,slot,mark,time.time_ns()//1000)
+        due = max(due,mark['boundary']+300,(folder/'sealed.json').stat().st_mtime+300)
+    return due
+
+
+def close_legacy(parent, job, ex, record):
+    # 已停收的第一代不能等待下游健康。下游需要這一步的最終序號才能解除 legacy 排序限制。
+    prior = job['families'][ex]
+    if prior['phase'] not in ('overlap','buffer'):
+        return
+    old = Path(job['old'])
+    root = old/ex
+    if prior['phase']=='overlap' and not all(read(root/'workers'/s/'sealed.json').get('stopped') is True for s in 'AB'):
+        return
+    archive = parent/'merged'/ex
+    m, dest = read(root/'manifest.json'),read(archive/'manifest.json')
+    reference = dest.get('predecessor',{})
+    if (old.parent!=parent or root.is_symlink() or m.get('run_id')!=prior['old_id'] or m.get('archive_id')
+            or m['config']['family']!=ex or not dest.get('continuous') or dest.get('run_id')!=record['previous_archive']
+            or dest['config']['family']!=ex or reference.get('run_id')!=prior['old_id']
+            or reference.get('path')!=root.relative_to(parent).as_posix()):
+        raise ValueError(f'{ex}: original archive identity changed')
+    prior['legacy_archive_id'] = dest['run_id']
+    if read(root/'_state/reclaim.json').get('status')=='complete':
+        # 舊版本可能已移除容器，尚未更新交接紀錄。正常回收入口會再核對收據。
+        return
+    roles = validate_roles(old,ex,prior['roles'],engine.containers())
+    if any(roles[s]['running'] for s in 'AB'):
+        prior['phase'] = 'overlap'
+        prior.pop('after',None)
+        return
+    due = seal_deadline(root,m,prior)
+    prior.update(phase='buffer',after=due)
+    if time.time()>=due:
+        finalize_previous(root,prior)
+
+
 def step(parent, job, ex, record):
     # 舊合併器與上一代 worker 分別結案。連續市場既有輸入收據保留至完全驗證。
     up,target = job['upgrade'],Path(job['target'])
+    if ex!='binance':
+        close_legacy(parent,job,ex,record)
     if record['phase']=='queued':
         waiting = stage(parent,job,ex,record)
         if waiting:
@@ -397,12 +447,17 @@ def resume(parent, job):
         raise ValueError('resume using the original non-root deployment account')
     provision(parent,job,up)
     errors = {}
+    active = next((ex for ex in FAMILIES if up['families'][ex]['phase']!='complete'),None)
     for ex in FAMILIES:
         record = up['families'][ex]
-        if record['phase']=='complete':
+        # 新部署仍只推進一家。已進入緩衝的舊批可各自封尾，毋須等待其他交易所恢復。
+        if ex!=active and (ex=='binance' or record['phase']!='queued' or job['families'][ex]['phase']!='buffer'):
             continue
         try:
-            if record['phase']!='quota':
+            if ex!=active:
+                close_legacy(parent,job,ex,record)
+                record['waiting'] = []
+            elif record['phase']!='quota':
                 record['waiting'] = step(parent,job,ex,record)
             if record['phase'] in ('complete','quota'):
                 record['phase'] = 'quota'
@@ -413,7 +468,6 @@ def resume(parent, job):
             errors[ex] = str(exc)
             record['waiting'] = [str(exc)]
         publish_deployment(parent/'.rotation.json',job)
-        break
     if all(r['phase']=='complete' for r in up['families'].values()) and not errors:
         return finish(parent,job)
     return preview(job,errors)
@@ -422,10 +476,16 @@ def resume(parent, job):
 def preview(job, errors=None):
     # 只回報相對路徑、待執行的階段與經核對的映像，不列出完整環境。
     up = job['upgrade']
+    exchanges = {}
+    for ex,record in up['families'].items():
+        state = dict(phase=record['phase'],waiting=record.get('waiting',[]))
+        if ex!='binance':
+            prior = job['families'][ex]
+            state.update(legacy_phase=prior['phase'],legacy_finalized_seq=prior.get('finalized_seq'))
+        exchanges[ex] = state
     return dict(status='preview' if errors is None else 'handover',old=os.path.relpath(job['old']),
                 current=os.path.relpath(job['new']),target=os.path.relpath(job['target']),fresh_archive='binance',
-                image=up.get('image'),code=up['code'],errors=errors or {},
-                exchanges={ex:dict(phase=v['phase'],waiting=v.get('waiting',[])) for ex,v in up['families'].items()})
+                image=up.get('image'),code=up['code'],errors=errors or {},exchanges=exchanges)
 
 
 def upgrade(parent, dry_run):
