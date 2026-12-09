@@ -33,6 +33,8 @@ def parser():
     join.add_argument('--output', type=Path, required=True, help='供 02 使用的新交易所目錄，必須不存在')
     join.add_argument('--verified-prefix', action='store_true', help='允許未結案的舊目錄只轉已完成驗證的歸檔前綴')
     join.add_argument('--dry-run', action='store_true', help='只列出輸入、上限和目的地，不轉檔')
+    from .publish.command import arguments
+    arguments(commands)
     return cli
 
 
@@ -40,6 +42,9 @@ def main():
     # 一般訊息送 stderr，JSON 可單獨存檔。轉換失敗不留下可被 02 誤讀的成品。
     args = parser().parse_args()
     configure_logging()
+    if args.action == 'consolidate':
+        from .publish.command import run
+        return run(args)
     if args.action == 'scan':
         entries = scan(args.root, args.verify, args.edges)
         report = summarize(args.root, entries)

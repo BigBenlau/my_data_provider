@@ -4,6 +4,8 @@
 
 首次從舊版升級的 `manifest.predecessor` 指向原批次。02 會核對原身分、成員範圍與摘要，依 `archive_ref` 和必要的 `raw_patch` 還原最早原文。保留被引用的舊批次相對位置。固定入口已包括舊前綴及兩側重疊，不再另傳 `--previous-input`。此參數仍適用於兩個獨立的舊版 run。
 
+用 `raw_history consolidate --apply` 發布歷史後，同一 `merged/<交易所>` 入口會釘選 `history/view.json`、各時段身分及 live 切點的 SHA-256。獨立的歷史時段各自暖機，最後一個時段與後續即時封段共用簿及 ticker。報告的 `inputs[].history` 可查重建筆數、live 起訖 seq、來源配置及缺口報告的相對路徑。歷史整理和發布在 host 上執行。[操作與報告](../raw_history/README.md)
+
 可攜的每日或逐頻道歸檔會在建立輸出前核實 `manifest.run_id`。歷史雙盤批次若主盤分卷或目錄不可讀，02 查找已綁定的同 run 冷盤，按成員收據與摘要驗證。成功回讀和確實缺序分別記錄。只有歷史 raw 的輸入會標記 `archive_identity=unverified_raw`。Binance 成交以市場、商品及 ID 對應事件時間、方向、價、量。完全相同的版本只輸出一次，衝突版本各留一列，`trade_id_conflict` 列出兩側 run、seq、值與差異欄位。兩個交接 run 也採用此規則。[歸檔身分](../common/channel_archive.py) · [成交版本](mappers/binance.py)
 
 ## 執行正規化

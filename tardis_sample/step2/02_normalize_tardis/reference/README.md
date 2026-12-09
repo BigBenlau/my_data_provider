@@ -1,5 +1,24 @@
 # Tardis 原碼核對紀錄
 
+## 2026-12-10 歷史歸檔接續即時封段
+
+已重新取得同一 GitHub commit 的十份原碼並計算 SHA-256，與 12 月 8 日核對的十份內容逐一相同。本次改動在歷史歸檔入口與輸入證據的選取。Binance trade 取 T、一檔取 E 或接收時間，Bybit 與 OKX 依原生事件時間、各市場的價量與空值規則輸出。Coinbase 各 session 的時間回退、Upbit 快照、成交方向及接收時間保留既有映射。連續交界保留快照、增量與 ticker 狀態，分離時段重新建簿。歷史序號與後續 live 原序號的對應記入正規化報告。[上游版本](https://github.com/tardis-dev/tardis-node/commit/57970f89d196c890f5b5ce55eda1cca0b20b1c3b) · [輸入銜接](../history_input.py)
+
+上游 OKX 映射接受 trades 與 trades-all。歷史整理按逐筆 ID 範圍及精確總量處理重疊，無法確認的聚合原文附有歷史證據標記，02 在 CSV 留下已觀察的逐筆成交並統計爭議聚合數。原有 Coinbase 非正時間回退及 Binance 空邊價量處理與上游的差異沿用 12 月 8 日紀錄。[本地重播](../normalization.py) · [歷史成交核對](../../raw_history/publish/matching.py)
+
+| 上游原檔 | SHA-256 |
+|---|---|
+| [mappers/binance.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/mappers/binance.ts) | `f48ac6607ab8853170fdea06281d78da97e5705d37002289d88fd1dbd0a4e390` |
+| [mappers/bybit.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/mappers/bybit.ts) | `8d509c8a3a5175db9284ab13f58c2bc868d81f5bc78a6fb1bfb808d942a27016` |
+| [mappers/okex.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/mappers/okex.ts) | `e43289c5dcc10bb89908df1b7017a43093a954f4f9f2e84a2209070ba884a5fe` |
+| [mappers/coinbase.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/mappers/coinbase.ts) | `ef1ba10e17db3c1b10d8cfa14d27276349df0a44cefa8e88813f9dad2523f679` |
+| [mappers/upbit.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/mappers/upbit.ts) | `42e41efa1a6a426d0974c5205d669d1b6a3f52f0f693e9bc89dc62424c2212ac` |
+| [mappers/mapper.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/mappers/mapper.ts) | `e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a` |
+| [computable/booksnapshot.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/computable/booksnapshot.ts) | `26d66e07d0e0e8340956df38e41bc57323c578a2479fa040a344f7af0d9baf02` |
+| [orderbook.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/orderbook.ts) | `6b3cf366991605e84d0007d649bb891e38db6e021132325a32d922a34ed70069` |
+| [handy.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/handy.ts) | `0fe435bac00b1e86d902643f26049945573ad3b566eb5e4574967c142e6c5474` |
+| [priceleveltree.ts](https://github.com/tardis-dev/tardis-node/blob/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src/priceleveltree.ts) | `3b1da947f1b7b24f621c4e1a7fed50f5d3cdb8596c643b936288992d598dd99c` |
+
 ## 2026-12-08 Coinbase 多來源簿與重播期間的歸檔身分
 
 對照 [GitHub 0f1521cca50f84f18523b27b143d7a9db41fb315](https://github.com/tardis-dev/tardis-node/commit/0f1521cca50f84f18523b27b143d7a9db41fb315)。報告的 `reviewed_upstream_commit` 標示此次檢視，`commit` 與 `sources` 仍指向本地保存的映射基準。未改動第三方檔案。

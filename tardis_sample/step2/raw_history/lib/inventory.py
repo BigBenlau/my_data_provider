@@ -130,6 +130,9 @@ def directories(base, errors):
         raise FileNotFoundError(relative(base))
     for path, folders, files in os.walk(base, onerror=errors.append):
         root = Path(path)
+        # history 是本工具發布的成品。只排除有工具身分的目錄，既有同名原始備份仍須盤點。
+        folders[:] = [name for name in folders if not (name == 'history' and
+                      ((root/name/'.raw-history-v1').is_file() or (root/name/'view.json').is_file()))]
         if ('manifest.json' in files or {'raw', 'archive', 'workers'} & set(folders)
                 or any(name.endswith(('.jsonl', '.jsonl.gz', '.jsonl.part', '.jsonl.gz.part')) for name in files)):
             yield root

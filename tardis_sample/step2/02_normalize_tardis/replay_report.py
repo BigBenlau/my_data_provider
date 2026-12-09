@@ -82,6 +82,9 @@ class ReplayJournal:
             if manifest.get('continuous'):
                 item.update(live_coverage='verified_archive',verified_receive_through_us=manifest['verified_receive_through_us'],
                             predecessor=manifest.get('predecessor'))
+        if 'history_view' in manifest:
+            item.update(history=manifest['history_view'],live_coverage='published_history_and_verified_live_tail')
+            self.source_issues |= bool(manifest['history_view']['gap_counts'])
         self.db.execute('UPDATE runs SET input=? WHERE path=?', (json.dumps(item, ensure_ascii=False), str(root)))
 
     def finish_input(self, root, count, unverified_raw_segments, replay_through_seq):

@@ -132,7 +132,8 @@ def segment_plan(root, manifest, db, warn):
                            (row for row in entries if sealed is None or row[2] <= sealed))
         plan_receipts(root,manifest,db,warn,sealed)
     db.commit()
-    return db.execute('SELECT name,first_seq,last_seq FROM replay_segments ORDER BY first_seq,name')
+    return db.execute('SELECT name,first_seq,last_seq FROM replay_segments WHERE last_seq IS NULL OR last_seq>? '
+                      'ORDER BY first_seq,name',(manifest.get('replay_after_seq',0),))
 
 
 def open_input(root, name, merged, warn=None, recovered=None, run_id=None, receipt=None, rejected=None, archive_only=False):
@@ -192,7 +193,7 @@ class RunReader:
         self.warnings, self.reset = warnings, reset
         self.recover, self.batch_size = recover, batch_size
         self.merged = manifest.get('schema_version') == 3
-        self.expected = 1
+        self.expected = manifest.get('replay_after_seq',0)+1
         self.at = None
         self.unverified_raw_segments = 0
         self.invalidate_source = invalidate_source
@@ -371,6 +372,10 @@ class RunReader:
     def records(self):
         # 全程只留目前一筆及必要的合併游標；缺口兩側的成交保留同一去重索引。
         # 依 seq 忽略重複或倒序列，缺口留下報告，再將有效封裝交給 mapper。
+        if 'history_view' in self.manifest:
+            from .history_input import joined
+            yield from joined(self)
+            return
         segments = segment_plan(self.root, self.manifest, self.db, self.issue)
         legacy = not self.merged and self.db.execute(
             "SELECT 1 FROM replay_segments WHERE name LIKE '%.jsonl' LIMIT 1").fetchone()
@@ -393,6 +398,8 @@ class RunReader:
                 if legacy:
                     record['legacy_schema'] = True
                 self.at = name, number, seq
+                if self.manifest.get('history_snapshot') and record.get('history_reset_before'):
+                    self.issue('historical input discontinuity',name,line=number,seq=seq)
                 yield record
         end = self.manifest.get('sealed_through_seq')
         if end is None:

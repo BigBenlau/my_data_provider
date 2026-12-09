@@ -43,15 +43,15 @@ def reference_metadata(family):
     sources = {Path(p).name: {'url': f'https://github.com/tardis-dev/tardis-node/blob/{commit}/{p}',
                               'sha256': digest(root / 'reference' / Path(p).name)} for p in paths}
     local = [root / '02_normalize_tardis.py', root / 'normalization.py', root / 'replay_cli.py',
-             root / 'handover.py', *(root / 'books').glob('*.py'), root / 'replay_input.py', root / 'replay_report.py',
+             root / 'handover.py', *(root / 'books').glob('*.py'), root / 'replay_input.py', root / 'replay_report.py', root / 'history_input.py',
              root / 'mappers' / f'{family}.py',
              *(STEP2_ROOT / 'common').glob('*.py')]
     if family == 'binance':
         local.append(root / 'binance_workers.py')
     else:
         local.append(root / 'market_mapping.py')
-    return {'commit': commit, 'reviewed_on': '2026-12-08', 'sources': sources,
-            'reviewed_upstream_commit': '0f1521cca50f84f18523b27b143d7a9db41fb315',
+    return {'commit': commit, 'reviewed_on': '2026-12-10', 'sources': sources,
+            'reviewed_upstream_commit': '57970f89d196c890f5b5ce55eda1cca0b20b1c3b',
             'comparison_notes': str((root / 'reference' / 'README.md').relative_to(STEP2_ROOT)),
             'policy': 'tardis_mapping_with_strict_local_book_checks',
             'implementation_sha256': {str(p.relative_to(STEP2_ROOT)): digest(p) for p in sorted(local)}}
@@ -273,6 +273,10 @@ def consume_record(record, mapper, writer, reader, start, end):
     # 只有映射後的事件時間落在指定窗口內才交給 writer。
     market, symbol = record['exchange'], record['symbol']
     source_mapper = getattr(mapper,'mapper',mapper)
+    if (record.get('history_trade_evidence') and market in ('okex','okex-swap') and record['channel']=='trades'
+            and (reader.manifest.get('history_snapshot') or reader.manifest.get('history_view'))):
+        source_mapper.issues['historical_trade_overlap_unresolved'] += 1
+        return
     if market and market not in source_mapper.types:
         check_markets([market], source_mapper)
     local = record['local_timestamp']
@@ -339,7 +343,11 @@ def checked_runs(source, mapper_class, recover, journal, day, end):
         markets = manifest.get('config', {}).get('markets', [manifest['exchange']] if 'exchange' in manifest else [])
         check_markets(markets, mapper_class)
         plan_archive(root,manifest)
-        yield root, manifest
+        if (root/'history').is_symlink() or (root/'history'/'view.json').is_file():
+            from .history_input import history_runs
+            yield from history_runs(root,manifest)
+        else:
+            yield root, manifest
 
 
 def run_roots(source):
@@ -368,6 +376,8 @@ def plan_inputs(journal, mapper, source, previous, recover, day, end):
     roots = [Path(p).resolve() for p in (previous, source)]
     if roots[0] == roots[1] or not all((p / 'manifest.json').is_file() for p in roots):
         raise ValueError('handover requires two distinct exchange run directories containing manifest.json')
+    if any((p/'history').is_symlink() or (p/'history'/'view.json').is_file() for p in roots):
+        raise ValueError('published history already includes the handover; use its merged input directly')
     runs = [next(checked_runs(p, mapper, recover, journal, day, end)) for p in roots]
     old, new = (manifest for _, manifest in runs)
     if old['status'] == 'running' or old['started_us'] > new['started_us']:

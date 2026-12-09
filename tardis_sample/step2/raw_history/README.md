@@ -2,6 +2,81 @@
 
 這個工具獨立於 01～03。從專案的 `tardis_sample/step2` 目錄執行，使用與採集相同的非 root 帳號和 Python 3.10 以上版本。工具直接使用同一份 Git checkout 內的原生事件規則、每日歸檔寫入器及共用讀取器，不用重建 Docker 映像或停用 cron。
 
+## 把全部歷史接到正式入口
+
+在 server 的 `tardis_sample/step2` 目錄以 `mc05427` 執行。第一條 Python 命令盤點五家實體輸入，固定各家的歸檔身分、已驗證上限及保留席位，預設把計畫寫到 `raw_history/output/history-plan.json.gz`。既有計畫可重跑。要納入後來才找到的舊 run，請在預覽和發布命令指定同一個新的 `--plan` 相對檔名。
+
+```bash
+git pull --ff-only origin main
+python3 -B raw_history consolidate
+nice -n 10 python3 -B raw_history consolidate --apply
+```
+
+預覽的 `prior_directories` 是歷代舊目錄的檔案長度加總。`stock` 另計入當前正式歸檔及當期 worker。報告分列 raw、每日或逐頻道歸檔、worker JSONL，序號按交易所及歸檔身分解讀。逐筆撮合後，`counts.written` 才是重建範圍內的成品筆數。大型批次可逐家執行，例如在兩條命令中加上 `--exchange okx`。合併進度印在 stderr。
+
+```text
+01_collector/output/raw/
+  history/<計畫摘要>/<交易所>/
+    view.json                  現役 run_id、切點收據、歷史時段及成品筆數
+    coverage.json              各批來源、配置差異、時間範圍及 OKX 成交核對
+    gaps.jsonl.gz              已知缺口、需覆核的觀測間隔和無法納入的原檔
+    daily-coverage.jsonl.gz    各 UTC 接收日、市場、商品及原生頻道的歸檔筆數
+    period-001/
+      manifest.json
+      archive/catalog.sqlite
+      archive/YYYY-MM-DD.jsonl.gz
+  merged/<交易所>/history      指向上方交易所成品的相對連結
+```
+
+每家先讀取舊 raw、可攜歸檔、部分繼承歸檔的額外範圍、退休合併器留下的完整 raw 及已停收席位的封段。完整繼承的來源以收據引用。已知原歸檔來源或同一席位同次交付的副本可以按來源核實。跨獨立輸入沿用第三代的十分鐘原生身分窗口。內容不同的版本及無可靠身分的獨立推送各自保留。未封尾檔案列入報告。可搶救的原始檔若末端 CRC 或序號失敗，整段排除；正式歸檔來源若無法通過收據驗證，該家暫停發布。
+
+第三代採集和日常輪換可在整理期間繼續。工具取足歷史末端的十分鐘比較窗口後，選擇已驗證的現役封段作為切點。先完整寫入、讀回驗證，再按交易所原子發布連結。02 每次釘選一份歷史版本，從最後時段繼續讀現役切點後的正式 seq，簿與 ticker 接續重播。01 的正式序號和每日檔繼續由原合併器寫入。舊歸檔和 worker 原檔保留在原處，含 predecessor 的現役重播仍需讀取被引用的路徑。
+
+同一份計畫可在中斷後再次執行 `--apply`。已完成的交易所重用成品，未完成的交易所從該家輸入重新開始。失敗原因在終端機的 `errors` 及 `history/<計畫摘要>/<交易所>.failed.json`；若已產生缺口明細，同目錄有 `<交易所>.failed-gaps.jsonl.gz`。現役固定入口可繼續供 02 使用。
+
+### 讀取缺口與 OKX 舊來源
+
+```bash
+python3 - <<'PY'
+import gzip, json
+from pathlib import Path
+for link in sorted(Path("01_collector/output/raw/merged").glob("*/history")):
+    view = json.loads((link/"view.json").read_bytes())
+    print(link.parent.name, "歷史筆數", view["counts"]["written"], "切點", view["cut"]["seq"], view["gap_counts"])
+    if link.parent.name == "okx":
+        report = json.loads((link/"coverage.json").read_bytes())
+        for run in report["configuration"]:
+            print(run["path"], "當時來源", run["count"], "缺少的現行來源", run["new"], "舊版專有", run["old"])
+        print("舊成交核對", report["okx_trades"])
+    with gzip.open(link/"gaps.jsonl.gz","rt") as stream:
+        for _, line in zip(range(3), stream):
+            print(line.rstrip())
+PY
+```
+
+| 缺口記錄 | 如何解讀 |
+|---|---|
+| `missing_input_seq`、`unreadable_segment` | 指定 run 或席位的實際缺號或無法核對的原檔，可按檔名追查其他席位。 |
+| `merged_native_gap`、`collector_reported_gap` | 原合併器登記的待核對或未覆蓋更新，保留其來源、狀態及可取得的序號。個別席位另記為 `worker_native_gap`。 |
+| `between_periods`、`between_run_observations`、`observation_silence` | 兩次實際收訊的時間距離。常態深度需查銜接，稀疏成交和清算可能本來沒有推送。 |
+| `depth_chain_to_check` | 兩個保留原文之間出現前序不合，提供位置、原生序號與接收時間供覆核。 |
+| `configured_not_observed`、`unsealed_files`、`unfinalized_tail`、`declared_count_mismatch`、`unavailable_input` | 分開標示設定內未觀察到的來源、開放段、結束位置未知、manifest 與實讀數字有差異，以及缺少驗證依據。 |
+| `okx_trade_overlap` | 逐筆資料只覆蓋舊聚合的一部分或內容有差異。舊原文附原因保存在歸檔，02 對該重疊只輸出觀察到的逐筆成交。 |
+
+OKX 舊 `trades` 用末筆成交 ID、`count`、成交時間、方向、價格、來源及精確總量比對新 `trades-all`。逐筆全部吻合才移除聚合副本。只有舊側有資料時，02 輸出原有聚合粒度。當時未訂閱的 GRT、指數價或清算無法從其他欄位還原。[OKX 原生協議](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-trades-channel)
+
+### 從同一入口執行 02
+
+以下用 2026-12-03 的 OKX 作例子，輸出目錄須尚未存在。五家可用 `--exchange binance bybit okx coinbase upbit --jobs 2`，並將 `--input` 指向共同父目錄 `01_collector/output/raw/merged`。
+
+```bash
+python3 -B 02_normalize_tardis/02_normalize_tardis.py \
+  --exchange okx --date 2026-12-03 --input 01_collector/output/raw/merged/okx \
+  --output raw_history/output/02-okx-20261203
+```
+
+從主機 checkout 執行上述命令即可使用此次讀取器。容器內執行 02 時須使用含此次變更的映像，並掛載完整 raw 目錄樹，以便解析歷史及 predecessor 的相對位置。
+
 ## 先在 server 產生盤點報告
 
 ```bash
@@ -24,6 +99,37 @@ python3 -B raw_history scan --edges --report
 - `boundaries[].distance_us` 是右批首筆接收時間減左批末筆接收時間。負值代表接收區間重疊，正值只表示兩筆間隔。`feed_distance_us` 按市場、商品和頻道分列，`null` 表示抽查的兩側中有一側沒遇到該來源。首尾數據無法證明每一路序號連續。時鐘倒退也可能影響此數值。
 - `predecessor.included_through` 依前綴和結案收據判定。`unconfirmed_tail_records` 表示尚無證據已納入新歸檔的舊序號數，當中可能有副本。`ready`、`partial` 和 `workers` 顯示另一類仍在原始工作區的資料，不能把它們加入正式筆數。先保留原目錄和所有引用。
 - 若舊批已完整納入新歸檔，直接把新歸檔給 02。只有需要獨立搬移、轉換舊格式或銜接不同歸檔時才需要 `build`。不要把整個 raw 根目錄當成單批。
+
+## 復核歷史斷點與 OKX 來源變更
+
+在 `tardis_sample/step2` 用執行採集的帳號操作。設定 `INV` 為上一步產生的相對路徑。只帶 `--inventory` 可在另一部電腦分析同一份報告，不需要本機有採集原檔。
+
+```bash
+INV=raw_history/output/inventory-20261208T142738-888407Z.json.gz
+python3 -B raw_history/audit --inventory "$INV"
+```
+
+以下命令需要在原 server 執行。先讀兩端各 8 個封段，清單中的正式 seq 為此次上限。若兩端加起來涵蓋整份輸入則只讀一次。每次寫一份獨立的 `raw_history/output/audit-*.json.gz`。OKX 成交索引只在此輸出目錄暫存，執行結束後回收。
+
+```bash
+python3 -B raw_history/audit --inventory "$INV" --segments 8
+```
+
+需要更深入的證據時，可分開執行下列命令。第一條核對 Binance 已停收且仍有 .ready 的席位。第二條只讀未正常結案的舊 JSONL。第三條逐段掃讀 OKX 舊檔及正式歸檔，適合離峰執行。若沒有選擇 `--scope` 或 `--exchange` 就使用 `--full`，可能讀取數十億筆。
+
+```bash
+python3 -B raw_history/audit --inventory "$INV" --exchange binance --scope workers --full
+python3 -B raw_history/audit --inventory "$INV" --scope unfinalized --full
+python3 -B raw_history/audit --inventory "$INV" --exchange okx --full
+```
+
+- `runs[].sections` 分列實讀範圍、逐來源接收時間、最大靜默、深度前序異常線索。未取樣的中段不計入靜默。壞段回退該段統計並記入 `examples`，繼續檢查後續檔案。讀取或序號失敗時保留報告並回傳非零狀態。先看 `issues`、`partial` 和 `status`，再解讀時間差。只盤點時不會執行原文驗證。
+- 預設範圍 `all` 在 server 檢查時另讀各歸檔的 `archive_health`。其中 `merged_sequence_gaps` 是合併器當時登記的逐路待核對及未覆蓋數。記錄各自的 `updated` 和 `reported_seq`，可能晚於本次固定原文上限。空物件表示該份報告未列出異常，`null` 表示沒有這項證據。`incident_rows_all_workers` 可包含已解決及個別席位紀錄，不能當作漏收筆數。
+- `settings` 對照當時的正式入口。各批次自己的 `configured` 才是該批宣告的商品和頻道。完整繼承的歸檔只查一次，部分繼承的歸檔與原第一代分開核對，保留席位只從尚存的第一段起算。不同輸入的筆數不能直接相加。
+- `boundaries` 的正間隔、負重疊以接收微秒計算，`common_not_observed_both` 代表抽查不足。每一路獨立判讀，安靜、抽樣未出現與深度前序異常均需回查。部分檔、未結案 raw、控制事件、缺少收據的工作檔不會因此取得交付資格。
+- `okx_trades` 依 [OKX 成交聚合規則](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-trades-channel) 對照同商品的成交 ID 範圍、時間、價格、方向及總量。缺 count、部分對上、內容不一致、完全對上分開統計。只比較實際讀到的成交，抽樣未遇到對手筆不能證明遺失。舊 `trades` 與 `trades-all` 不可在同一重疊區直接相加，亦不可用末筆 ID 直接刪除舊交易。這個檢查不會改寫採集資料或處理成交取捨。
+
+正式 02 入口是 `01_collector/output/raw/merged/<交易所>`。批次下的同名連結通往 `inputs/<批次>`，提供 A/B 工作區和來源身分。保留仍由 `predecessor` 引用的原始歸檔。歷史重建一律輸出到獨立快照目錄，避免對運行中的日檔、收據或序號回寫。
 
 ## 確認兩個實體輸入後才轉換
 

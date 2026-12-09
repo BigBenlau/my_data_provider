@@ -94,6 +94,8 @@ def member_records(src, refs, members, first, last, digest):
             if 'archive_ref' in row:
                 if not refs.info:
                     raise ValueError('archive_ref without predecessor')
+                if src.info.get('keep_provenance') and row.get('source_run_id') == refs.info['run_id'] and 'raw_patch' not in row:
+                    row['_history_archive_origin'] = [src.info['predecessor']['path'], refs.info['run_id'], row['archive_ref'][-1]]
                 row = refs.resolve(row)
                 del row['archive_ref']
                 row.pop('raw_patch', None)

@@ -71,10 +71,10 @@ def block(root, db, rows, first):
     return last
 
 
-def write_archive(root, run_id, sources, scratch, counts):
+def write_archive(root, run_id, sources, scratch, counts, policy=None):
     # 交易只涵蓋封段目錄。耗時的輸入、壓縮和讀回不占用任何採集中的寫鎖。
     seq = 0
-    with closing(archive.catalog(root, run_id)) as db, closing(combine(sources, scratch, counts)) as rows:
+    with closing(archive.catalog(root, run_id)) as db, closing(combine(sources, scratch, counts, policy)) as rows:
         while last := block(root, db, rows, seq+1):
             seq = last
         if not seq or seq != counts['written']:
@@ -89,12 +89,12 @@ def write_archive(root, run_id, sources, scratch, counts):
     return days
 
 
-def materialize(root, sources, scratch):
+def materialize(root, sources, scratch, policy=None):
     # 新身分只代表本次靜態重播，不能把成功轉檔說成全時段零缺口。
     state.initialize_run(root, configuration(sources), continuous=True)
     m = read(root/'manifest.json')
     counts = Counter(read=0, written=0, duplicates=0, cross_input_duplicates=0, control=0, split_extra=0)
-    days = write_archive(root, m['run_id'], sources, scratch, counts)
+    days = write_archive(root, m['run_id'], sources, scratch, counts, policy)
     spans = boundaries(sources)
     report = dict(run_id=m['run_id'], exchange=m['config']['family'], counts=dict(counts), days=days,
                   inputs=[s.info for s in sources], boundaries=spans)

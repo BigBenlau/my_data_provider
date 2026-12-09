@@ -5,6 +5,7 @@ import heapq
 import sqlite3
 
 from common import LOG
+from common.protocol import classify, decode
 from .sources import records
 
 key = import_module("01_collector.runtime.network.transport").key
@@ -28,10 +29,21 @@ def events(decoder, row, counts):
         return parts
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
         # 新 adapter 不認識的舊行情保留原文和原因，不能只靠時間或價量刪除。
+        if row['raw']=='pong' or str(exc)=='not a matching data message' and known_control(row):
+            return []
         counts['validation_errors'] += 1
         if counts['validation_errors'] <= 5:
             LOG.warning('event=history_unclassified feed=%s seq=%s error=%s', key(row), row['seq'], exc)
         return [dict(record=dict(row, validation_error=str(exc)), strong=False)]
+
+
+def known_control(row):
+    # 部分舊 run 將 ACK 和心跳包成 ws。只忽略可辨別的控制原文，錯路由行情仍留待覆核。
+    obj = decode(row)
+    kind, _ = classify(row,obj)
+    return kind=='ack' or (kind=='control' and isinstance(obj,dict) and
+            (obj.get('type') in ('subscriptions','heartbeat') or obj.get('op') in ('pong','ping','subscribe')
+             or obj.get('event')=='subscribe' or 'result' in obj and 'id' in obj))
 
 
 class Copies:
@@ -83,11 +95,12 @@ class Copies:
 def stream(sources):
     # 每條輸入只預讀一列。同一接收時間按參數次序決定先後，單一路徑永遠遵守原 seq。
     with ExitStack() as stack:
-        inputs = [stack.enter_context(closing(records(src))) for src in sources]
+        inputs = [stack.enter_context(closing(src.records() if hasattr(src, 'records') else records(src))) for src in sources]
         heap = []
         for i, rows in enumerate(inputs):
-            order, row = next(rows)
-            heapq.heappush(heap, (order, i, row))
+            item = next(rows, None)
+            if item is not None:
+                heapq.heappush(heap, (item[0], i, item[1]))
         while heap:
             order, i, row = heapq.heappop(heap)
             yield order, i, row
@@ -118,14 +131,16 @@ def envelope(row, src, index, seq):
     return row
 
 
-def combine(sources, work, counts):
+def combine(sources, work, counts, policy=None):
     # 只對保留的原文重新分配連續正式序號，副本及控制訊息均列入守恆統計。
     decoder = Decoder()
     seq = 0
+    reset = False
     with closing(sqlite3.connect(work)) as db, closing(stream(sources)) as rows:
         copies = Copies(db)
         for order, index, raw in rows:
             counts['read'] += 1
+            reset |= bool(raw.pop('_history_gap', False))
             if counts['read'] % 8192 == 0:
                 db.execute('DELETE FROM seen WHERE stamp < ?', (order-WINDOW_US,))
                 db.commit()
@@ -135,14 +150,25 @@ def combine(sources, work, counts):
                 counts['control'] += 1
                 continue
             src = sources[index]
-            observe(src, raw)
             parts = events(decoder, raw, counts)
+            if not parts:
+                counts['control'] += 1
+                continue
+            observe(src, raw)
             counts['split_extra'] += len(parts) - 1
             for event in parts:
+                if policy and policy.duplicate(event, src, counts):
+                    counts['duplicates'] += 1
+                    continue
                 row = copies.compare(event, index, seq+1, counts)
                 if row is not None:
                     seq += 1
                     counts['written'] += 1
+                    if policy:
+                        policy.kept(event, row, seq)
+                    if reset:
+                        row['history_reset_before'] = True
+                        reset = False
                     yield envelope(row, src, index, seq)
     if seq != counts['read'] + counts['split_extra'] - counts['control'] - counts['duplicates']:
         raise ValueError('input and output counts disagree')
