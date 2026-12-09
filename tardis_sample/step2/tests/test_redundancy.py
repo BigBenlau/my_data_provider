@@ -1,5 +1,6 @@
 """雙副本框架的固定事件、崩潰邊界、配額與交接驗收。"""
 import asyncio
+from contextlib import closing
 import gzip
 import importlib
 import json
@@ -135,6 +136,74 @@ class MergeTests(unittest.TestCase):
         with self.store.db: self.store.db.execute('UPDATE gaps SET created=0 WHERE resolved=0')
         self.assertEqual(monitor.resolve_gaps(), ['binance-futures/BTCUSDT/depth@0ms'])
 
+    def test_late_fork_covers_merged_gap(self):
+        # A 的缺口已超時，B 晚到的兩條分支中只有 100→115→130 能接通。
+        def depth(last, previous):
+            # 原生前序與更新範圍可獨立於 worker 的交付次序。
+            record = event('depth@0ms', last)
+            payload = json.loads(record['raw'])
+            payload['data'].update(pu=previous, U=previous+1)
+            return dict(record, raw=json.dumps(payload))
+
+        with closing(MergeStore(self.root/'live', self.config, continuous=True)) as store:
+            send(store, 'A', [depth(100, 99), depth(130, 115)])
+            with store.db:
+                store.db.execute('UPDATE gaps SET created=0')
+            monitor = Monitor(store, self.config)
+            feed = 'binance-futures/BTCUSDT/depth@0ms'
+            self.assertEqual(monitor.resolve_gaps(), [feed])
+            self.assertEqual([name for _, name in monitor.snapshot_requests()], [feed])
+            send(store, 'B', [depth(110, 100), depth(115, 100)])
+            monitor.resolve_gaps()
+            self.assertEqual(store.db.execute(
+                "SELECT resolved FROM gaps WHERE worker='__merged__' AND start_u=100 AND end_u=130"
+            ).fetchall(), [(1,)])
+            self.assertEqual(monitor.snapshot_requests(), [])
+
+    def test_sequence_proof_requires_a_connected_path(self):
+        # 同終點有多個版本時任一有效鏈都可使用，其他商品、快照與孤立端點不能搭橋。
+        futures = 'binance-futures/BTCUSDT/depth@0ms'
+        spot = 'binance/BTCUSDT/depth@100ms'
+        rows = [(futures, 110, 100, 101, 0), (futures, 115, 100, 101, 0),
+                (futures, 120, 114, 101, 0), (futures, 125, 115, 101, 1),
+                (futures, 130, 120, 101, 0), (futures, 130, 125, 101, 0),
+                (futures, 135, 111, 101, 0), (futures, 135, 110, 101, 0),
+                (futures, 140, None, 101, 0), (futures.replace('BTC', 'ETH'), 120, 115, 116, 0),
+                (spot, 105, None, 101, 0), (spot, 110, None, 104, 0), (spot, 130, None, 112, 0)]
+        with self.store.db:
+            self.store.db.executemany('INSERT INTO edges(feed,u,previous,first,reset) VALUES(?,?,?,?,?)', rows)
+        monitor = Monitor(self.store, self.config)
+        self.assertEqual(monitor.chain(futures, 100, 130), 115)
+        self.assertEqual(monitor.chain(futures, 100, 140), 135)
+        self.assertEqual(monitor.chain(spot, 100, 130), 110)
+
+    def test_upgrade_rechecks_retained_gaps_once(self):
+        # 模擬舊版已通報並移出待查清單的缺口，重開後只重查仍有終點證據者。
+        feed = 'binance-futures/BTCUSDT/depth@0ms'
+        for continuous in (True, False):
+            root = self.root/str(continuous)
+            with self.subTest(continuous=continuous), closing(MergeStore(root, self.config, continuous=continuous)) as store:
+                db = store.db
+                with db:
+                    db.executemany('INSERT INTO edges VALUES(?,?,?,?,NULL,0)',
+                                   [(1, feed, 110, 100), (2, feed, 115, 100)])
+                    table = 'main.edges' if continuous else 'archive.edges'
+                    db.executemany(f'INSERT INTO {table} VALUES(?,?,?,?,NULL,0)',
+                                   [(3, feed, 130, 115), (4, feed, 150, 145)])
+                    db.executemany("INSERT INTO gaps VALUES('__merged__',?,100,?,0,2)",
+                                   [(feed, end) for end in (130, 150, 160)])
+                    db.execute('DELETE FROM dirty_gaps')
+                monitor = Monitor(store, self.config)
+                with patch.object(monitor, 'chain', wraps=monitor.chain) as check:
+                    monitor.resolve_gaps()
+                    self.assertEqual(check.call_count, 2)
+                rows = db.execute('SELECT end_u,resolved FROM gaps ORDER BY end_u').fetchall()
+                self.assertEqual(rows, [(130, 1), (150, 2), (160, 2)])
+            with closing(MergeStore(root, self.config, continuous=continuous)) as reopened:
+                monitor = Monitor(reopened, self.config)
+                with patch.object(monitor, 'chain', wraps=monitor.chain) as check:
+                    monitor.resolve_gaps()
+                    check.assert_not_called()
 
     def manifest(self, started):
         # 建立 reader 所需的封存資訊，不替實際資料完整性背書。

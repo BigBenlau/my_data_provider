@@ -14,33 +14,54 @@ class Monitor:
         self.config = config
         self.options = config['redundancy']
 
-    def chain(self,feed,start,end):
-        # 合併近期與歷史的前序證據，只查與缺口相交的更新。
-        edges = self.db.execute('SELECT u,previous,first,reset FROM all_edges WHERE feed=? AND u>? AND u<=? ORDER BY u',
-                                (feed,start,end))
-        cursor = start
-        for u,prev,first,reset in edges:
-            if not reset and (prev==cursor or (prev is None and first is not None and first<=cursor+1)):
-                cursor=max(cursor,u)
-        return cursor
+    def chain(self, feed, start, end):
+        # 按終點遞增讀取。兩席可以從同一前序分岔，後續更新可接任一已到達的序號。
+        edges = self.db.execute(
+            'SELECT u,previous,first FROM all_edges WHERE feed=? AND u>? AND u<=? AND reset=0 ORDER BY u',
+            (feed, start, end))
+        reachable = {start}
+        furthest = start
+        spot_depth = feed.startswith('binance/') and feed.endswith('/depth@100ms')
+        for u, previous, first in edges:
+            if previous is None:
+                # Binance 現貨用 [U,u] 涵蓋下一個更新；期貨與 OKX 需要明確的前序。
+                linked = spot_depth and first is not None and first <= furthest + 1 <= u
+            else:
+                linked = previous in reachable
+            if linked:
+                if u == end:
+                    return end
+                reachable.add(u)
+                furthest = u
+        return furthest
+
+    def requeue_saved_gaps(self):
+        # 舊工作庫升級時，只重查仍保有終點證據的缺口。入列和版本標記一起提交。
+        if self.db.execute('PRAGMA main.user_version').fetchone()[0] != 0:
+            return
+        tables = ('main.edges',) if self.store.continuous else ('main.edges', 'archive.edges')
+        with self.db:
+            for table in tables:
+                # 直接使用兩份索引的 (feed,u)，避免為舊歸檔展開整個聯集。
+                self.db.execute(
+                    'INSERT OR IGNORE INTO dirty_gaps(gap) SELECT g.rowid FROM gaps g '
+                    f'WHERE g.resolved<>1 AND EXISTS (SELECT 1 FROM {table} e '
+                    'WHERE e.feed=g.feed AND e.u=g.end_u AND e.reset=0)')
+            self.db.execute('PRAGMA main.user_version=1')
 
     def resolve_gaps(self):
         # 用跨路序號邊串接缺口；無法串接只回報未覆蓋，不憑較大 u 宣稱已補齊。
         # 待查缺口在等待期限後仍無覆蓋證據時，會列入健康報告。
-        now = time.time(); unresolved = []
-        rows = self.db.execute('SELECT rowid,worker,feed,start_u,end_u,created,resolved FROM gaps WHERE rowid IN (SELECT gap FROM dirty_gaps)').fetchall()
+        self.requeue_saved_gaps()
+        now = time.time()
+        rows = self.db.execute('SELECT rowid,worker,feed,start_u,end_u FROM gaps WHERE rowid IN (SELECT gap FROM dirty_gaps)').fetchall()
         with self.db:
-            for ident, worker, feed, start, end, created, resolved in rows:
+            for ident, worker, feed, start, end in rows:
                 self.db.execute('DELETE FROM dirty_gaps WHERE gap=?', (ident,))
                 cursor = self.chain(feed,start,end)
                 if cursor >= end:
                     self.db.execute('UPDATE gaps SET resolved=1 WHERE rowid=?', (ident,))
                     LOG.info('event=single_path_gap_covered worker=%s feed=%s from=%s to=%s', worker, feed, start, end)
-                elif now - created >= self.options['match_wait_seconds']:
-                    unresolved.append(feed)
-                    if resolved == 0:
-                        LOG.error('event=uncovered_sequence_gap worker=%s feed=%s from=%s to=%s', worker, feed, start, end)
-                        self.db.execute('UPDATE gaps SET resolved=2 WHERE rowid=?', (ident,))
             due = now - self.options['match_wait_seconds']
             for worker, feed, start, end in self.db.execute('SELECT worker,feed,start_u,end_u FROM gaps WHERE resolved=0 AND created<=?', (due,)):
                 LOG.error('event=uncovered_sequence_gap worker=%s feed=%s from=%s to=%s', worker, feed, start, end)
