@@ -4,6 +4,7 @@ import time
 import aiohttp
 from common import LOG
 from .network.transport import adapter
+from .network.quiet_quote import FEED, SpotBookProbe
 
 
 class Pulse:
@@ -110,7 +111,11 @@ class Pulse:
         self.group['pulse'] = self
         for value in self.stats.values():
             value['connected'] = True
-        tasks = asyncio.create_task(self.read(ws,endpoint)),asyncio.create_task(self.timer(ws))
+        tasks = [asyncio.create_task(self.read(ws,endpoint)),asyncio.create_task(self.timer(ws))]
+        if FEED in self.stats:
+            probe = self.group['quote_probe'] = SpotBookProbe(self.worker,self.stats[FEED],self.session,
+                                  lambda: self.line.candidate and self.line.candidate[0] is self.stats)
+            tasks.append(asyncio.create_task(probe.run(ws)))
         try:
             done,_ = await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -123,3 +128,4 @@ class Pulse:
             if self.route:
                 await self.route
             self.group.pop('pulse',None)
+            self.group.pop('quote_probe',None)

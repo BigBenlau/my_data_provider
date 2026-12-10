@@ -10,6 +10,7 @@ from common import LOG
 from common.protocol import FAMILIES
 from ..runtime.redundancy import COLLECTOR_ROOT, feed_groups
 from ..runtime.network.transport import key
+from ..runtime.network.quiet_quote import CHECKING, FEED, QUIET, quiet_reason
 from ..runtime.state import read, read_deployment
 from ..storage.segments.cohorts import archive_root
 from . import batch_docker as engine
@@ -27,6 +28,10 @@ def seat_reason(cfg, state, feed, now):
     limit = silence(cfg,feed)
     if not limit:
         return 'quiet' if 0<=now-activity(raw)<=60 else 'control_stale'
+    if key(feed)==FEED:
+        reason = quiet_reason(raw,now,state.get('written',0),limit)
+        if reason:
+            return reason
     last = max(activity(raw),(raw.get('last_data_us') or 0)/1e6,(raw.get('session_started_us') or 0)/1e6)
     if 'last_activity_us' in raw and not periodic(feed) and now-last>75:
         return 'control_stale'
@@ -46,7 +51,14 @@ def coverage(cfg, states, now):
             reasons = {slot:seat_reason(cfg,states[slot],feed,now) for slot in SLOTS}
             values = set(reasons.values())
             good = sum(v in ('healthy','quiet') for v in reasons.values())
-            if values=={'silent'} and not periodic(feed):
+            if key(feed)==FEED and values & (QUIET|CHECKING):
+                if values<=QUIET:
+                    label = 'quiet'
+                elif 'healthy' in values or values & {'listed_quiet','verified_quiet'} and values - QUIET - CHECKING:
+                    label = 'degraded'
+                else:
+                    label = 'suspect'
+            elif values=={'silent'} and not periodic(feed):
                 label = 'quiet'
             elif not good:
                 label = 'uncovered'

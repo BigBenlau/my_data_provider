@@ -33,6 +33,8 @@ class IndexArchive:
                 db.execute(f'CREATE UNIQUE INDEX IF NOT EXISTS archive.{table}_key ON {table}({keys})')
             db.execute('CREATE INDEX IF NOT EXISTS archive.event_lookup ON seen(feed,ident,digest)')
             db.execute('CREATE INDEX IF NOT EXISTS archive.edge_lookup ON edges(feed,u)')
+            db.execute("CREATE INDEX IF NOT EXISTS archive.futures_depth_children ON edges(feed,previous,u) "
+                       "WHERE reset=0 AND previous<u AND feed GLOB 'binance-futures/*/depth@0ms'")
             db.execute('CREATE TABLE IF NOT EXISTS index_sweep(id INTEGER PRIMARY KEY,cursor INTEGER,upper_seq INTEGER)')
             db.execute('INSERT OR IGNORE INTO index_sweep VALUES(1,0,0)')
             db.execute('CREATE INDEX IF NOT EXISTS hot_received ON seen(received)')

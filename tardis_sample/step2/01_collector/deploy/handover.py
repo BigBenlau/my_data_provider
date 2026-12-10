@@ -4,6 +4,7 @@ import time
 from ..ops.status import seat_reason
 from ..ops.ws_health import RECONNECT_GRACE_SECONDS, SLOTS, activity, periodic, snapshot
 from ..runtime.network.transport import key
+from ..runtime.network.quiet_quote import FEED
 from ..runtime.redundancy import configured_feeds
 from ..runtime.state import read
 
@@ -47,12 +48,15 @@ def evidence(config, feed, state, measured, now):
     reason = seat_reason(config,dict(state,feeds={name:lane}),feed,now)
     if reason=='quiet':
         return 'control'
-    if reason not in ('healthy','silent'):
+    proven_quiet = name==FEED and reason in ('listed_quiet','verified_quiet')
+    if not proven_quiet and reason not in ('healthy','silent'):
         return reason
     if not 0<lane['durable']<=state['written']:
         return 'awaiting_disk'
     if received<=0 or received<(raw.get('session_started_us') or 0) or received>now*1e6:
         return 'invalid_time'
+    if proven_quiet:
+        return 'quiet'
     if reason=='silent' and not periodic(feed) and 0<=now-activity(raw)<=75:
         return 'quiet'
     return reason

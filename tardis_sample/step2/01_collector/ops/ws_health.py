@@ -7,6 +7,7 @@ import uuid
 
 from ..runtime.state import exclusive, read, publish
 from ..runtime.network.transport import adapter, key
+from ..runtime.network.quiet_quote import FEED, QUIET, CHECKING, confirmed_quiet, quiet_reason
 from ..runtime.redundancy import feed_groups
 
 SLOTS = ('A','B')
@@ -94,10 +95,32 @@ def joint_silence(feed, raw, peer, other, now, limit):
             and not recently_durable(other,key(feed),now,limit or 60))
 
 
+def check_silent_quote(name, raw, own, other, old, now, limit, who, group, issues, choices):
+    # 成交安靜期間仍繼續收訊。明確的訂閱失效或持續價量偏差才要求建立候選。
+    if name!=FEED or not raw.get('connected') or not raw.get('subscribed'):
+        return False
+    reason = quiet_reason(raw,now,own['written'],limit)
+    if not reason:
+        return False
+    covered = recently_durable(other,name,now,limit)
+    if reason in QUIET and not covered:
+        return True
+    if reason in CHECKING and not covered:
+        if reason in ('quote_unavailable','no_market_sample'):
+            issues[who].append(f'{who}/{name}: {reason}')
+        return True
+    issues[who].append(f'{who}/{name}: {reason}' + (' (peer receiving)' if covered else ''))
+    point = own['feeds'].get(name,{})
+    point['streak'] = old.get('streak',0)+1 if covered and other['feeds'][name].get('progress') else 0
+    failed = reason.startswith('subscription_') or reason in ('quote_mismatch','control_stale')
+    if reason!='awaiting_disk' and (failed or point['streak']>=2) and not own['stalled']:
+        choices.append((who,group,name,raw['session']))
+    return True
+
+
 def diagnose(config, groups, states, samples, prev, now):
     # 心跳、磁碟、雙邊靜默與單邊落後分開呈報；控制訊息無法滿足收訊條件。
-    issues = {who:[] for who in SLOTS}
-    choices = []
+    issues,choices = {who:[] for who in SLOTS},[]
     opts = config['redundancy']
     for who,peer in (('A','B'),('B','A')):
         own,other = samples[who],samples[peer]
@@ -116,8 +139,10 @@ def diagnose(config, groups, states, samples, prev, now):
                 old = baseline.get('feeds',{}).get(name,{}) if baseline.get('started') == own['started'] else {}
                 limit = silence(config,feed)
                 peer_raw = states[peer].get('feeds',{}).get(name,{})
+                if check_silent_quote(name,raw,own,other,old,now,limit,who,group['id'],issues,choices):
+                    continue
                 quiet = joint_silence(feed,raw,peer_raw,other,now,limit)
-                problem = reconnect_issue(raw, s, old, now, None if quiet else limit)
+                problem = reconnect_issue(raw,s,old,now,None if quiet else limit)
                 if problem:
                     max_age = min(limit, RECONNECT_GRACE_SECONDS) if limit else RECONNECT_GRACE_SECONDS
                     covered = (peer_raw.get('connected') and peer_raw.get('subscribed')
@@ -157,6 +182,10 @@ def candidate_ready(feed, cand, other, written, peer_written, opts, now, since):
     if (not cand.get('connected') or not cand.get('subscribed') or not cand.get('session') or
             now-born<opts['verify_seconds'] or not cand.get('chain_ok',True)):
         return False
+    check = cand.get('quote_check',{})
+    if check.get('session')==cand.get('session') and (
+            check.get('listing') in ('missing','timeout','rejected') or check.get('rest')=='mismatch'):
+        return False
     if feed['channel'] in SPARSE:
         return 0<=now-activity(cand)<=60
     if feed['channel'] in ('level2_batch','books','orderbook.50','orderbook.1'):
@@ -167,6 +196,8 @@ def candidate_ready(feed, cand, other, written, peer_written, opts, now, since):
               (other.get('last_data_us') or 0)>=recent*1e6)
     if (cand.get('last_data_us') or 0)<recent*1e6:
         # 安靜的商品也要有本會話真實行情落盤，單靠其他商品的 ACK 不可退舊線。
+        if key(feed)==FEED:
+            return not active and confirmed_quiet(cand,written,now,born)
         return (not active and not periodic(feed) and other.get('connected') and other.get('subscribed')
                 and 0<=now-activity(cand)<=75 and 0<cand.get('first_delivery',0)<=written
                 and (cand.get('first_data_us') or 0)>=born*1e6)
@@ -267,7 +298,8 @@ def covers_slot(groups, config, state, sample, now):
             if limit is None and 'last_control_us' in raw and now-activity(raw)>60:
                 return False
             if limit and not recently_durable(sample, name, now, limit):
-                return False
+                if name!=FEED or not confirmed_quiet(raw,state['written'],now,(raw.get('session_started_us') or 0)/1e6):
+                    return False
             advancing = advancing or measured.get('progress', False)
     return advancing
 

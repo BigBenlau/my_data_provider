@@ -17,6 +17,7 @@ from .replicas.replica_protocol import subscription, classify_group, atoms
 from .network.rest_schedule import Schedule
 from .network.ws_rotation import GroupLines
 from .heartbeat import Pulse
+from .network.quiet_quote import FEED
 from .network.capture_probe import sample
 
 
@@ -147,6 +148,10 @@ class Worker:
         binary = isinstance(raw, bytes)
         if obj is None:
             obj = decode_frame(raw)
+        probe = group.get('quote_probe')
+        if probe and isinstance(obj,dict) and 'id' in obj and probe.reply(obj):
+            self.control(group)
+            return 0
         kind, matching = classify_group(group, obj)
         if kind == 'error': raise ValueError(str(obj))
         if kind == 'ack':
@@ -170,6 +175,8 @@ class Worker:
         delivery = self.spool.emit(record)
         state = group.get('stats', self.stats)[key(feed)]
         state['last_delivery'] = delivery
+        if probe and state is probe.raw:
+            probe.market(obj['data'])
         if group.get('pulse') and (group['id']==self.probe_group or group['pulse'].line.candidate):
             sample(feed,obj,state,received,delivery)
         if state['last_data_us'] is None:
@@ -286,7 +293,7 @@ class Worker:
         async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0), timeout=timeout) as self.ws_http:
             # 純 WebSocket 訂閱只需要行情連線池。
             rest = (aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=10), timeout=timeout)
-                    if self.schedule.has_rest_jobs else nullcontext())
+                    if self.schedule.has_rest_jobs or FEED in self.stats else nullcontext())
             async with rest as self.rest_http:
                 await self.lifecycle()
 
@@ -295,7 +302,7 @@ class Worker:
         sender = asyncio.create_task(self.sender()); watcher = asyncio.create_task(self.watchdog())
         control = asyncio.create_task(self.control_sender())
         captures = [asyncio.create_task(line.run()) for line in self.lines.values()]
-        if self.rest_http is not None:
+        if self.rest_http is not None and self.schedule.has_rest_jobs:
             captures.extend(asyncio.create_task(self.rest_loop()) for _ in range(2))
         stop = asyncio.create_task(self.stop.wait())
         try:

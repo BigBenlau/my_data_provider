@@ -219,6 +219,10 @@ CREATE TABLE IF NOT EXISTS markers(worker TEXT,feed TEXT,session TEXT,u INTEGER,
 CREATE TABLE IF NOT EXISTS gaps(worker TEXT,feed TEXT,start_u INTEGER,end_u INTEGER,created REAL,resolved INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS edges(seq INTEGER PRIMARY KEY,feed TEXT,u INTEGER,previous INTEGER,first INTEGER,reset INTEGER);
 CREATE INDEX IF NOT EXISTS edge_lookup ON edges(feed,u);
+CREATE INDEX IF NOT EXISTS futures_depth_children ON edges(feed,previous,u)
+ WHERE reset=0 AND previous<u AND feed GLOB 'binance-futures/*/depth@0ms';
+CREATE TABLE IF NOT EXISTS fork_watch(gap INTEGER PRIMARY KEY,endpoint_seq INTEGER,checked_seq INTEGER,need_parent INTEGER);
+CREATE TABLE IF NOT EXISTS fork_proofs(gap INTEGER PRIMARY KEY,before_u INTEGER,after_u INTEGER);
 CREATE TABLE IF NOT EXISTS conflicts(feed TEXT,created REAL,seq INTEGER,variant_seq INTEGER,category TEXT);
 CREATE INDEX IF NOT EXISTS conflict_feed_time ON conflicts(feed,created);
 CREATE TABLE IF NOT EXISTS session_faults(worker TEXT,feed TEXT,session TEXT,reason TEXT,created REAL,

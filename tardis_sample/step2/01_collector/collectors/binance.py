@@ -46,6 +46,8 @@ class RestPolicy:
         # 排程器用回傳值扣減權重配額，每次 HTTP 呼叫的成本依端點計算。
         if channel == 'depthSnapshot':
             return 50 if market == 'binance' else 20
+        if market == 'binance' and channel == 'ticker/bookTicker':
+            return 2
         return 20 if market == 'binance' and channel == 'exchangeInfo' else 1
 
     @staticmethod

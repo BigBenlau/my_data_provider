@@ -102,6 +102,46 @@ python3 -B raw_history scan --edges --report
 
 ## 復核歷史斷點與 OKX 來源變更
 
+### Binance BTC、ETH 深度告警
+
+若先要把共同失效和單席降級通報拆到商品與原生頻道，可直接讀正式工作庫。以下只統計通報，數秒至數分鐘的正常市場靜默也可能曾被舊版通報。這個查詢不解壓行情，適合歷史整理仍在執行時使用。
+
+```bash
+python3 -B raw_history coverage \
+    --from 2026-12-08T18:43:46Z --to 2026-12-09T18:43:46Z
+```
+
+`notices_by_symbol` 列各商品合計，`notices_by_feed` 列有通報的市場、商品與頻道。查詢依每筆 `coverage_changes.details.current` 計數；同一來源反覆進入某狀態會累計多次。加 `--symbols BTCUSDT ETHUSDT` 可縮小清單。
+
+在 server 的 `tardis_sample/step2` 執行。以下命令從 `01_collector/output/raw/merged/binance` 讀正式歸檔，以 2026-12-08 至 12-09 的通報為例。工具只讀正式資料，暫存的原生序號索引放在 `raw_history/output`，結束後回收。合併器的登記時間依賴當時積壓量，因此另選較寬的**實際接收時窗**。兩個時窗都包含起點，結尾為排除邊界。
+
+```bash
+nice -n 10 python3 -B raw_history depth-gaps \
+  --reported-from 2026-12-08T18:43:46Z --reported-to 2026-12-09T18:43:46Z \
+  --receive-from 2026-12-08T18:00:00Z --receive-to 2026-12-09T18:50:00Z
+```
+
+預設核對 `__merged__` 仍待查或未覆蓋的 BTCUSDT、ETHUSDT 現貨與 USDⓈ-M 期貨深度，加 `--all-reported` 會包含已結案紀錄。用 `--symbols BTCUSDT ETHUSDT SOLUSDT GRTUSDT` 可查四個商品。JSON 的 `feeds` 按市場、商品和原生 channel 計數。沒有選中告警的來源，`raw_ws_rows` 顯示 `null`。`gaps` 逐段列出工作庫的通報狀態、歸檔端點的正式 seq 及接收時間。查核使用本次合併器的歸檔 run 身分，包含收據明確繼承的前批。單筆可直接指定原生更新 ID，此方式也適用於只備份了正式歸檔的目錄。
+
+```bash
+nice -n 10 python3 -B raw_history depth-gaps \
+  --gap binance-futures/BTCUSDT/depth@0ms 12393182659326 12393184009847 \
+  --receive-from 2026-12-09T17:10:00Z --receive-to 2026-12-09T17:50:00Z
+```
+
+| 結果 | 在本次正式歸檔範圍能確認的事 |
+|---|---|
+| `direct_chain` | 兩端的原文及同一商品的完整銜接都存在。期貨按 `pu → u`，現貨按 `[U,u]`。 |
+| `joined_fork` | 期貨兩端各自在原文中連到較早的共同前序，也各自連到較晚的共同終點。報告列出兩個錨點。 |
+| `missing_endpoint` | 至少一端的更新原文在指定接收窗內找不到。可擴大接收窗再查。 |
+| `not_connected_in_window` | 找到兩端，但這個窗內的原文仍無法接通。若疑及窗外或另一個獨立歸檔，須另行核實。 |
+
+工具以已驗證歸檔水位固定一次讀取範圍，每個相關 UTC 日的封段只掃一次，核對 gzip、筆數與摘要；日檔混合多種行情，查整天可能耗時。每 30 秒有進度寫到 stderr。區間未驗證、壞檔或收據不足時會回報錯誤。檢查過程可與採集或歷史整理並行，磁碟繁忙時在 Ubuntu 命令前加 `ionice -c 3` 可降低背景 I/O 優先級。
+
+另可用 `--root 已結案的Binance歸檔` 核對上一代有正式封段收據的日檔。工具要求 manifest 宣告筆數與歸檔終點相符。這類歸檔的 `verified_through_utc` 顯示 `null`，證據範圍由 `through_seq` 指定。端點若附有 `source_session`、`source_slot`、`source_run_id`，可依這些欄位及實際接收時間對照 WebSocket 日誌。
+
+### 盤點斷點及 OKX 來源
+
 在 `tardis_sample/step2` 用執行採集的帳號操作。設定 `INV` 為上一步產生的相對路徑。只帶 `--inventory` 可在另一部電腦分析同一份報告，不需要本機有採集原檔。
 
 ```bash

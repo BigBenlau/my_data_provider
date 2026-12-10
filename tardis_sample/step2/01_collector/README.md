@@ -77,6 +77,12 @@ merged/binance/
 
 合併器另行檢查原生更新鏈。Binance 期貨與 OKX 可沿 A/B 提供的不同前序路徑接到終點，Binance 現貨深度可用重疊的更新範圍銜接。升級後首次檢查會重核工作索引仍有終點證據的既有缺口。索引已回收的歷史區間須用正式歸檔核對。
 
+Binance 期貨 `depth@0ms` 由 WebSocket 推送。當合併次序在 A/B 的分岔間跳轉，例如 A 是 `100→110→130`、B 是 `100→115→130`，合併器會核對兩端能否分別沿原生 `pu→u` 回到共同前序、再走到共同後繼。通過後，`fork_proofs` 留下兩個錨點並記錄 `merged_depth_fork_covered`。缺少接合證據仍保留缺口。REST 深度快照提供後續重建起點。逐商品核對過去的告警可使用 `raw_history depth-gaps`。[歷史複核命令](../raw_history/README.md)
+
+Binance 現貨 `GRTUSDT/bookTicker` 只在最佳買賣價或掛量變動時推送。兩席已有本會話落盤報價、連線仍活躍時，60 秒靜默先觀察。達 180 秒，各席在原 WebSocket 查訂閱清單。達 300 秒，透過共用限額查一次 REST 最佳買賣價量，各席各自對照最後落盤的四個值。持續靜默時重做查核。相同報價支持當下市場安靜，兩次取樣之間的完整度仍需其他行情佐證。[Binance 一檔推送](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#individual-symbol-book-ticker-streams) · [REST 最佳買賣報價](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md#symbol-order-book-ticker)
+
+在 `status --exchange binance --json` 的 `coverage` 可查兩席原因。`listed_quiet` 表示訂閱清單含該商品，`verified_quiet` 表示當前價量也一致。`quote_unavailable` 表示 REST 證據待確認。若訂閱已消失、名單查詢逾時，或兩次獨立比價相隔至少 10 秒仍與同一筆落盤報價不符，健康檢查器可啟動該組候選。候選的查詢提前到靜默 30／60 秒，且必須先收到自身會話的真實 GRT 行情。所有診斷回覆僅供健康判斷。
+
 Docker 每 30 秒檢查 A/B 和合併器，啟動期過後連續 3 次失敗才標記 `unhealthy`。單席 WebSocket 重連時，若另一席同市場、商品、頻道的訂閱有效，且近期行情已落盤，從首次觀察到失聯起給 60 秒寬限。重試握手沿用同一個起點。雙路失聯、心跳過期、寫盤停滯和 REST 逾期會在當次探針列出。每席約每 5 秒更新健康檔，雙席同時失去覆蓋時優先恢復。[健康檢查](ops/capture_health.py) · [受控修復](ops/ws_health.py)
 
 持續的單路故障先由 worker 重連，探針也可開一組候選 WebSocket，驗證候選與另一席的行情都已落盤再換線。只有整席心跳超過 3 倍 `worker_timeout`（預設 60 秒），且對席所有 WebSocket 訂閱和常態來源的持久收訊通過檢查，才允許該席正常退出交給 Docker 重啟。單次程序生命週期最多請求一次。[部署與故障處理](deploy/DOCKER_DEPLOYMENT.md#健康告警與重啟)

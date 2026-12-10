@@ -35,6 +35,8 @@ def parser():
     join.add_argument('--dry-run', action='store_true', help='只列出輸入、上限和目的地，不轉檔')
     from .publish.command import arguments
     arguments(commands)
+    from .audit.depth import arguments as depth_arguments
+    depth_arguments(commands)
     return cli
 
 
@@ -42,8 +44,15 @@ def main():
     # 一般訊息送 stderr，JSON 可單獨存檔。轉換失敗不留下可被 02 誤讀的成品。
     args = parser().parse_args()
     configure_logging()
+    if args.action == 'coverage':
+        from .audit.depth import coverage_counts
+        print(json.dumps(coverage_counts(args), ensure_ascii=False, indent=2))
+        return 0
     if args.action == 'consolidate':
         from .publish.command import run
+        return run(args)
+    if args.action == 'depth-gaps':
+        from .audit.depth import run
         return run(args)
     if args.action == 'scan':
         entries = scan(args.root, args.verify, args.edges)
