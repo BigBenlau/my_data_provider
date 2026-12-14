@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """第 03 階段離線比對本地 CSV 與 Tardis CSV。直接執行會使用檔頭的每日設定。"""
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import closing
 from datetime import datetime,timezone
@@ -227,7 +227,8 @@ def annotate_pair(row, scope, key, spans, missing):
     # 比對工作完成後，由主程序補齊設定範圍與參考覆蓋。
     market, target, _, symbol = key
     channels, counts = scope.evidence((market, target, symbol), spans)
-    row.update(event_intervals_us=spans, native_channels=channels, raw_receive_day_counts=counts)
+    row.update(event_intervals_us=spans,native_channels=channels,raw_receive_day_counts=counts,
+               native_dependencies=scope.dependencies[market,target,symbol])
     if row['assessment'] != 'invalid_input':
         row.update(missing_reference_receive_dates=missing, reference_coverage='provisional' if missing else 'available',
                    timestamp_basis='exchange_or_receive_fallback' if market=='binance' and target=='book_ticker' else 'mapped_timestamp')
@@ -413,7 +414,9 @@ def build_report(ours, tardis, output, own, ref, scope, start, end, cache, histo
     LOG.info('event=comparison_started ours=%s tardis=%s start_us=%s end_us=%s jobs=%s book_ticker_max_keys=%s',
              ours,tardis,start,end,jobs,max_keys)
     results = day_results(output,own,refs,scope,jobs,max_keys)
-    report = dict(start_us=start,end_us_exclusive=end,scope_basis=scope.basis,receive_margin_us=MARGIN_US,
+    report = dict(contract_version=1,comparison_rules='trade_id_and_content_or_event_multiset_v1',
+                  reference_versions={str(p):v for p,v in sorted(refs.signatures.items())},
+                  start_us=start,end_us_exclusive=end,scope_basis=scope.basis,receive_margin_us=MARGIN_US,
                   effective_start_us=scope.start,effective_end_us_exclusive=scope.end,upstream=upstream_summary(scope.report,ours),
                   invalid_pairs=sum(r['assessment']=='invalid_input' for r in results),
                   results=results,coverage_by_market_type=aggregate(results))

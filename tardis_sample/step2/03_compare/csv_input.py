@@ -5,6 +5,7 @@ import gzip
 import zlib
 
 from common import dec
+from common.contracts import digest, VERSION
 from .event_window import CsvIdentityError, signature
 
 
@@ -50,7 +51,8 @@ def receipt_for(report, path):
     if path is None:
         return None
     key = '/'.join(path.parts[-3:])
-    return dict(rows=report.get('rows',{}).get(key),bounds=report.get('timestamp_ranges',{}).get(key))
+    return dict(rows=report.get('rows',{}).get(key),bounds=report.get('timestamp_ranges',{}).get(key),
+                identity=report.get('csv_receipts',{}).get(key),key=key,required='csv_receipts' in report)
 
 
 def verify_totals(receipt, count, low, high):
@@ -59,6 +61,20 @@ def verify_totals(receipt, count, low, high):
         raise ValueError(f"expected {receipt['rows']} rows, found {count}")
     if receipt and receipt['bounds'] is not None and receipt['bounds']!=[low,high]:
         raise ValueError(f"expected range {receipt['bounds']}, found {[low,high]}")
+
+
+def verify_delivery(path, receipt, count, low, high):
+    # 逐項核對版本化收據，舊報告沒有摘要時只核對已知欄位。
+    verify_totals(receipt,count,low,high)
+    if not receipt or not receipt['required']:
+        return
+    item = receipt['identity']
+    if not item or item.get('path')!=receipt['key'] or item.get('schema_version')!=VERSION:
+        raise ValueError('missing or incompatible CSV receipt')
+    if (count,low,high)!=(item.get('rows'),item.get('first_us'),item.get('last_us')):
+        raise ValueError('CSV receipt totals mismatch')
+    if path.stat().st_size!=item.get('bytes') or digest(path)!=item.get('sha256'):
+        raise ValueError('CSV bytes or SHA-256 mismatch')
 
 
 def read_rows(path, schema, *, invalid=None, receipt=None):
@@ -83,7 +99,7 @@ def read_rows(path, schema, *, invalid=None, receipt=None):
                 low = stamp if low is None or stamp<low else low
                 high = stamp if high is None or stamp>high else high
                 yield values
-            verify_totals(receipt,count,low,high)
+            verify_delivery(path,receipt,count,low,high)
     except (ValueError,EOFError,gzip.BadGzipFile,zlib.error,csv.Error) as exc:
         detail = dict(path=str(path),line=max(1,reader.line_num if reader else 0),reason=str(exc) or type(exc).__name__,
                       expected=dict(exchange=market,symbol=symbol),actual=dict(zip(schema[:2],values[:2])))

@@ -60,7 +60,7 @@ def run_child(job, args):
     if family == 'binance':
         command.extend(['--binance-workers', str(args.binance_workers)])
     for flag, value in (('--start-us', args.start_us), ('--end-us', args.end_us), ('--date', args.date),
-                        ('--previous-input', previous)):
+                        ('--previous-input', previous),('--as-of',args.as_of)):
         if value is not None:
             command.extend([flag, str(value)])
     if args.recover:
@@ -83,6 +83,9 @@ def main():
     parser.add_argument('--jobs', type=positive, default=2, help='多家交易所同時執行的程序上限（預設 2）')
     parser.add_argument('--binance-workers', type=positive, default=1, help='每個 Binance 重播的商品處理程序數（預設 1）')
     parser.add_argument('--batch-size', type=positive, default=DEFAULT_BATCH_SIZE, help='每批提交的原始紀錄數')
+    versions = parser.add_mutually_exclusive_group()
+    versions.add_argument('--as-of',choices=('first-ready','latest'),help='預設使用首個足額水位，無事件右界時使用最新')
+    versions.add_argument('--as-of-seq',type=positive,help='釘選單一連續歸檔的已驗證序號')
     parser.add_argument('--recover', action='store_true')
     parser.add_argument('--date', type=utc_day, help='UTC 事件日期 YYYY-MM-DD，可處理採集中的已封段範圍')
     parser.add_argument('--start-us', type=int, help='事件時間下限（含），單位為 epoch 微秒')
@@ -92,6 +95,8 @@ def main():
     try:
         time_window(args.start_us, args.end_us, args.date)
         jobs = make_jobs(args)
+        if args.as_of_seq is not None and (len(jobs)!=1 or args.previous_input):
+            raise ValueError('--as-of-seq requires one continuous archive')
         if args.binance_workers > 1 and 'binance' not in args.exchange:
             raise ValueError('--binance-workers requires Binance in --exchange')
     except ValueError as exc:
@@ -100,7 +105,8 @@ def main():
         family, source, output, previous = jobs[0]
         result = replay(mapper_for(family), source, output, args.recover, args.start_us, args.end_us, args.date,
                         batch_size=args.batch_size, result='compact' if args.worker_summary else 'console',
-                        previous_input=previous, binance_workers=args.binance_workers)
+                        previous_input=previous, binance_workers=args.binance_workers,
+                        as_of=args.as_of,as_of_seq=args.as_of_seq)
         if args.worker_summary:
             print(json.dumps(result))
         return

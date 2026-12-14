@@ -15,9 +15,11 @@ WINDOW_US = import_module("01_collector.storage.window").WINDOW_US
 
 def events(decoder, row, counts):
     # 舊版 message/data 沿用 02 的種類判定。已拆過的成員沿用原始位置及文字。
+    if row['kind']=='event':
+        return [dict(record=row,strong=False)]
     if row['kind'] in ('message', 'data'):
         rest = row['channel'] in ('depthSnapshot', 'openInterest')
-        row = dict(row, kind='rest' if rest else 'ws', generation=-1)
+        row = dict(row, kind='rest' if rest else 'ws', generation=row.get('generation',-1),legacy_schema=True)
     try:
         if row['kind'] == 'rest' and not row.get('request_id'):
             return [dict(record=row, strong=False)]
@@ -124,11 +126,23 @@ def envelope(row, src, index, seq):
     row.setdefault('source_session', row.get('session'))
     if row.get('worker_id') in ('A', 'B'):
         row.setdefault('source_slot', row['worker_id'])
-    row.update(history_input=index, history_seq=row['seq'], seq=seq, merge_schema_version=3, merged=True,
-               session=f'merged:{row["exchange"]}:{row["symbol"]}')
-    for name in ('worker_id', 'boot_id', 'legacy_schema'):
-        row.pop(name, None)
+    row.update(history_input=index,history_seq=row['seq'],seq=seq,merge_schema_version=3)
+    if row.get('exchange') in ('binance','binance-futures') and row['channel'].startswith('depth') and not (
+            row.get('merged') or row.get('request_started_us') is not None or getattr(src,'slot',None)):
+        # 控制事件配對依原始 session 與 generation，不能以接收時間虛構請求時間。
+        row.update(snapshot_protocol='control',merged=False,session=f"history:{index}:{row.get('session')}")
+    else:
+        row.update(merged=True,session=f'merged:{row["exchange"]}:{row["symbol"]}')
+    for name in ('worker_id','boot_id'):
+        row.pop(name,None)
     return row
+
+
+def replay_control(row):
+    # 保留帶商品的快照及重置，純連線通知與 ACK 仍只計數。
+    return (row.get('symbol') and row.get('channel') and
+            row.get('event') in ('snapshot_begin','snapshot_error','session_end','disconnected',
+                                 'book_gap','rest_error','rest_failure'))
 
 
 def combine(sources, work, counts, policy=None):
@@ -146,7 +160,7 @@ def combine(sources, work, counts, policy=None):
                 db.commit()
             if counts['read'] % 250000 == 0:
                 LOG.info('event=history_progress read=%d written=%d duplicates=%d', counts['read'], seq, counts['duplicates'])
-            if raw['kind'] == 'event':
+            if raw['kind']=='event' and not replay_control(raw):
                 counts['control'] += 1
                 continue
             src = sources[index]
@@ -154,10 +168,11 @@ def combine(sources, work, counts, policy=None):
             if not parts:
                 counts['control'] += 1
                 continue
-            observe(src, raw)
+            if raw['kind']!='event':
+                observe(src,raw)
             counts['split_extra'] += len(parts) - 1
             for event in parts:
-                if policy and policy.duplicate(event, src, counts):
+                if policy and raw['kind']!='event' and policy.duplicate(event, src, counts):
                     counts['duplicates'] += 1
                     continue
                 row = copies.compare(event, index, seq+1, counts)

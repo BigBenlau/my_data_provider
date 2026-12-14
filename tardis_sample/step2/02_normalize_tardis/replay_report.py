@@ -6,8 +6,22 @@ import os
 from pathlib import Path
 import sqlite3
 
+from common.contracts import csv_receipts, source_intervals
 from common import LOG, utc
 from common.source_coverage import capture_end, expected_sources, DAY_US, MARGIN_US
+
+
+def frozen_sources(intervals):
+    # 相容版摘要只反映本水位已生效的來源，精確對應仍以逐來源區間為準。
+    result = {}
+    for row in intervals:
+        item = result.setdefault(row['exchange'],dict(symbols=[],outputs={}))
+        if row['symbol'] not in item['symbols']:
+            item['symbols'].append(row['symbol'])
+        group = item['outputs'].setdefault(row['type'],[])
+        if row['channel'] not in group:
+            group.append(row['channel'])
+    return result
 
 
 class ReplayJournal:
@@ -15,6 +29,8 @@ class ReplayJournal:
         # 批次計畫、警告和歷史日期的統計都不隨行情筆數堆在 Python 記憶體。
         # 使用 SQLite 暫存輸入計畫與列數，讓長時間重播的報告可逐項產生。
         self.db = db
+        self.selection = {}
+        self.root = None
         self.warning_count = 0
         self.source_counts = Counter()
         self.fallback_counts = Counter()
@@ -75,6 +91,14 @@ class ReplayJournal:
                     capture_end_basis=manifest.get('capture_end_basis'),
                     started_us=manifest['started_us'], ended_us=manifest.get('ended_us'),
                     expected_sources=expected_sources(manifest,mapper))
+        history = manifest.get('configuration_history',dict(status='legacy_unverified'))
+        item.update(configuration_history=history,as_of_mode=manifest.get('as_of_mode','sealed'),
+                    requested_sequence=manifest.get('requested_sequence'),archive_run_id=manifest.get('run_id'))
+        if history.get('cohorts') and any(c.get('settings') for c in history['cohorts']):
+            item['source_intervals'] = list(source_intervals(manifest,mapper))
+            item['expected_sources'] = frozen_sources(item['source_intervals'])
+        elif manifest.get('identity'):
+            item['identity'] = manifest['identity']
         if 'sealed_through_seq' in manifest:
             item['sealed_through_seq'] = manifest['sealed_through_seq']
             item['live_coverage'] = 'both_worker_watermarks' if manifest.get('capture_mode')=='sealed_workers' else 'legacy_sealed_prefix'
@@ -163,6 +187,8 @@ class ReplayJournal:
         rows = self.db.execute('SELECT path,count FROM files ORDER BY rowid')
         yield 'rows', '{', (f'{json.dumps(path)}: {count}' for path, count in rows)
         if not summary:
+            if self.root is not None:
+                yield 'csv_receipts','{',csv_receipts(self.root,self.db)
             ranges = self.db.execute('SELECT path,low,high FROM files ORDER BY rowid')
             yield 'timestamp_ranges', '{', (f'{json.dumps(path)}: [{low}, {high}]' for path, low, high in ranges)
             counts = self.db.execute('SELECT run,day,market,symbol,channel,n FROM source_counts ORDER BY run,day,market,symbol,channel')
@@ -197,6 +223,7 @@ class ReplayJournal:
     def publish(self, path, report):
         # 先完整寫至同目錄暫存檔，再原子發布報告。
         # fsync 確認內容落盤後才執行 replace，寫入中途失敗時仍能讀到舊報告。
+        self.root = path.parent
         temporary = path.with_suffix('.json.tmp')
         with temporary.open('w', encoding='utf-8') as stream:
             self.dump(stream, report)

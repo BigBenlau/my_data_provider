@@ -130,7 +130,7 @@ class RefactorContracts(unittest.TestCase):
         cases.csv_check(self.root)
         ours = self.root/'ours'
         member = next(ours.glob('*/trades/*.csv'))
-        member.write_text(member.read_text().replace('bad',str(cases.MID+1000)))
+        member.write_bytes(member.read_bytes().replace(b'bad',str(cases.MID+1000).encode()))
         path = cases.csv_file(self.root/'ref',cases.MARKET,'trades','2024-01-02',cases.SYMBOL,[])
         path.write_bytes(path.read_bytes()[:-4])
         dest = self.root/'strict'
@@ -153,3 +153,71 @@ class RefactorContracts(unittest.TestCase):
             path.write_bytes(gzip.compress(('\n'.join(data)+'\n').encode()))
             r = cases.compare.compare(ours,self.root/'ref',self.root/value,cases.MID,cases.END)
             self.assertEqual(r['invalid_pairs'],1,value)
+
+    def test_settings_change(self):
+        # 新增 ETH 後舊序號只能看見 BTC，包含參考側分母。
+        r = cases.settings_change(self.root)
+        self.assertEqual(r['before'],r['after'])
+        self.assertEqual(r['after']['reference'],1)
+
+    def test_legacy(self):
+        # 舊版請求開始事件與原始世代須通過整理及重播。
+        r = cases.legacy(self.root)
+        self.assertEqual(r['input']['quotes'],3)
+        self.assertEqual(r['input'],r['history'])
+
+    def test_late(self):
+        # 預設舊排程維持首版，最新與釘選版共用正式收據。
+        r = cases.late(self.root)
+        self.assertEqual(r['first']['rows'],1)
+        self.assertEqual(r['rerun'],dict(latest=2,selected=1,rows=1))
+        src = self.root/'merged/binance'
+        for idx,(kwargs,n) in enumerate([({'as_of':'latest'},2),({'as_of_seq':1},1),({'as_of_seq':2},2)]):
+            report = cases.norm.replay(cases.norm.mapper_for('binance'),src,self.root/f'v{idx}',
+                                       start=cases.MID,end=cases.END,**kwargs)
+            self.assertEqual(sum(report['rows'].values()),n)
+            self.assertEqual(report['inputs'][0]['sealed_through_seq'],n)
+        for kwargs in ({'as_of_seq':3},{'as_of_seq':1,'as_of':'latest'},{'as_of_seq':0},{'as_of':'future'}):
+            with self.assertRaises(ValueError):
+                cases.norm.replay(cases.norm.mapper_for('binance'),src,self.root/'invalid',end=cases.END,**kwargs)
+        with self.assertRaises(ValueError):
+            cases.norm.replay(cases.norm.mapper_for('binance'),src,self.root/'early',end=cases.END+100000000,as_of_seq=1)
+
+    def test_checksummed_delivery(self):
+        # 相同寬度與列數的修改仍會因摘要不同失敗，未發生清算的表頭也有收據。
+        result = cases.csv_check(self.root)
+        self.assertEqual(result['price']['assessment'],'invalid_input')
+        meta = cases.read(self.root/'ours/normalization_report.json')
+        self.assertEqual(len(meta['csv_receipts']),5)
+        self.assertEqual(sum(v['rows'] for v in meta['csv_receipts'].values()),2)
+        self.assertEqual(len([v for v in meta['csv_receipts'].values() if v['rows']==0]),4)
+
+    def test_portable_archive_and_cli(self):
+        # 可攜歸檔不依賴工作庫或目前批次，原生配置與程式指紋仍可查證。
+        import shutil
+        import subprocess
+        import sys
+        _,src = cases.first_trade(self.root)
+        dest = self.root/'backup'
+        shutil.copytree(src/'archive',dest/'archive')
+        shutil.copyfile(src/'manifest.json',dest/'manifest.json')
+        out = self.root/'csv'
+        script = Path(cases.norm.__file__).with_name('02_normalize_tardis.py')
+        args = [sys.executable,'-B',script,'--input',dest,'--output',out,'--exchange','binance','--as-of-seq','1']
+        self.assertNotEqual(subprocess.run(args+['--as-of','latest'],capture_output=True).returncode,0)
+        subprocess.run(args,check=True,capture_output=True)
+        meta = cases.read(out/'normalization_report.json')
+        src = meta['inputs'][0]
+        self.assertEqual(src['as_of_mode'],'sequence')
+        self.assertEqual(src['configuration_history']['status'],'verified')
+        self.assertIn('code_hash',src['configuration_history']['cohorts'][0]['identity'])
+        self.assertEqual(src['source_intervals'][0]['channel'],'trade')
+
+    def test_configured_intervals(self):
+        # 同一商品中途停收不能併為整段，快照與深度要同時生效。
+        key = cases.MARKET,'quotes',cases.SYMBOL
+        rows = [dict(exchange=key[0],type=key[1],symbol=key[2],channel=channel,from_us=a,
+                     to_us_exclusive=b,role='required') for channel,a,b in
+                [('depth@0ms',1,8),('depthSnapshot',2,5),('depthSnapshot',6,10)]]
+        scope = cases.compare.Scope(dict(inputs=[dict(source_intervals=rows)]),{},{},0,10)
+        self.assertEqual(scope.intervals(key,0,10),[[2,5],[6,8]])

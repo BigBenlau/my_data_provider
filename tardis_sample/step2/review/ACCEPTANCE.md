@@ -17,3 +17,20 @@ python3 -B tests/verify_step2.py --batch 2 --output evidence/check-02
 普通輸入按半開區間驗證。相接可重播，一微秒交集、前一批無可信末端或重疊的運行中歸檔拒絕。明確交接用 `--previous-input`。兩個既有多 run 去重樣例補上原先省略的非重疊接收時間與右界，保留對成交去重、表頭淘汰和空批次的驗證。缺檔抽樣測試補齊清算的方向和數量，原本只帶價格的情形獨立驗證為損壞。
 
 03 以事件日、市場、類型和商品追蹤修訂。檔頭、欄寬、時間、有限價量、成交 ID、交易方向、gzip 尾及 02 報告的全檔筆數和時界逐一驗證。可定位錯誤隔離為 `invalid_input`，作業系統、SQLite 或換版錯誤禁止發布。正式驗收可加 `--strict`，有缺檔、未定覆蓋、未匹配事件、無效輸入或未完成修訂時保存診斷再退出 2。完整匯出與抽樣沿用同一個驗證器。
+
+[第二批 305 項通過](results/batch2.json)。與第一批相同，三分鐘的 32 份 CSV 都與凍結摘要相同。
+
+## 第三批
+
+### 可攜交付契約 v1
+
+| 所在位置 | 應驗證的內容 |
+|---|---|
+| 01 archive/catalog.sqlite | 沿用 identity、sources、members、verified。追加 configurations 與 prefixes，綁定序號、接收水位、配置摘要及原生批次設定。原表仍供舊讀取器使用。 |
+| 02 normalization_report.json | 頂層 contract_version、起迄時間、接收餘量、mapper_reference 與 run_merge。inputs 逐項記錄歸檔身分、選版、收據、序號、原生來源生效區間、歷史視圖及切點。 |
+| 02 csv_receipts | 每份檔案含相對路徑、schema_version、整檔列數、事件首末微秒、位元組與 SHA-256，含表頭空檔。維持原始 rows、timestamp_ranges 欄位。 |
+| 03 comparison.json | 上游版本、參考檔身分、比較規則、來源依賴、事件區間、兩側結果及修訂關係。缺乏摘要的舊檔案僅能驗證已知欄位，標記 legacy_unverified。 |
+
+按每次已驗證發布保留批次設定的快照，載入時按原生來源展開生效起訖。Binance 深度要求快照和增量共同有效，OKX 舊聚合與逐筆來源保留原始頻道及歷史衝突證據，ticker 多路提供各自欄位。配置生效和原生實收統計分開。歷史整理以控制事件、session 和 generation 配對，絕不推算請求開始時間，整理完成後用 02 實際重播驗證再發布。
+
+02 原指令維持 `--as-of first-ready`，按事件右界加 120 秒選第一份合格收據。補入遲到資料改用 `--as-of latest`。未指定右界取最新已驗證前綴。單一連續歸檔可用互斥的 `--as-of-seq N` 指定已驗證正式序號。序號必須符合接收餘量和已發布歷史切點。需要重跑舊歷史版本時，須保留原版 history 視圖和相應程式版本。未保存批次設定歷史的舊歸檔無法事後證明當時完整訂閱範圍。

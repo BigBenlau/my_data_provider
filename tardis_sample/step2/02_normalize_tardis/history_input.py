@@ -52,6 +52,8 @@ def history_runs(live, manifest):
         yield path,m
     path, prefix = frozen[-1]
     cut, high = plan['cut']['seq'], manifest['sealed_through_seq']
+    if high<cut and manifest.get('requested_sequence') is not None:
+        raise ValueError('pinned sequence precedes published history cut')
     upper = prefix['raw_records']+max(0, high-cut)
     tag = dict(path=os.path.relpath(path,live),path_base='live_archive',run_id=prefix['run_id'],
                records=prefix['raw_records'],cut=plan['cut'],live_through_seq=high,inventory_utc=plan['inventory_utc'],
@@ -67,6 +69,10 @@ def history_runs(live, manifest):
     combined = dict(manifest, started_us=prefix['started_us'], config=cfg, sealed_through_seq=upper,
                     verified_receive_through_us=max(manifest['verified_receive_through_us'],plan['cut']['through_us']),
                     history_view=tag, history_live_manifest=manifest)
+    versions = [m.get('configuration_history',{}) for m in (prefix,manifest)]
+    if all(v.get('cohorts') for v in versions):
+        combined['configuration_history'] = dict(status='joined',versions=[v.get('sha256') for v in versions],
+                                                 cohorts=[c for v in versions for c in v['cohorts']])
     if manifest['status']=='stopped':
         combined['raw_records'] = upper
     yield live,combined

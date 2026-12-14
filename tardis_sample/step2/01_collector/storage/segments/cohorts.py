@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import time
 
+from common.contracts import cohort, publish_prefix
 from common.segments import validate_worker_mark
 from ...runtime.state import exclusive, publish, read
 from ..archive.channels import directory, catalog
@@ -95,6 +96,14 @@ def collect(root, manifest, buffer_seconds, limit, report, finalize):
         return result
 
 
+def registrations(root, rid):
+    # 退役之後仍保存原始批次 manifest，不以目前活躍清單倒推已停採的來源。
+    for path in sorted((root/'inputs').glob('*/manifest.json')):
+        meta = read(path)
+        if meta.get('archive_id')==rid:
+            yield cohort(meta)
+
+
 def publish_coverage(store, marks, result):
     # 發布水位與已驗證序號的配對，02 不會讀到本輪未完成的分段。
     db = store.db
@@ -113,6 +122,7 @@ def publish_coverage(store, marks, result):
             db.execute('INSERT INTO verified VALUES(?,?) ON CONFLICT(seq) DO UPDATE SET '
                        'through_us=max(through_us,excluded.through_us)',(seq,int(boundary*1e6)))
             through = db.execute('SELECT through_us FROM verified WHERE seq=?',(seq,)).fetchone()[0]
+            publish_prefix(db,seq,through,list(registrations(store.root,rid)))
         publish(store.root/'_state/verified.json',dict(through_us=through,seq=seq,run_id=rid))
     return boundary
 

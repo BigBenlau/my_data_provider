@@ -64,6 +64,7 @@ def upstream_summary(report, root):
         return dict(status='legacy_unverified',root=str(root))
     keys = ('run','run_id','manifest_status','started_us','ended_us','capture_end_us_exclusive','finalized_us',
             'capture_end_basis','archive_identity','sealed_through_seq','replay_through_seq','requested_receive_through_us',
+            'configuration_history','verified_receive_through_us','source_intervals','as_of_mode','history',
             'expected_raw_records','observed_raw_records','raw_segments_without_archive_receipt','live_coverage')
     warnings = report.get('recovery_warnings')
     counts = Counter()
@@ -75,7 +76,9 @@ def upstream_summary(report, root):
             a,b = warning.get('first_seq'),warning.get('last_seq')
             missing = missing+b-a+1 if type(a) is int and type(b) is int and a<=b else None
     warning_count = report.get('warning_count',len(warnings) if isinstance(warnings,list) else None)
-    return dict(status=report['status'],root=str(root),warning_count=warning_count,data_quality=report.get('data_quality'),
+    return dict(status=report['status'],root=str(root),contract_version=report.get('contract_version'),
+                csv_integrity='receipts' if 'csv_receipts' in report else 'legacy_unverified',
+                mapper_reference=report.get('mapper_reference'),warning_count=warning_count,data_quality=report.get('data_quality'),
                 utc_date=report.get('utc_date'),receive_margin_us=report.get('receive_margin_us'),
                 start_us=report.get('start_us'),end_us_exclusive=report.get('end_us'),raw_records=report.get('raw_records'),
                 warning_reasons=dict(counts),missing_sequence_records=missing,mapper_issues=report.get('mapper_issues'),
@@ -94,6 +97,7 @@ class Scope:
     def __init__(self, report, own, ref, start, end):
         # 將啟用時間與來源按商品及目標表保存，不因應有商品完全漏收而縮小分母。
         self.sources = defaultdict(set)
+        self.dependencies = defaultdict(list)
         self.spans = defaultdict(list)
         self.counts = defaultdict(list)
         self.report = report
@@ -109,6 +113,9 @@ class Scope:
         inputs = report.get('inputs',[])
         for item in inputs:
             span = self.span(item)
+            if 'source_intervals' in item:
+                self.register(item['source_intervals'])
+                continue
             if not item.get('expected_sources'):
                 unknown.append(span)
             for market, data in item.get('expected_sources',{}).items():
@@ -126,6 +133,10 @@ class Scope:
                     self.spans[m,t,s].extend(unknown or [(self.start,self.end)])
         for item in report.get('raw_source_counts',[]):
             self.counts[item['exchange'],item['symbol'],item['channel']].append(item)
+        self.observed_bounds(report)
+
+    def observed_bounds(self,report):
+        # 僅向外延伸實際首末事件，不填補中途停採的區間。
         for rel, (first,last) in report.get('timestamp_ranges',{}).items():
             m,t,name = Path(rel).parts
             symbol = name.split('_',1)[1].removesuffix('.csv')
@@ -141,6 +152,23 @@ class Scope:
                 intervals.append((first,min(earliest,last+1)))
             if last >= latest:
                 intervals.append((max(first,latest),last+1))
+
+    def register(self, intervals):
+        # 必要的快照與增量取交集，替代成交或提供部分欄位者取聯集並列明有效欄位。
+        required = defaultdict(lambda:defaultdict(list))
+        for row in intervals:
+            key = row['exchange'],row['type'],row['symbol']
+            self.dependencies[key].append(row)
+            channel = row['channel']
+            self.sources[key].add(channel)
+            span = row['from_us'],row['to_us_exclusive']
+            if row['role']=='required' and row['type']=='quotes' and key[0].startswith('binance'):
+                required[key]['snapshot' if channel=='depthSnapshot' else 'delta'].append(span)
+            else:
+                self.spans[key].append(span)
+        for key,sides in required.items():
+            self.spans[key].extend((max(a,c),min(b,d)) for a,b in union(sides['delta'])
+                                   for c,d in union(sides['snapshot']) if max(a,c)<min(b,d))
 
     def span(self, item):
         # stopped 的 ended_us 包含最後接收時刻；舊版報告缺界線時沿用要求窗口。

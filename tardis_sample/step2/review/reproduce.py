@@ -215,6 +215,8 @@ def late(root):
         report = window(archive, root / name)
         result[name] = dict(latest=read(archive / '_state/verified.json')['seq'],
                             selected=report['inputs'][0]['sealed_through_seq'], rows=sum(report['rows'].values()))
+    latest = norm.replay(norm.mapper_for('binance'),archive,root/'latest',start=MID,end=END,as_of='latest')
+    result['latest'] = dict(selected=latest['inputs'][0]['sealed_through_seq'],rows=sum(latest['rows'].values()))
     report = window(archive, root / 'next', END, MID + 230_000_000)
     result['next_revisions'] = report.get('revisions')
     return result
@@ -251,9 +253,9 @@ def csv_check(root):
     ref.write_text(short)
     csv_file(root / 'ref', MARKET, 'trades', '2023-12-31', SYMBOL, [])
     result = dict(expected_rows=sum(report['rows'].values()))
-    full = short + two + '\n'
+    full = path.read_bytes().decode()
     cases = dict(valid=full, truncated=short, zero='', extra=short.rstrip() + ',junk\n',
-                 price=full.replace('100.000001', '200.0'), time=full.replace(str(MID + 1000), 'bad'))
+                 price=full.replace('100.000001', '200.000001'), time=full.replace(str(MID + 1000), 'bad'))
     for name, content in cases.items():
         path.write_text(content)
         try:

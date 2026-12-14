@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
+from common.contracts import cohort, publish_prefix
 from common import LOG, utc
 from common.raw_reader import continuous_snapshot
 from .combine import WINDOW_US, boundaries, combine
@@ -82,11 +83,44 @@ def write_archive(root, run_id, sources, scratch, counts, policy=None):
         through = max(s.info.get('through_us', s.info['last_us']+1) for s in sources)
         with db:
             db.execute('INSERT INTO verified VALUES(?,?)', (seq, through))
+            publish_prefix(db,seq,through,source_history(sources))
         days = dict(db.execute('SELECT day,rows FROM days ORDER BY day'))
         if sum(days.values()) != seq:
             raise ValueError('daily row count mismatch')
     state.publish(root/'_state/verified.json', dict(run_id=run_id, seq=seq, through_us=through))
     return days
+
+
+def source_history(sources):
+    # 已釘選連續歸檔採用對應版本，舊 run 的設定缺少生效證據時單獨標記。
+    result = []
+    for src in sources:
+        m = dict(src.manifest)
+        if m.get('continuous') and src.info.get('layout')!='worker' and (src.root/'archive/catalog.sqlite').is_file():
+            continuous_snapshot(src.root,m,None,None,as_of_seq=src.info.get('seq') or getattr(src,'high',None))
+        entries = m.get('configuration_history',{}).get('cohorts',[])
+        if entries:
+            result.extend(entries)
+        else:
+            item = cohort(m)
+            item.update(from_us=item['from_us'] or src.info['first_us'],
+                        to_us_exclusive=item['to_us_exclusive'] or src.info['last_us']+1,
+                        evidence='manifest' if item['identity'] else 'legacy_unverified')
+            result.append(item)
+    return result
+
+
+def verify_replay(root, family, n):
+    # 歷史版本先以正式 02 讀完，缺少舊快照請求證據或原文守恆失敗不得發布。
+    norm = import_module('02_normalize_tardis.normalization')
+    with tempfile.TemporaryDirectory(dir=root.parent) as temp:
+        r = norm.replay(norm.mapper_for(family),root,Path(temp)/'check')
+        if r['raw_records']!=n or r['status']=='failed':
+            raise ValueError('history replay failed')
+        for warning in r['recovery_warnings']:
+            if warning.get('channel')=='depthSnapshot' and warning.get('reason')=='invalid payload':
+                raise ValueError('unusable depth snapshot in history')
+        return dict(status=r['status'],rows=sum(r['rows'].values()),issues=r['mapper_issues'],warnings=r['warning_count'])
 
 
 def materialize(root, sources, scratch, policy=None):
@@ -98,7 +132,6 @@ def materialize(root, sources, scratch, policy=None):
     spans = boundaries(sources)
     report = dict(run_id=m['run_id'], exchange=m['config']['family'], counts=dict(counts), days=days,
                   inputs=[s.info for s in sources], boundaries=spans)
-    state.publish(root/'history.json', report)
     end = max(s.info['last_us'] for s in sources) + 1
     health = dict(data_quality='unverified', history_snapshot=True, boundaries=len(spans),
                   separated=sum(b['separation_us'] > 0 for b in spans))
@@ -109,6 +142,8 @@ def materialize(root, sources, scratch, policy=None):
     continuous_snapshot(root, m, None, None)
     if m['sealed_through_seq'] != counts['written']:
         raise ValueError('02 snapshot watermark mismatch')
+    report['replay_check'] = verify_replay(root,report['exchange'],counts['written'])
+    state.publish(root/'history.json',report)
     return report
 
 

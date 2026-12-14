@@ -8,6 +8,8 @@
 
 - 第2批　[重播計畫](../replay_report.py) 查驗採集半開區間，右界依收據和已核驗水位取值，保留顯式交接。五個 mapper 的時間欄位、缺值、變動觸發、緩存與重置均未改動。
 
+- 第3批　[版本水位](../../common/contracts.py) 與 [歷史重播](../history_input.py) 保留首個合格版本，另支援 latest、指定序號。Binance 舊快照只依請求控制與世代，新式沿用 request_started_us。Bybit T/ts、OKX ts 及兩種成交粒度、Coinbase ISO 與 Upbit 毫秒或微秒、各 ticker 變更觸發和接收回退均維持現行差異。CSV 封存後逐檔計算摘要。
+
 ## 2026-12-10 歷史歸檔接續即時封段
 
 已重新取得同一 GitHub commit 的十份原碼並計算 SHA-256，與 12 月 8 日核對的十份內容逐一相同。本次改動在歷史歸檔入口與輸入證據的選取。Binance trade 取 T、一檔取 E 或接收時間，Bybit 與 OKX 依原生事件時間、各市場的價量與空值規則輸出。Coinbase 各 session 的時間回退、Upbit 快照、成交方向及接收時間保留既有映射。連續交界保留快照、增量與 ticker 狀態，分離時段重新建簿。歷史序號與後續 live 原序號的對應記入正規化報告。[上游版本](https://github.com/tardis-dev/tardis-node/commit/57970f89d196c890f5b5ce55eda1cca0b20b1c3b) · [輸入銜接](../history_input.py)

@@ -11,12 +11,13 @@ import re
 import sqlite3
 import time
 
+from common.contracts import CATALOG
 from common import LOG
 from common.channel_archive import archive_db, compressed_digest, merged_lines, read_catalog, source_members
 from common.segments import open_sealed
 from .retention import sync_directory
 
-SCHEMA = """
+SCHEMA = CATALOG + """
 CREATE TABLE IF NOT EXISTS sources(name TEXT PRIMARY KEY,first INTEGER UNIQUE,last INTEGER UNIQUE,digest TEXT,cleaned INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS pending_cleanup ON sources(first) WHERE cleaned=0;
 CREATE TABLE IF NOT EXISTS days(day TEXT PRIMARY KEY,bytes INTEGER,rows INTEGER,first INTEGER,last INTEGER);

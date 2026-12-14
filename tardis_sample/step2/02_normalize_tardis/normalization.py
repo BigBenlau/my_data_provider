@@ -341,7 +341,13 @@ def checked_runs(source, mapper_class, recover, journal, day, end):
     # 建立輸出前拒絕錯誤交易所，也保留採集鎖和即時封段檢查。
     # 逐個載入 manifest，先核對各 run 的市場與可重播範圍才交給處理迴圈。
     for candidate in run_roots(Path(source)):
-        root, manifest = next(read_runs(candidate.resolve(), recover, journal, day, through_us=end+MARGIN_US if end is not None else None))
+        # 已發布歷史至少要凍結到切點，明確序號早於切點則由歷史驗證拒絕。
+        minimum = end+MARGIN_US if end is not None else None
+        view = candidate/'history/view.json'
+        if minimum is not None and view.is_file() and journal.selection.get('as_of_seq') is None:
+            minimum = max(minimum,json.loads(view.read_bytes())['cut']['through_us'])
+        root, manifest = next(read_runs(candidate.resolve(), recover, journal, day, through_us=minimum,
+                                        **journal.selection))
         markets = manifest.get('config', {}).get('markets', [manifest['exchange']] if 'exchange' in manifest else [])
         check_markets(markets, mapper_class)
         plan_archive(root,manifest)
@@ -389,7 +395,16 @@ def plan_inputs(journal, mapper, source, previous, recover, day, end):
                 ignored_field='local_timestamp', preferred_copy='previous', matched_rows=0)
 
 
-def replay(mapper_class, source, output, recover=False, start=None, end=None, day=None, *, batch_size=DEFAULT_BATCH_SIZE, result='full', previous_input=None, binance_workers=1, _frozen=None, _revision=False, _warnings=()):
+def selection(source, previous, mode, seq):
+    # 指定正式序號須唯一定位歸檔，不允許多個命名空間共用序號。
+    if mode not in (None,'first-ready','latest') or (mode is not None and seq is not None):
+        raise ValueError('invalid or conflicting as-of options')
+    if seq is not None and (type(seq)!=int or seq<1 or previous or not (Path(source)/'manifest.json').is_file()):
+        raise ValueError('--as-of-seq requires a positive verified sequence in one continuous archive')
+    return dict(as_of=mode,as_of_seq=seq)
+
+
+def replay(mapper_class, source, output, recover=False, start=None, end=None, day=None, *, batch_size=DEFAULT_BATCH_SIZE, result='full', previous_input=None, binance_workers=1, as_of=None, as_of_seq=None, _frozen=None, _revision=False, _warnings=()):
     # 使用磁碟暫存索引；只有需要完整回傳物件的 Python 呼叫端載入最終 JSON。
     # 配置 writer、mapper 與重播報告共用的工作資料庫，完成後釋放暫存資源。
     requested_window = recover, start, end, day
@@ -401,6 +416,7 @@ def replay(mapper_class, source, output, recover=False, start=None, end=None, da
     with closing(sqlite3.connect('')) as scratch:
         journal = ReplayJournal(scratch)
         if _frozen is None:
+            journal.selection = selection(source,previous_input,as_of,as_of_seq)
             merge = plan_inputs(journal, mapper_class, source, previous_input, recover, day, end)
         else:
             source_runs, merge = _frozen
@@ -409,7 +425,7 @@ def replay(mapper_class, source, output, recover=False, start=None, end=None, da
             for warning in _warnings:
                 journal.append(warning)
         output = Path(output)
-        report = dict(status='running', family=mapper_class.family, mapper_reference=reference_metadata(mapper_class.family),
+        report = dict(contract_version=1,status='running', family=mapper_class.family, mapper_reference=reference_metadata(mapper_class.family),
                       source_limitations=mapper_class.limitations, raw_records=0, utc_date=day, start_us=start, end_us=end,
                       receive_margin_us=MARGIN_US, partition_time='message_timestamp_with_mapper_fallback',
                       note='Replay completion and source coverage are assessed separately. See inputs and source_limitations.')

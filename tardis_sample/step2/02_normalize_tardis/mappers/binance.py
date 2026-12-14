@@ -251,7 +251,10 @@ class Mapper:
     def quote(self, record, data, engine):
         # 對應上游深度一檔、間隔零的輸出條件；本地另保留嚴格接合檢查。
         local, unit = record['local_timestamp'], record.get('time_unit', 'ms')
-        if record.get('merged'):
+        if record.get('snapshot_protocol')=='control' and record['channel']=='depthSnapshot':
+            if not engine.pending or record.get('generation')!=engine.generation:
+                raise ValueError('missing or mismatched snapshot_begin')
+        elif record.get('merged'):
             self.merged_depth(record, data, engine)
         if record['channel'] == 'depthSnapshot':
             row = engine.snapshot(data, local, unit, record['generation'])
