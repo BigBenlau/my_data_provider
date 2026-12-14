@@ -250,13 +250,24 @@ def check_gaps(store):
     monitor = Monitor(store,store.config)
     monitor.resolve_gaps()
     requests = monitor.snapshot_requests()
-    if requests:
+    # 原生序號匯合無法證明價量一致。每來源合併保護請求，排程器仍須取得共用配額。
+    now = time.time()
+    protections = store.db.execute(
+        'SELECT g.feed,max(p.gap) FROM fork_proofs p JOIN gaps g ON g.rowid=p.gap '
+        'LEFT JOIN fork_protection f ON f.feed=g.feed WHERE f.gap IS NULL OR '
+        '(p.gap>f.gap AND f.requested<=?) GROUP BY g.feed',(now-60,)).fetchall()
+    if requests or protections:
         from .cohorts import schedule_path
         with closing(Schedule(schedule_path(store.root),store.config)) as schedule:
             for gap, feed in requests:
                 market, symbol, _ = feed.split('/')
                 schedule.request_snapshot(market,symbol)
                 monitor.snapshot_requested(gap)
+            for feed,gap in protections:
+                market,symbol,_ = feed.split('/')
+                schedule.request_snapshot(market,symbol)
+                with store.db:
+                    store.db.execute('INSERT OR REPLACE INTO fork_protection VALUES(?,?,?)',(feed,gap,now))
 
 
 @contextmanager

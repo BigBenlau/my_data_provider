@@ -1,0 +1,189 @@
+{
+  "forks": {
+    "control": {
+      "raw": 6,
+      "status": "complete",
+      "quality": "review_required",
+      "issues": {},
+      "bid_amount": [
+        "100",
+        "110",
+        "130",
+        "150",
+        "170"
+      ],
+      "proof": [],
+      "snapshot_requests": 0,
+      "gaps": {}
+    },
+    "fork": {
+      "raw": 8,
+      "status": "complete",
+      "quality": "review_required",
+      "issues": {
+        "sequence_gap": 1
+      },
+      "bid_amount": [
+        "100",
+        "110"
+      ],
+      "proof": [
+        [
+          100,
+          130
+        ]
+      ],
+      "snapshot_requests": 0,
+      "gaps": {}
+    },
+    "fork_2": {
+      "raw": 8,
+      "status": "complete",
+      "quality": "review_required",
+      "issues": {
+        "sequence_gap": 1
+      },
+      "bid_amount": [
+        "100",
+        "110"
+      ],
+      "proof": [
+        [
+          100,
+          130
+        ]
+      ],
+      "snapshot_requests": 0,
+      "gaps": {}
+    },
+    "vs_control": {
+      "local": 2,
+      "control": 5,
+      "matched": 2
+    }
+  },
+  "lease": {
+    "claimed": "binance-futures/ETHUSDT/openInterest",
+    "emitted": 1,
+    "error": "KeyError('binance-futures/ETHUSDT/openInterest')"
+  },
+  "settings_change": {
+    "before": {
+      "seq": 1,
+      "rows": 1,
+      "matched": 1,
+      "reference": 1,
+      "pairs": {
+        "BTCUSDT": "compared"
+      }
+    },
+    "after": {
+      "seq": 1,
+      "rows": 1,
+      "matched": 1,
+      "reference": 2,
+      "pairs": {
+        "BTCUSDT": "compared",
+        "ETHUSDT": "missing_local"
+      }
+    }
+  },
+  "overlap": {
+    "one": {
+      "status": "complete",
+      "rows": 2
+    },
+    "both": {
+      "status": "complete",
+      "rows": 4
+    }
+  },
+  "legacy": {
+    "input": {
+      "raw": 5,
+      "quotes": 3,
+      "issues": {},
+      "detail": []
+    },
+    "history": {
+      "raw": 4,
+      "quotes": 0,
+      "issues": {
+        "invalid_payload": 1
+      },
+      "detail": [
+        "'request_started_us'"
+      ]
+    }
+  },
+  "late": {
+    "first": {
+      "latest": 1,
+      "selected": 1,
+      "rows": 1
+    },
+    "rerun": {
+      "latest": 2,
+      "selected": 1,
+      "rows": 1
+    },
+    "next_revisions": {
+      "2024-01-01": "revisions/2024-01-01"
+    }
+  },
+  "revision": {
+    "main": "binance-futures",
+    "status": "compared",
+    "revision_pairs": [
+      [
+        "bybit",
+        "quotes",
+        "missing_reference"
+      ]
+    ]
+  },
+  "csv_check": {
+    "expected_rows": 2,
+    "valid": {
+      "assessment": "compared",
+      "observed": 2,
+      "invalid": 0,
+      "status": "assessed",
+      "id_coverage": 1.0,
+      "content": 1
+    },
+    "truncated": {
+      "assessment": "compared",
+      "observed": 1,
+      "invalid": 0,
+      "status": "assessed",
+      "id_coverage": 1.0,
+      "content": 1
+    },
+    "zero": {
+      "assessment": "empty_window",
+      "observed": 0,
+      "invalid": 0,
+      "status": "assessed",
+      "id_coverage": 0.0,
+      "content": 0
+    },
+    "extra": {
+      "assessment": "compared",
+      "observed": 1,
+      "invalid": 0,
+      "status": "assessed",
+      "id_coverage": 1.0,
+      "content": 1
+    },
+    "price": {
+      "assessment": "compared",
+      "observed": 2,
+      "invalid": 0,
+      "status": "assessed",
+      "id_coverage": 1.0,
+      "content": 0
+    },
+    "time": "ValueError(\"invalid literal for int() with base 10: 'bad'\")"
+  }
+}

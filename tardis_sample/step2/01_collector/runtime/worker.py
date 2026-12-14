@@ -217,6 +217,9 @@ class Worker:
 
     def rest_ready(self, market, symbol, channel):
         # 初始及定期深度快照都必須晚於本路訂閱收訊，否則快照無法銜接。
+        settings = self.config['market_settings'].get(market)
+        if not settings or (symbol and (symbol not in settings['symbols'] or channel not in settings['channels'])):
+            return False
         depth = adapter(market).rest_policy.dependency(market, channel)
         if depth not in self.config['market_settings'][market]['channels']: return True
         # 若該任務依賴深度增量，必須在這個 worker 上看到相應來源已連線、已訂閱且有資料。

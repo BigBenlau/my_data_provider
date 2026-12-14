@@ -1,5 +1,11 @@
 # Tardis 原碼核對紀錄
 
+## 2026-12-14 五批重構
+
+每批修改前連線讀取 [tardis-node 57970f89d196c890f5b5ce55eda1cca0b20b1c3b](https://github.com/tardis-dev/tardis-node/commit/57970f89d196c890f5b5ce55eda1cca0b20b1c3b) 的十份檔案。永久連結與 SHA-256 均與下方 12 月 10 日表相同。報告保留原有隨附版本，另記實際核對版本和本地實作指紋。
+
+- 第1批　[USD-M 主鏈](../books/forks.py) 仍依 U/u 或 pu 接合、E 及原接收時間輸出，快照取 T 或接收時間。一檔價量變化才輸出。上游緩存 2,000，本地使用既有 20,000 上限，換線及換代隔離，另驗證匯合時兩邊所有價位。無法證明時停輸。未改 ticker 欄位、空值與重置。
+
 ## 2026-12-10 歷史歸檔接續即時封段
 
 已重新取得同一 GitHub commit 的十份原碼並計算 SHA-256，與 12 月 8 日核對的十份內容逐一相同。本次改動在歷史歸檔入口與輸入證據的選取。Binance trade 取 T、一檔取 E 或接收時間，Bybit 與 OKX 依原生事件時間、各市場的價量與空值規則輸出。Coinbase 各 session 的時間回退、Upbit 快照、成交方向及接收時間保留既有映射。連續交界保留快照、增量與 ticker 狀態，分離時段重新建簿。歷史序號與後續 live 原序號的對應記入正規化報告。[上游版本](https://github.com/tardis-dev/tardis-node/commit/57970f89d196c890f5b5ce55eda1cca0b20b1c3b) · [輸入銜接](../history_input.py)

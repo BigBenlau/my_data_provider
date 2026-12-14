@@ -1,0 +1,395 @@
+{
+  "commit": "8e7bdfb99655c0677b152282bd89292db39e46ab",
+  "python": "3.12.1 (v3.12.1:2305ca5144, Dec  7 2023, 17:23:38) [Clang 13.0.0 (clang-1300.0.29.30)]",
+  "environment": "macOS-26.4.1-arm64-arm-64bit",
+  "sqlite": "3.43.1",
+  "aiohttp": "3.14.5",
+  "version01": "ced26fe39894f9cd3591514617803063df7eae01957d25874df5e49128a00863",
+  "fingerprints": {
+    "01_collector/01_collect.py": "28ad5a29fde03c3e2562cd52ce19be943fe14f9e48066064a6b7f397aec3d62c",
+    "common/okx.py": "3c9f7da523a4b2075cb1f37167ef64557396f7138a1ef2eb622bccd839ed7547",
+    "common/upbit.py": "c80b5bb6e90be4f290825da8bbfb133034263e67d127ac57e1c3dbfe664e924f",
+    "common/bybit.py": "90bf2a9418fe27c77946101aa8d9767b7da1c950ddf0afacf8195b42b3e02772",
+    "common/depth_links.py": "609c154858ce05bdab4f6c4eecd174c622b51c81dab9dce1a8ce493a0189ef26",
+    "common/legacy_archive.py": "c306b058c6b530133e86dc8d3ab15387f7c825dc1996ca2696b8d3311e2e4eca",
+    "common/segments.py": "7d23d2947ff484702c73f60d94a757bea1016074bde2f504eaeb1c8b2fa0a7d3",
+    "common/raw_reader.py": "917fa0c174bef80ef018dc5267015227ea1366c91b3e970f4ac5396cf1e082ce",
+    "common/protocol.py": "455cd73d74f33609dafe1c5a7dc720e9defb122d2c236b073139acf157c6c992",
+    "common/__init__.py": "2135cfd11b1977bdf1878fb9896268541566550f742e7975f1217c04da14214c",
+    "common/coinbase.py": "0e6b6ed7094376e21406f004183a8ce20b795db5a8269789d5b564eb07e7a7ca",
+    "common/channel_archive.py": "e0eb9e6347f17e6ff28187fa1f1733e6d9946dd24f876483734fdb64da2bcea8",
+    "common/source_coverage.py": "cd2fad589e676e73b7a490086f110381044f3a157aa343b7f7555d91d3deeea7",
+    "common/binance.py": "f98382f0c10defa16d9a1bbdb6225c53c24e1fb6f34cedda09fd0c5446957c0c",
+    "01_collector/collectors/okx.py": "f6842ece550ee38334479e3ea765a9abce790ab5e8b2c472a57e265f76e5c7a5",
+    "01_collector/collectors/upbit.py": "121fc70070b5621cb63a08149857dfad24529ebb2796f6bbcca0d7d393506669",
+    "01_collector/collectors/bybit.py": "59d2d57160d2f5637ac6707656445eb5756fac2d9986e22a04695f4580d660dc",
+    "01_collector/collectors/coinbase.py": "3bcaccdf30694185c090e238c5164858cc15de51e88634ee3ec48ba78a343d3f",
+    "01_collector/collectors/binance.py": "4a6fd82c700d987615ffc296f3ed1e716cf5e792b77ef048f495ede3a750adbe",
+    "01_collector/runtime/worker.py": "6433ff1989e031444f51ddf38ce40b361658c5c68ae1d0109faf8ee111c7a64f",
+    "01_collector/runtime/redundancy.py": "20214fc017e11390270cb2ee639fcacda30a7d0408b39cea1afa55ecf377dfdd",
+    "01_collector/runtime/capture.py": "08cc4abaa601ec6493d9d5f9afa493344c5abe1b556e97941f637d9bdddc2d97",
+    "01_collector/runtime/heartbeat.py": "d99ec84fa3719acdd8df2aabdbd865d131840d36e65be1187ee0efcb712a72e6",
+    "01_collector/runtime/state.py": "de3da68a5787cbcd573ca0a77d515552b2a8d7d4c275e6b311379723535492a1",
+    "01_collector/runtime/replicas/replica_monitor.py": "cbe8311333d14cb7d40178126b8fbdfa673d1f2d9bf37ae4ba8ad7dc618d217c",
+    "01_collector/runtime/replicas/replica_protocol.py": "1f0f3cc41a32c15dff8449ce35eee8d3d2f8461dcdb65d6a22a02d54e0db0c9f",
+    "01_collector/runtime/replicas/evidence.py": "43af6e0b13c1d9d5c6acde37493b5f0fac0d33dbf19e78bfc0005ecab3be65eb",
+    "01_collector/runtime/network/handshake.py": "cb450a43994b77140ecc0c996197180fd31a58a4f80d215604eed0366c3ca3d9",
+    "01_collector/runtime/network/transport.py": "f137a4d4f5d77371c0e869690b689a162d863077e9c82110f86f1237d7a467e9",
+    "01_collector/runtime/network/capture_probe.py": "65d892b6c05bb7596f0d7330970044c7261900f70d495815eb69b5d8b2e7d38d",
+    "01_collector/runtime/network/ws_rotation.py": "7949a3e78109668eb7ed64118959b11c05c0c06dda3770e3e974205f7b4e1b79",
+    "01_collector/runtime/network/quiet_quote.py": "7b98a0d6ef36dfc7e42265e4c7b19ccd9d8e017fe573e0d2e74c4a8ac65039cb",
+    "01_collector/runtime/network/rest_schedule.py": "94f8f8448b5d123320f1c27a7e76bac90978d48f7660226b1f18c4deb0b64002",
+    "01_collector/storage/delivery.py": "e11b2d379d4f87391ccfc89c3dcd51e88fb96e776d3a5ca2437166de251f0678",
+    "01_collector/storage/pending_ranges.py": "38ceeee0d1c143d1a88675ff558b6325a65e6857ae4a496daa3c74617788d8b6",
+    "01_collector/storage/window.py": "882fbb0b22be790c53e9716caa2e0be3d470d55dd85a532c9405e6c75e966ebd",
+    "01_collector/storage/raw.py": "f0f7a0c10d626b5c1ba8fe3486d7156f8d8d10318a4d7ad891f2d802730a43f6",
+    "01_collector/storage/archive/reclaim.py": "794a9c5367b01fa50afd77cfec54e9200cb3c0bc82c736bc8d074f9d99f6e16f",
+    "01_collector/storage/archive/cli.py": "2c7ff42b38f3b90e6dcaf2a59a5e9fae4da706279e51c69a4147491c19f279cd",
+    "01_collector/storage/archive/retention.py": "cf015ef72f1bb6ddbd745ad9e919ceaecaaf39ca560105f7098a04fd8dd5cff8",
+    "01_collector/storage/archive/channels.py": "e3eb28de8cef17739cbc16d8abfe7e2655568ec3387b4d021917a5383be93986",
+    "01_collector/storage/segments/cohorts.py": "e8bea19103fa7e3f9b2e0517cb339daf0ab17a8f31d53a270da04d44a7de84b6",
+    "01_collector/storage/segments/worker.py": "224673f9d37a278e257ba21e7cd156b70a00d1e60d921658b3f12b70a1f7e542",
+    "01_collector/storage/segments/merge.py": "0950f50fbc20a896b59429f02ef900e4eb9548082f7d70419fe97b303329da6d",
+    "01_collector/storage/segments/predecessor.py": "8b43ea0132dee65e7102fb45b67be7f2d6ee38856d080766c93a0b0d1f29972b",
+    "01_collector/deploy/handover.py": "c067a1d7b8802414082fed4bd9143566b82925dc81bc992248ca71b6098e637d",
+    "01_collector/deploy/upgrade.py": "7d4e1b152a27d0d759ff555626ee2292c4b38df59d2ccce787781fa0a5dc77f7",
+    "01_collector/deploy/launch.py": "65a9c901b8623dca6ec0335cbb646bb9d384667a35a4aa5ed66e84fb8b0b38a3",
+    "01_collector/deploy/rotate.py": "35f674f3ef9f2e3424ce9743c52f0e88bcab5b5ecf3ed27645cb3fb9f563c18d",
+    "01_collector/ops/capture_health.py": "dddbcf3ed54119c26fd3c65562ff1b44f649af8d28adc2ddcbca817b629a88eb",
+    "01_collector/ops/ws_health.py": "acfe59dfac9b4f5c946612841b69e269061aa38b80974c177e44590817121777",
+    "01_collector/ops/status.py": "2cd37f1dddc4e45cade11119c82d65376eea14675efa833fe3979f547a6a4fb2",
+    "01_collector/ops/batch_docker.py": "103cd0e423478722f8d7fd469024c3ad2147c1ee8b09d8a5c4433b7388411899",
+    "01_collector/deploy/compose.yaml": "3c190a9d686f95fac25574928fa8123410d9258f83813cec95d6fa93883a673d",
+    "01_collector/deploy/Dockerfile": "488c826979c125ede3dc4a6dbf0d6eec548b7159f10111376a1774604f08282b",
+    "exchange_info/binance.json": "816bc74d17e308870debf5d0313d43fb02d5f328d62a31eeeab9d701dc9e1d77",
+    "exchange_info/binance-futures.json": "5cd14be3e64c7bf0f05eab700331a630bf67c511fc49409a49c62d7aacd5e31f",
+    "exchange_info/bybit.json": "f48ce197f69778022bc076842b063e30714a405d7b6b3a592b93f5c0f45d0b59",
+    "exchange_info/bybit-spot.json": "77c14877bf5e2906558a30c0ccff2c00179f77a98e41f01d632aa61c98ebbd05",
+    "exchange_info/okex.json": "5352d4b4b94e94237df8bcf88d529e87558449629449be1d58a568850e80ed69",
+    "exchange_info/okex-swap.json": "56c177bcb269df7de7873f560fb022dc16d26c8de4588980ac3c398b6f38db61",
+    "exchange_info/coinbase.json": "02087879c4ded4456fb11e6a3935114c16c5cc47a28900fd47d15765e4ba9a62",
+    "exchange_info/upbit.json": "6d361ef5cc91a94c79501c8b5dbbe69e1e97212c31f9c99b3fea4a5afb76fe7c"
+  },
+  "version02": {
+    "binance": {
+      "commit": "4e98c599026c2b40c36dbee9679fe03d830dddef",
+      "reviewed_on": "2026-12-10",
+      "sources": {
+        "binance.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/binance.ts",
+          "sha256": "819260e0bee154a61b8dcbfb448bfa65276c14db4b57999d69528ba7daa6bf9e"
+        },
+        "mapper.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/mapper.ts",
+          "sha256": "e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a"
+        },
+        "booksnapshot.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/computable/booksnapshot.ts",
+          "sha256": "f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9"
+        },
+        "orderbook.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/orderbook.ts",
+          "sha256": "960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576"
+        }
+      },
+      "reviewed_upstream_commit": "57970f89d196c890f5b5ce55eda1cca0b20b1c3b",
+      "comparison_notes": "02_normalize_tardis/reference/README.md",
+      "policy": "tardis_mapping_with_strict_local_book_checks",
+      "implementation_sha256": {
+        "02_normalize_tardis/02_normalize_tardis.py": "4c50221d0b14169feae21342e24b9f41cabf267e345c090432943f32c36aad54",
+        "02_normalize_tardis/binance_workers.py": "4ab29bcbc4d98e0eaba063239423b17b8960ac4f3cc981c8770201b62aa51061",
+        "02_normalize_tardis/books/binance.py": "1b0e5a77385f3c70428abe87cde113a7138872c8e340af6a2c2353d3b289c870",
+        "02_normalize_tardis/books/bybit.py": "10a4a7868370026755187688878425521dadda9daf8c3274687c5ee3151119f3",
+        "02_normalize_tardis/books/pending.py": "d7d09c561bb967f883f169f83ca7d8fe2cad909633ba8ce90e9ea39000c5f018",
+        "02_normalize_tardis/handover.py": "d98efd9cf4c2d55b51575dc6487cf410923408adfb838e750726b233c7dfb7f5",
+        "02_normalize_tardis/history_input.py": "53f5f145d38eb03f37d84542969116cfa432550f9d4366d5a3c62a31f231fb6b",
+        "02_normalize_tardis/mappers/binance.py": "5b4dbadbd0edb42669aa898c8aafd9ac27bff5a681f9dab1c37213204dde206f",
+        "02_normalize_tardis/normalization.py": "7474ed409cb925b30496c91b6e6e941656c7c089dc2d94777567821b1a437c81",
+        "02_normalize_tardis/replay_cli.py": "e753850d3cbae468a04bab370b0c2c8834f0b6455f449128d0557d24cbd689c9",
+        "02_normalize_tardis/replay_input.py": "184a744f542420b3be2534f9b599a49a3726ac1929d3dce5328e58b10e711fb7",
+        "02_normalize_tardis/replay_report.py": "ff57e10d9cecef0f610def8192aba35308c288824a40f5610ce12820a48ac46f",
+        "common/__init__.py": "2135cfd11b1977bdf1878fb9896268541566550f742e7975f1217c04da14214c",
+        "common/binance.py": "f98382f0c10defa16d9a1bbdb6225c53c24e1fb6f34cedda09fd0c5446957c0c",
+        "common/bybit.py": "90bf2a9418fe27c77946101aa8d9767b7da1c950ddf0afacf8195b42b3e02772",
+        "common/channel_archive.py": "e0eb9e6347f17e6ff28187fa1f1733e6d9946dd24f876483734fdb64da2bcea8",
+        "common/coinbase.py": "0e6b6ed7094376e21406f004183a8ce20b795db5a8269789d5b564eb07e7a7ca",
+        "common/depth_links.py": "609c154858ce05bdab4f6c4eecd174c622b51c81dab9dce1a8ce493a0189ef26",
+        "common/legacy_archive.py": "c306b058c6b530133e86dc8d3ab15387f7c825dc1996ca2696b8d3311e2e4eca",
+        "common/okx.py": "3c9f7da523a4b2075cb1f37167ef64557396f7138a1ef2eb622bccd839ed7547",
+        "common/protocol.py": "455cd73d74f33609dafe1c5a7dc720e9defb122d2c236b073139acf157c6c992",
+        "common/raw_reader.py": "917fa0c174bef80ef018dc5267015227ea1366c91b3e970f4ac5396cf1e082ce",
+        "common/segments.py": "7d23d2947ff484702c73f60d94a757bea1016074bde2f504eaeb1c8b2fa0a7d3",
+        "common/source_coverage.py": "cd2fad589e676e73b7a490086f110381044f3a157aa343b7f7555d91d3deeea7",
+        "common/upbit.py": "c80b5bb6e90be4f290825da8bbfb133034263e67d127ac57e1c3dbfe664e924f"
+      }
+    },
+    "bybit": {
+      "commit": "4e98c599026c2b40c36dbee9679fe03d830dddef",
+      "reviewed_on": "2026-12-10",
+      "sources": {
+        "bybit.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/bybit.ts",
+          "sha256": "1c2f4d1aace0bc22b4d5203031eb59c1d159596b269bbcf3eedc87ca0fa7617f"
+        },
+        "mapper.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/mapper.ts",
+          "sha256": "e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a"
+        },
+        "booksnapshot.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/computable/booksnapshot.ts",
+          "sha256": "f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9"
+        },
+        "orderbook.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/orderbook.ts",
+          "sha256": "960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576"
+        }
+      },
+      "reviewed_upstream_commit": "57970f89d196c890f5b5ce55eda1cca0b20b1c3b",
+      "comparison_notes": "02_normalize_tardis/reference/README.md",
+      "policy": "tardis_mapping_with_strict_local_book_checks",
+      "implementation_sha256": {
+        "02_normalize_tardis/02_normalize_tardis.py": "4c50221d0b14169feae21342e24b9f41cabf267e345c090432943f32c36aad54",
+        "02_normalize_tardis/books/binance.py": "1b0e5a77385f3c70428abe87cde113a7138872c8e340af6a2c2353d3b289c870",
+        "02_normalize_tardis/books/bybit.py": "10a4a7868370026755187688878425521dadda9daf8c3274687c5ee3151119f3",
+        "02_normalize_tardis/books/pending.py": "d7d09c561bb967f883f169f83ca7d8fe2cad909633ba8ce90e9ea39000c5f018",
+        "02_normalize_tardis/handover.py": "d98efd9cf4c2d55b51575dc6487cf410923408adfb838e750726b233c7dfb7f5",
+        "02_normalize_tardis/history_input.py": "53f5f145d38eb03f37d84542969116cfa432550f9d4366d5a3c62a31f231fb6b",
+        "02_normalize_tardis/mappers/bybit.py": "56fda7f8b6e942f0e4bf916de589bc9c4219cae2ae81d82ce6de04b6c26b7232",
+        "02_normalize_tardis/market_mapping.py": "3bb4b38ec85f8b1f86c01f10beca0ed107efe332c1165b438dc9c13f9decc048",
+        "02_normalize_tardis/normalization.py": "7474ed409cb925b30496c91b6e6e941656c7c089dc2d94777567821b1a437c81",
+        "02_normalize_tardis/replay_cli.py": "e753850d3cbae468a04bab370b0c2c8834f0b6455f449128d0557d24cbd689c9",
+        "02_normalize_tardis/replay_input.py": "184a744f542420b3be2534f9b599a49a3726ac1929d3dce5328e58b10e711fb7",
+        "02_normalize_tardis/replay_report.py": "ff57e10d9cecef0f610def8192aba35308c288824a40f5610ce12820a48ac46f",
+        "common/__init__.py": "2135cfd11b1977bdf1878fb9896268541566550f742e7975f1217c04da14214c",
+        "common/binance.py": "f98382f0c10defa16d9a1bbdb6225c53c24e1fb6f34cedda09fd0c5446957c0c",
+        "common/bybit.py": "90bf2a9418fe27c77946101aa8d9767b7da1c950ddf0afacf8195b42b3e02772",
+        "common/channel_archive.py": "e0eb9e6347f17e6ff28187fa1f1733e6d9946dd24f876483734fdb64da2bcea8",
+        "common/coinbase.py": "0e6b6ed7094376e21406f004183a8ce20b795db5a8269789d5b564eb07e7a7ca",
+        "common/depth_links.py": "609c154858ce05bdab4f6c4eecd174c622b51c81dab9dce1a8ce493a0189ef26",
+        "common/legacy_archive.py": "c306b058c6b530133e86dc8d3ab15387f7c825dc1996ca2696b8d3311e2e4eca",
+        "common/okx.py": "3c9f7da523a4b2075cb1f37167ef64557396f7138a1ef2eb622bccd839ed7547",
+        "common/protocol.py": "455cd73d74f33609dafe1c5a7dc720e9defb122d2c236b073139acf157c6c992",
+        "common/raw_reader.py": "917fa0c174bef80ef018dc5267015227ea1366c91b3e970f4ac5396cf1e082ce",
+        "common/segments.py": "7d23d2947ff484702c73f60d94a757bea1016074bde2f504eaeb1c8b2fa0a7d3",
+        "common/source_coverage.py": "cd2fad589e676e73b7a490086f110381044f3a157aa343b7f7555d91d3deeea7",
+        "common/upbit.py": "c80b5bb6e90be4f290825da8bbfb133034263e67d127ac57e1c3dbfe664e924f"
+      }
+    },
+    "okx": {
+      "commit": "4e98c599026c2b40c36dbee9679fe03d830dddef",
+      "reviewed_on": "2026-12-10",
+      "sources": {
+        "okex.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/okex.ts",
+          "sha256": "89cca5ab9fb87fed5238a83fe0f7777678c26e424969813a6204a1ffbc6432d0"
+        },
+        "mapper.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/mapper.ts",
+          "sha256": "e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a"
+        },
+        "booksnapshot.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/computable/booksnapshot.ts",
+          "sha256": "f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9"
+        },
+        "orderbook.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/orderbook.ts",
+          "sha256": "960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576"
+        }
+      },
+      "reviewed_upstream_commit": "57970f89d196c890f5b5ce55eda1cca0b20b1c3b",
+      "comparison_notes": "02_normalize_tardis/reference/README.md",
+      "policy": "tardis_mapping_with_strict_local_book_checks",
+      "implementation_sha256": {
+        "02_normalize_tardis/02_normalize_tardis.py": "4c50221d0b14169feae21342e24b9f41cabf267e345c090432943f32c36aad54",
+        "02_normalize_tardis/books/binance.py": "1b0e5a77385f3c70428abe87cde113a7138872c8e340af6a2c2353d3b289c870",
+        "02_normalize_tardis/books/bybit.py": "10a4a7868370026755187688878425521dadda9daf8c3274687c5ee3151119f3",
+        "02_normalize_tardis/books/pending.py": "d7d09c561bb967f883f169f83ca7d8fe2cad909633ba8ce90e9ea39000c5f018",
+        "02_normalize_tardis/handover.py": "d98efd9cf4c2d55b51575dc6487cf410923408adfb838e750726b233c7dfb7f5",
+        "02_normalize_tardis/history_input.py": "53f5f145d38eb03f37d84542969116cfa432550f9d4366d5a3c62a31f231fb6b",
+        "02_normalize_tardis/mappers/okx.py": "13b000fb12f823fb80ff5c067b6c594a0b9a560a63bcd9f124178f73680be42b",
+        "02_normalize_tardis/market_mapping.py": "3bb4b38ec85f8b1f86c01f10beca0ed107efe332c1165b438dc9c13f9decc048",
+        "02_normalize_tardis/normalization.py": "7474ed409cb925b30496c91b6e6e941656c7c089dc2d94777567821b1a437c81",
+        "02_normalize_tardis/replay_cli.py": "e753850d3cbae468a04bab370b0c2c8834f0b6455f449128d0557d24cbd689c9",
+        "02_normalize_tardis/replay_input.py": "184a744f542420b3be2534f9b599a49a3726ac1929d3dce5328e58b10e711fb7",
+        "02_normalize_tardis/replay_report.py": "ff57e10d9cecef0f610def8192aba35308c288824a40f5610ce12820a48ac46f",
+        "common/__init__.py": "2135cfd11b1977bdf1878fb9896268541566550f742e7975f1217c04da14214c",
+        "common/binance.py": "f98382f0c10defa16d9a1bbdb6225c53c24e1fb6f34cedda09fd0c5446957c0c",
+        "common/bybit.py": "90bf2a9418fe27c77946101aa8d9767b7da1c950ddf0afacf8195b42b3e02772",
+        "common/channel_archive.py": "e0eb9e6347f17e6ff28187fa1f1733e6d9946dd24f876483734fdb64da2bcea8",
+        "common/coinbase.py": "0e6b6ed7094376e21406f004183a8ce20b795db5a8269789d5b564eb07e7a7ca",
+        "common/depth_links.py": "609c154858ce05bdab4f6c4eecd174c622b51c81dab9dce1a8ce493a0189ef26",
+        "common/legacy_archive.py": "c306b058c6b530133e86dc8d3ab15387f7c825dc1996ca2696b8d3311e2e4eca",
+        "common/okx.py": "3c9f7da523a4b2075cb1f37167ef64557396f7138a1ef2eb622bccd839ed7547",
+        "common/protocol.py": "455cd73d74f33609dafe1c5a7dc720e9defb122d2c236b073139acf157c6c992",
+        "common/raw_reader.py": "917fa0c174bef80ef018dc5267015227ea1366c91b3e970f4ac5396cf1e082ce",
+        "common/segments.py": "7d23d2947ff484702c73f60d94a757bea1016074bde2f504eaeb1c8b2fa0a7d3",
+        "common/source_coverage.py": "cd2fad589e676e73b7a490086f110381044f3a157aa343b7f7555d91d3deeea7",
+        "common/upbit.py": "c80b5bb6e90be4f290825da8bbfb133034263e67d127ac57e1c3dbfe664e924f"
+      }
+    },
+    "coinbase": {
+      "commit": "4e98c599026c2b40c36dbee9679fe03d830dddef",
+      "reviewed_on": "2026-12-10",
+      "sources": {
+        "coinbase.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/coinbase.ts",
+          "sha256": "a1ca942e3e1a50279f11221d931e14d412c234e3fc5c5b45d61698b790142edf"
+        },
+        "mapper.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/mapper.ts",
+          "sha256": "e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a"
+        },
+        "booksnapshot.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/computable/booksnapshot.ts",
+          "sha256": "f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9"
+        },
+        "orderbook.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/orderbook.ts",
+          "sha256": "960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576"
+        },
+        "handy.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/handy.ts",
+          "sha256": "17c69e74ccdd15dc95495cab0c3dc50fa74b80c51837d84ada2017aadf855d4a"
+        }
+      },
+      "reviewed_upstream_commit": "57970f89d196c890f5b5ce55eda1cca0b20b1c3b",
+      "comparison_notes": "02_normalize_tardis/reference/README.md",
+      "policy": "tardis_mapping_with_strict_local_book_checks",
+      "implementation_sha256": {
+        "02_normalize_tardis/02_normalize_tardis.py": "4c50221d0b14169feae21342e24b9f41cabf267e345c090432943f32c36aad54",
+        "02_normalize_tardis/books/binance.py": "1b0e5a77385f3c70428abe87cde113a7138872c8e340af6a2c2353d3b289c870",
+        "02_normalize_tardis/books/bybit.py": "10a4a7868370026755187688878425521dadda9daf8c3274687c5ee3151119f3",
+        "02_normalize_tardis/books/pending.py": "d7d09c561bb967f883f169f83ca7d8fe2cad909633ba8ce90e9ea39000c5f018",
+        "02_normalize_tardis/handover.py": "d98efd9cf4c2d55b51575dc6487cf410923408adfb838e750726b233c7dfb7f5",
+        "02_normalize_tardis/history_input.py": "53f5f145d38eb03f37d84542969116cfa432550f9d4366d5a3c62a31f231fb6b",
+        "02_normalize_tardis/mappers/coinbase.py": "143f83bf4476cb6e82789409c7ee67d2fe4867fd6e2fcc7519759d711857e432",
+        "02_normalize_tardis/market_mapping.py": "3bb4b38ec85f8b1f86c01f10beca0ed107efe332c1165b438dc9c13f9decc048",
+        "02_normalize_tardis/normalization.py": "7474ed409cb925b30496c91b6e6e941656c7c089dc2d94777567821b1a437c81",
+        "02_normalize_tardis/replay_cli.py": "e753850d3cbae468a04bab370b0c2c8834f0b6455f449128d0557d24cbd689c9",
+        "02_normalize_tardis/replay_input.py": "184a744f542420b3be2534f9b599a49a3726ac1929d3dce5328e58b10e711fb7",
+        "02_normalize_tardis/replay_report.py": "ff57e10d9cecef0f610def8192aba35308c288824a40f5610ce12820a48ac46f",
+        "common/__init__.py": "2135cfd11b1977bdf1878fb9896268541566550f742e7975f1217c04da14214c",
+        "common/binance.py": "f98382f0c10defa16d9a1bbdb6225c53c24e1fb6f34cedda09fd0c5446957c0c",
+        "common/bybit.py": "90bf2a9418fe27c77946101aa8d9767b7da1c950ddf0afacf8195b42b3e02772",
+        "common/channel_archive.py": "e0eb9e6347f17e6ff28187fa1f1733e6d9946dd24f876483734fdb64da2bcea8",
+        "common/coinbase.py": "0e6b6ed7094376e21406f004183a8ce20b795db5a8269789d5b564eb07e7a7ca",
+        "common/depth_links.py": "609c154858ce05bdab4f6c4eecd174c622b51c81dab9dce1a8ce493a0189ef26",
+        "common/legacy_archive.py": "c306b058c6b530133e86dc8d3ab15387f7c825dc1996ca2696b8d3311e2e4eca",
+        "common/okx.py": "3c9f7da523a4b2075cb1f37167ef64557396f7138a1ef2eb622bccd839ed7547",
+        "common/protocol.py": "455cd73d74f33609dafe1c5a7dc720e9defb122d2c236b073139acf157c6c992",
+        "common/raw_reader.py": "917fa0c174bef80ef018dc5267015227ea1366c91b3e970f4ac5396cf1e082ce",
+        "common/segments.py": "7d23d2947ff484702c73f60d94a757bea1016074bde2f504eaeb1c8b2fa0a7d3",
+        "common/source_coverage.py": "cd2fad589e676e73b7a490086f110381044f3a157aa343b7f7555d91d3deeea7",
+        "common/upbit.py": "c80b5bb6e90be4f290825da8bbfb133034263e67d127ac57e1c3dbfe664e924f"
+      }
+    },
+    "upbit": {
+      "commit": "4e98c599026c2b40c36dbee9679fe03d830dddef",
+      "reviewed_on": "2026-12-10",
+      "sources": {
+        "upbit.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/upbit.ts",
+          "sha256": "42e41efa1a6a426d0974c5205d669d1b6a3f52f0f693e9bc89dc62424c2212ac"
+        },
+        "mapper.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/mappers/mapper.ts",
+          "sha256": "e9c01b6c1e94a78d70b811619bd996136d1e0245e344a6d64a3114541868328a"
+        },
+        "booksnapshot.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/computable/booksnapshot.ts",
+          "sha256": "f70998cdb502ba88864d951c36cc5ccdb8c19f7cec43346940fad0aa3a9d4ac9"
+        },
+        "orderbook.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/orderbook.ts",
+          "sha256": "960febd312668d6a43ec38d95d2c15abb9bd374338dadf8dbaae8701bd29b576"
+        },
+        "handy.ts": {
+          "url": "https://github.com/tardis-dev/tardis-node/blob/4e98c599026c2b40c36dbee9679fe03d830dddef/src/handy.ts",
+          "sha256": "17c69e74ccdd15dc95495cab0c3dc50fa74b80c51837d84ada2017aadf855d4a"
+        }
+      },
+      "reviewed_upstream_commit": "57970f89d196c890f5b5ce55eda1cca0b20b1c3b",
+      "comparison_notes": "02_normalize_tardis/reference/README.md",
+      "policy": "tardis_mapping_with_strict_local_book_checks",
+      "implementation_sha256": {
+        "02_normalize_tardis/02_normalize_tardis.py": "4c50221d0b14169feae21342e24b9f41cabf267e345c090432943f32c36aad54",
+        "02_normalize_tardis/books/binance.py": "1b0e5a77385f3c70428abe87cde113a7138872c8e340af6a2c2353d3b289c870",
+        "02_normalize_tardis/books/bybit.py": "10a4a7868370026755187688878425521dadda9daf8c3274687c5ee3151119f3",
+        "02_normalize_tardis/books/pending.py": "d7d09c561bb967f883f169f83ca7d8fe2cad909633ba8ce90e9ea39000c5f018",
+        "02_normalize_tardis/handover.py": "d98efd9cf4c2d55b51575dc6487cf410923408adfb838e750726b233c7dfb7f5",
+        "02_normalize_tardis/history_input.py": "53f5f145d38eb03f37d84542969116cfa432550f9d4366d5a3c62a31f231fb6b",
+        "02_normalize_tardis/mappers/upbit.py": "1de15c1df8ac8ac81711df5af4969bc4b0a767c4ef9774f42b3118f5bd7adabb",
+        "02_normalize_tardis/market_mapping.py": "3bb4b38ec85f8b1f86c01f10beca0ed107efe332c1165b438dc9c13f9decc048",
+        "02_normalize_tardis/normalization.py": "7474ed409cb925b30496c91b6e6e941656c7c089dc2d94777567821b1a437c81",
+        "02_normalize_tardis/replay_cli.py": "e753850d3cbae468a04bab370b0c2c8834f0b6455f449128d0557d24cbd689c9",
+        "02_normalize_tardis/replay_input.py": "184a744f542420b3be2534f9b599a49a3726ac1929d3dce5328e58b10e711fb7",
+        "02_normalize_tardis/replay_report.py": "ff57e10d9cecef0f610def8192aba35308c288824a40f5610ce12820a48ac46f",
+        "common/__init__.py": "2135cfd11b1977bdf1878fb9896268541566550f742e7975f1217c04da14214c",
+        "common/binance.py": "f98382f0c10defa16d9a1bbdb6225c53c24e1fb6f34cedda09fd0c5446957c0c",
+        "common/bybit.py": "90bf2a9418fe27c77946101aa8d9767b7da1c950ddf0afacf8195b42b3e02772",
+        "common/channel_archive.py": "e0eb9e6347f17e6ff28187fa1f1733e6d9946dd24f876483734fdb64da2bcea8",
+        "common/coinbase.py": "0e6b6ed7094376e21406f004183a8ce20b795db5a8269789d5b564eb07e7a7ca",
+        "common/depth_links.py": "609c154858ce05bdab4f6c4eecd174c622b51c81dab9dce1a8ce493a0189ef26",
+        "common/legacy_archive.py": "c306b058c6b530133e86dc8d3ab15387f7c825dc1996ca2696b8d3311e2e4eca",
+        "common/okx.py": "3c9f7da523a4b2075cb1f37167ef64557396f7138a1ef2eb622bccd839ed7547",
+        "common/protocol.py": "455cd73d74f33609dafe1c5a7dc720e9defb122d2c236b073139acf157c6c992",
+        "common/raw_reader.py": "917fa0c174bef80ef018dc5267015227ea1366c91b3e970f4ac5396cf1e082ce",
+        "common/segments.py": "7d23d2947ff484702c73f60d94a757bea1016074bde2f504eaeb1c8b2fa0a7d3",
+        "common/source_coverage.py": "cd2fad589e676e73b7a490086f110381044f3a157aa343b7f7555d91d3deeea7",
+        "common/upbit.py": "c80b5bb6e90be4f290825da8bbfb133034263e67d127ac57e1c3dbfe664e924f"
+      }
+    }
+  },
+  "version03": {
+    "03_compare/export_pair_differences.py": "1f67e9527298ee0f709ffc1d1522bab3912d0bdc5bb835a79d5913c8c5d84da0",
+    "03_compare/__init__.py": "b9567f30c0e4035e19b13b55906140a673787ffcef1cfbb09cb499c1d1b7dec6",
+    "03_compare/csv_input.py": "5f42d88578cce6aca6db016f38676b53d9e0644d4fd653e7e92a59c6401e2d38",
+    "03_compare/03_compare_tardis.py": "17ed00bdc8556d8238e7c0d0ee66a596eb1848cea15dbb4817eaa92af6cedcc5",
+    "03_compare/book_ticker.py": "58c83b3cc2c39fdf509e8caf682400cf45183e884a9682d1e28edcf4b847d195",
+    "03_compare/event_window.py": "dc28c21a39a14f0087a63b8287cd5d6859e9e3aeecc56112d5cc08339691f45c"
+  },
+  "settings": {
+    "01_collector/settings.json": "679801a6efe729c3aaf11a159189b6d76c67745b1ed376bdc1e9e34057a4d8b4"
+  },
+  "raw": {
+    "01_collector/output/raw/binance-3min-1YzRNr/binance/manifest.json": "90b0860137c2c8421fbac3ac202fb680610d129ad3baa4ce73664867af845be5",
+    "01_collector/output/raw/binance-3min-1YzRNr/binance/archive/catalog.sqlite": "7d87d38315676855c359b70c41abe4f798133ece4f83024124ed7917bbe566cc",
+    "01_collector/output/raw/binance-3min-1YzRNr/binance/archive/.writer.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "01_collector/output/raw/binance-3min-1YzRNr/binance/archive/2026-12-04.jsonl.gz": "48b8e1ff8370a10286ab5ef15be9122be92fc2736f644dfa2dd466f113069a62"
+  },
+  "csv": {
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/normalization_report.json": "544a227529b6b0b83660185a5ad5b899ade9785941866705577a9c1e03db1157",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/derivative_ticker/2026-12-04_GRTUSDT.csv": "e1be80651d839d2160c5f20c9e3f65d8d732c83bcab77025ad494e150b1a194b",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/derivative_ticker/2026-12-04_SOLUSDT.csv": "fdb54168c41caa1ba38f540ea8ffa0dd91fa2fdf6a126ea392f26ddc9b098726",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/derivative_ticker/2026-12-04_BTCUSDT.csv": "e7150ebc9bf96ec093d4211f9b5e1a7f212f383d89231d0775a2688f9daa8d92",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/derivative_ticker/2026-12-04_ETHUSDT.csv": "97d3ecedbc70c7a9f3b8af7b82dfbd44b501ed4ee285d0802ae14c7b582aa687",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/quotes/2026-12-04_GRTUSDT.csv": "0259a4e28853e7f4eb79bfe972ea061240f73ffa00f6c7feee291327de06cb97",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/quotes/2026-12-04_SOLUSDT.csv": "df3768c64a341eea1c680c4c49973c49b180be6270ece18192f8d7c427e87056",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/quotes/2026-12-04_BTCUSDT.csv": "5b8151e4b4f2c988ace01d9e45aedc6e75419ad336fc88dc8d9a0ea468de2c2e",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/quotes/2026-12-04_ETHUSDT.csv": "707038f0b600b77f45409a23b7cb0dca1dcd6af4b98584296c67c35be643ddc0",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/trades/2026-12-04_GRTUSDT.csv": "116011070686f6b7d30c58ea950000925cb9765958bef745d883ed8019a91987",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/trades/2026-12-04_SOLUSDT.csv": "51e475044cca6eb53f2697480031912c4693ebf26647502c80c07956a1c2dd06",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/trades/2026-12-04_BTCUSDT.csv": "05c9a831aa8845802156a6813327d2b1ecfcd3b5acd84eedab854784e9b2d798",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/trades/2026-12-04_ETHUSDT.csv": "8837065a53e672131374f5b99cb782f9f888f402714a09930ff5650c79d7780c",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/liquidations/2026-12-04_GRTUSDT.csv": "6383f0e004099fb669f0c6686414ba432a2470534880d7c7e01f43ce141405b7",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/liquidations/2026-12-04_SOLUSDT.csv": "6383f0e004099fb669f0c6686414ba432a2470534880d7c7e01f43ce141405b7",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/liquidations/2026-12-04_BTCUSDT.csv": "6383f0e004099fb669f0c6686414ba432a2470534880d7c7e01f43ce141405b7",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/liquidations/2026-12-04_ETHUSDT.csv": "6383f0e004099fb669f0c6686414ba432a2470534880d7c7e01f43ce141405b7",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/book_ticker/2026-12-04_GRTUSDT.csv": "e7966b6034167bf3e6ae64c2ad9d559690e5901d211b75bce85c1689e417090f",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/book_ticker/2026-12-04_SOLUSDT.csv": "f52ca226d171c2a1f86cb13722d4a5c429ef5ffa9fe9d0bc8142318a0d718c23",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/book_ticker/2026-12-04_BTCUSDT.csv": "ed4bd608799e3ad3f006f4bc706281a43467e50a8765b82bbac34f833f7eda32",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance-futures/book_ticker/2026-12-04_ETHUSDT.csv": "b737b46401ffb3c85db39ca30ff15b9c279da32508ec42cb6ccb9171b442bbcc",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/quotes/2026-12-04_GRTUSDT.csv": "3535a2ad1cd8372f026e92a54212892bb9c332245362fb2c3f10974d1c701af6",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/quotes/2026-12-04_SOLUSDT.csv": "da9f07f94163aa5103e79eb3e9ec34cf004b79c316d4972d99d547fcf2d5c259",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/quotes/2026-12-04_BTCUSDT.csv": "42bd8ec32eed9de5b582e0005900260ea187b0b07c6577d429ffd55d2ef339cb",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/quotes/2026-12-04_ETHUSDT.csv": "dea6ddfa27feae9620e903603e0495426a7b853b786ed77e2c4336d94530fd58",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/trades/2026-12-04_GRTUSDT.csv": "6442c194384b773736a3574b5a8819d3349b0ca87bd12183df308db1cd3b524f",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/trades/2026-12-04_SOLUSDT.csv": "eaf74b93e2b6112185b79f71265143b8dd1be61777f7973419ad39e891f2a1f3",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/trades/2026-12-04_BTCUSDT.csv": "5f1a48ac9c4b63350d7825f18deb0429f2418ee93a75e0235ce0b6e3f7d5ca5d",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/trades/2026-12-04_ETHUSDT.csv": "6af6bf92c1c961a7ae0b94670cf3b1d86112e23dd6aea1b2909923c1b16580b1",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/book_ticker/2026-12-04_GRTUSDT.csv": "8875184d6d9a1890c8a6beb5611aace3e65adb39eb3571accc1e4047f03e416f",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/book_ticker/2026-12-04_SOLUSDT.csv": "a91b616ba219374c9315a8f5d51ab80a0e9f1b08bbf96e91151d02fb0e5a00cc",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/book_ticker/2026-12-04_BTCUSDT.csv": "6d4ec33e65e2aeba559f389a0fecb60962085fce6d5b87487a0419234c6b7b13",
+    "02_normalize_tardis/output/binance-3min-1YzRNr/binance/binance/book_ticker/2026-12-04_ETHUSDT.csv": "c8b3a78d9b8c1d3f3d5aa1647fc0cf76241e87ff516ab3075fcda6e055b21d0a"
+  }
+}

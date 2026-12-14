@@ -7,6 +7,7 @@ class BinanceBooks:
         # 快照世代及請求時間仍由 mapper 維護，暫存只攔會破壞已有簿的超前 delta。
         self.mapper,self.reader,self.db = mapper,reader,mapper.db
         self.waiting = set()
+        self.branches = {}
         mapper.defer_depth = self.defer
         self.db.execute('CREATE TEMP TABLE IF NOT EXISTS binance_gaps(market,symbol,seq INTEGER PRIMARY KEY,'
                         'first_u INTEGER,last_u INTEGER,prev_u INTEGER,name,line,record)')
@@ -27,9 +28,28 @@ class BinanceBooks:
         if (pair in self.waiting and (record.get('session')!=self.mapper.sessions.get(pair) or
                 record.get('event') in ('book_gap','session_end','disconnected'))):
             self.discard(pair,'depth session or gap boundary')
+        before = self.book(pair)
         yield from self.mapper.consume(record)
+        self.check_branch(pair,before,record)
         if pair in self.waiting:
             yield from self.drain(pair)
+
+    def check_branch(self, pair, before, record):
+        # 待證分支被截斷或失效時記錄受影響原文範圍，恢復需由新快照接合。
+        book = self.book(pair)
+        if pair in self.branches and book is not before:
+            self.report_branch(pair)
+        if book and book.branch and book.branch.other is not None:
+            self.branches.setdefault(pair,(record.get('seq'),book.branch.parent,record.get('session')))
+        else:
+            self.branches.pop(pair,None)
+
+    def report_branch(self, pair):
+        # 留下主鏈前序、連線及原始序號範圍。
+        seq,parent,session = self.branches.pop(pair)
+        self.reader.issue('unverified depth branch',invalidate=False,exchange=pair[0],symbol=pair[1],
+                          channel='depth',session=session,first_seq=seq,last_seq=self.reader.at[2],before_u=parent)
+        self.mapper.issues['unverified_branch'] += 1
 
     def defer(self, record, data, engine):
         # 沿用 mapper 已驗證的原生內文，一筆大深度更新只需解碼一次。
@@ -40,6 +60,8 @@ class BinanceBooks:
         low,high = int(data['U']),int(data['u'])
         prev = int(data['pu']) if pair[0]=='binance-futures' else None
         ahead = low>book.last+1 if prev is None else prev>book.last and (book.synced or low>book.last)
+        if book.branch and book.branch.other == prev:
+            return False
         if ahead and high>book.last:
             name,line,seq = self.reader.at
             self.db.execute('INSERT INTO binance_gaps VALUES(?,?,?,?,?,?,?,?,?)',
@@ -57,7 +79,7 @@ class BinanceBooks:
                 if pair[0]=='binance':
                     chain, args = 'first_u<=? AND last_u>=?',(book.last+1,book.last+1)
                 elif book.synced:
-                    chain, args = 'prev_u=? AND last_u>?',(book.last,book.last)
+                    chain, args = 'prev_u IN (?,?) AND last_u>prev_u',(book.last,book.branch.other)
                 else:
                     chain, args = '(prev_u=? OR first_u<=?) AND last_u>=?',(book.last,book.last,book.last)
                 row = self.db.execute('SELECT name,line,seq,record FROM binance_gaps WHERE '+where+' AND '+chain+
@@ -66,7 +88,9 @@ class BinanceBooks:
                     break
                 self.reader.at = row[:3]
                 self.db.execute('DELETE FROM binance_gaps WHERE seq=?',(row[2],))
-                yield from self.mapper.consume(json.loads(row[3]))
+                record = json.loads(row[3])
+                yield from self.mapper.consume(record)
+                self.check_branch(pair,book,record)
                 self.mapper.issues['replayed_buffered_depth'] += 1
         finally:
             self.reader.at = previous
@@ -87,6 +111,9 @@ class BinanceBooks:
     def invalidate(self, market, symbol, channel):
         # 成交或 ticker 的缺檔不影響深度鏈。
         if channel.startswith('depth'):
+            for pair in list(self.branches):
+                if pair[0]==market and (not symbol or pair[1]==symbol):
+                    self.report_branch(pair)
             for pair in list(self.waiting):
                 if pair[0]==market and (not symbol or pair[1]==symbol):
                     self.discard(pair,'missing depth source')
@@ -96,4 +123,6 @@ class BinanceBooks:
         # 全域缺口及每個 run 的末端形成不可跨越的來源邊界。
         for pair in list(self.waiting):
             self.discard(pair,'unresolved pending depth')
+        for pair in list(self.branches):
+            self.report_branch(pair)
         self.mapper.reset()

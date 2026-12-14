@@ -50,7 +50,7 @@ def reference_metadata(family):
         local.append(root / 'binance_workers.py')
     else:
         local.append(root / 'market_mapping.py')
-    return {'commit': commit, 'reviewed_on': '2026-12-10', 'sources': sources,
+    return {'commit': commit, 'reviewed_on': '2026-12-14', 'sources': sources,
             'reviewed_upstream_commit': '57970f89d196c890f5b5ce55eda1cca0b20b1c3b',
             'comparison_notes': str((root / 'reference' / 'README.md').relative_to(STEP2_ROOT)),
             'policy': 'tardis_mapping_with_strict_local_book_checks',
@@ -75,11 +75,13 @@ class Side:
         self.heap = []
         self.sign = -1 if bid else 1
 
-    def apply(self, levels):
+    def apply(self, levels, undo=None):
         # 每檔數量都是絕對值，零數量刪除該價位。
         # 非零數量覆寫該價位；堆積中殘留的已刪價位會在取最佳價時清理。
         for price, amount in levels:
             price, amount = dec(price), dec(amount)
+            if undo is not None:
+                undo.append((price,self.values.get(price)))
             if amount == 0:
                 self.values.pop(price, None)
             else:

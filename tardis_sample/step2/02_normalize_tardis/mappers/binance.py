@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 from common import BBO, TYPES, dec, encode, micros
 from common.protocol import validate
+from ..books.forks import Branches
 from ..normalization import BookError, Side, invalid_payload
 
 class Book:
@@ -14,6 +15,7 @@ class Book:
         # 初始化兩邊訂單簿、緩存上限、最後更新序號與同步狀態。
         # last 未設定代表尚無快照，此時只累積帶接收時間及單位的增量。
         self.market=market; self.limit=limit; self.buffer=[]; self.bids=Side(True); self.asks=Side(False)
+        self.branch = Branches(limit) if market=='binance-futures' else None
         self.last=None; self.synced=False; self.bounds=None
     def snapshot(self,d,local,unit):
         # 套用 REST 快照後重播已緩存 delta；記住快照邊界，避免把未知深度當成完整市場。
@@ -23,6 +25,10 @@ class Book:
         buffered,self.buffer=self.buffer,[]
         for update,received,u in buffered: self.update(update,received,u)
         # 用 lastUpdateId 當接合點；遇到空邊就拒絕快照，成功銜接才可回傳一檔。
+        if self.branch:
+            self.branch.released.clear()
+            if self.branch.other is not None:
+                raise BookError('unresolved_snapshot_branch')
         if self.synced:
             row = self.quote(micros(d['T'],unit) if 'T' in d else local,local)
             row['receive_time_fallback'] = 'T' not in d
@@ -40,13 +46,28 @@ class Book:
             if u<=self.last: return None
             if U>self.last+1: raise BookError('sequence_gap')
         else:
-            if u<self.last or (self.synced and u==self.last): return None
+            prev = int(d['pu'])
+            if not self.synced and u<self.last: return None
+            if self.synced and prev != self.last:
+                if prev>self.last and prev!=self.branch.other:
+                    raise BookError('sequence_gap')
+                if u<=self.last and (not self.branch.history or u<=self.branch.history[0][0]):
+                    return None
+                return self.branch.alternative(self,d,prev,u)
+            if self.synced and u<=self.last: return None
             if not self.synced:
                 # 期貨首筆先接合快照；之後以 pu 銜接上一筆 u。
                 if not (U<=self.last<=u or int(d['pu'])==self.last): raise BookError('snapshot_overlap')
-            elif int(d['pu'])!=self.last: raise BookError('sequence_gap')
-        self.bids.apply(d['b']); self.asks.apply(d['a']); self.last=u; self.synced=True
-        return self.quote(micros(d['E'],unit),local)
+        if self.branch:
+            self.branch.apply(self,d,u)
+        else:
+            self.bids.apply(d['b']); self.asks.apply(d['a']); self.last=u
+        self.synced=True
+        row = self.quote(micros(d['E'],unit),local)
+        if self.branch and self.branch.other is not None:
+            self.branch.pending.append(row)
+            return self.branch.resolve(self)
+        return row
     def quote(self,t,local):
         # 僅從已知有效買賣盤產生 BBO；交叉盤或價格越界時報錯。
         # 以快照涵蓋的最差價為可信邊界，最佳價落在界外就無法推知真正的一檔。
@@ -70,7 +91,7 @@ class BookEngine:
     def promote(self,row):
         # 候選 book 同步成功後才取代目前 book，避免快照更新造成假空窗。
         # 回傳新簿接合時的那一列，後續增量會直接套用到新的 current。
-        if self.pending and self.pending.synced:
+        if self.pending and self.pending.synced and not (self.pending.branch and self.pending.branch.other is not None):
             self.current,self.pending=self.pending,None
             return row
     def snapshot(self,d,local,unit,generation):
@@ -238,14 +259,22 @@ class Mapper:
             row = engine.update(data, local, unit)
             if engine.issue:
                 self.issues[engine.issue] += 1
-        # 快照和增量都交給同一個 engine，只有一檔的價格或數量改變才傳給 CSV。
-        if row:
-            pair = record['exchange'], record['symbol']
-            state = tuple(row[k] for k in BBO)
-            if state == self.previous_bbo.get(pair):
-                return None
-            self.previous_bbo[pair] = state
-        return row
+        # 通過驗證後按原主鏈順序逐列比較，包含等待匯合期間的多次變動。
+        if not row:
+            return None
+        branch = engine.current.branch
+        candidates = [row]
+        if branch and branch.released:
+            candidates = branch.released + candidates
+            branch.released = []
+        pair = record['exchange'], record['symbol']
+        result = []
+        for item in candidates:
+            state = tuple(item[k] for k in BBO)
+            if state != self.previous_bbo.get(pair):
+                self.previous_bbo[pair] = state
+                result.append(item)
+        return result
 
     def merged_depth(self, record, data, engine):
         # 以磁碟環形索引保留原文，避免每商品在記憶體常駐兩萬份已解碼深度。
@@ -364,8 +393,9 @@ class Mapper:
                 return []
             target, row = self.map_payload(record, data, engine)
             if row is not None:
-                return [(target, dict(row, exchange=market, symbol=symbol,
-                                      local_timestamp=row.get('local_timestamp', record['local_timestamp'])))]
+                return [(target, dict(item, exchange=market, symbol=symbol,
+                                      local_timestamp=item.get('local_timestamp', record['local_timestamp'])))
+                        for item in (row if target=='quotes' else [row])]
         except BookError as exc:
             self.issues[str(exc)] += 1
         except (ValueError, TypeError, KeyError) as exc:

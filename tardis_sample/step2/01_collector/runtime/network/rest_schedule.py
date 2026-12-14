@@ -34,11 +34,13 @@ class Schedule:
         CREATE TABLE IF NOT EXISTS progress(id TEXT PRIMARY KEY,last_success REAL);
         CREATE TABLE IF NOT EXISTS quote_check(id TEXT PRIMARY KEY,requested REAL,book TEXT);
         ''')
+        # 每一連線的白名單只取自本批設定，跨版本仍共用持久租約及出口預算。
+        self.db.execute('CREATE TEMP TABLE eligible(id TEXT PRIMARY KEY) WITHOUT ROWID')
         self.initialize()
-        self.fresh = bool(archive_id and self.db.execute('SELECT 1 FROM startup WHERE archive=? LIMIT 1',(archive_id,)).fetchone())
+        self.fresh = bool(archive_id and self.db.execute('SELECT 1 FROM startup WHERE id IN eligible AND archive=? LIMIT 1',(archive_id,)).fetchone())
         self.next_transfer = 0
         # 同一批次的訂閱固定，只有已登記 REST 任務時才需要 worker 領取租約。
-        self.has_rest_jobs = self.db.execute('SELECT 1 FROM jobs LIMIT 1').fetchone() is not None
+        self.has_rest_jobs = self.db.execute('SELECT 1 FROM eligible LIMIT 1').fetchone() is not None
 
     async def call(self, method, *args, **kwargs):
         # 跨程序鎖競爭與磁碟同步不得阻塞行情收訊；同一連線仍序列化。
@@ -83,6 +85,7 @@ class Schedule:
         # 啟動快照均勻展開；第一輪也標記 warming，不以 ACK 冒充來源完成。
         # 以市場、商品、頻道組成任務 ID，使用 phase 把首次到期時間錯開。
         name = '/'.join((market, symbol, channel))
+        self.db.execute('INSERT OR IGNORE INTO eligible VALUES(?)',(name,))
         self.db.execute('INSERT OR IGNORE INTO jobs VALUES(?,?,?,?,?,?,NULL,0,NULL,0)',
                         (name, market, symbol, channel, self.now() + phase, interval))
         if channel == adapter(market).rest_policy.snapshot:
@@ -116,7 +119,7 @@ class Schedule:
         plan = budget(self.db,self.config,self.now())
         rest = dict(self.db.execute('SELECT id,last_success FROM progress'))
         if self.fresh:
-            rest.update(self.db.execute('SELECT id,success FROM startup WHERE archive=?',(self.archive_id,)))
+            rest.update(self.db.execute('SELECT id,success FROM startup WHERE id IN eligible AND archive=?',(self.archive_id,)))
         return dict(quota=plan,rest=rest)
 
     def pause_ws(self,seconds):
@@ -143,19 +146,19 @@ class Schedule:
         # 舊版只掃 jobs。新歸檔獨立暖機仍共用權重、冷卻、並行限制和請求租約。
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO startup(archive,id,market,symbol,due) '
-                            "SELECT ?,id,market,symbol,? FROM jobs WHERE channel='depthSnapshot'",
+                            "SELECT ?,id,market,symbol,? FROM jobs WHERE id IN eligible AND channel='depthSnapshot'",
                             (archive_id,self.now()))
 
     def transfer_oi(self, now):
         # 原請求未完成時不改 owner，釋放後在下一次到期前交給新歸檔，不改輪詢間距。
         self.next_transfer = now+1
         with self.db:
-            self.db.execute("UPDATE jobs SET lease=max(?,due)+5 WHERE channel='openInterest' "
+            self.db.execute("UPDATE jobs SET lease=max(?,due)+5 WHERE id IN eligible AND channel='openInterest' "
                             "AND owner IS NULL AND due IS NOT NULL AND lease<=?",(now,now))
 
     def claim_snapshot(self, owner, ready, now):
         # 先有新線深度才拿獨立快照，過期租約可由同一歸檔的另一席接手。
-        rows = self.db.execute('SELECT id,market,symbol FROM startup WHERE archive=? AND success IS NULL '
+        rows = self.db.execute('SELECT id,market,symbol FROM startup WHERE id IN eligible AND archive=? AND success IS NULL '
                                'AND due<=? AND lease<=? ORDER BY due,id',(self.archive_id,now,now))
         for name,market,symbol in rows:
             channel = 'depthSnapshot'
@@ -180,7 +183,7 @@ class Schedule:
         now = self.now()
         if self.fresh and now>=self.next_transfer:
             self.transfer_oi(now)
-        warm = self.fresh and self.db.execute('SELECT 1 FROM startup WHERE archive=? AND success IS NULL '
+        warm = self.fresh and self.db.execute('SELECT 1 FROM startup WHERE id IN eligible AND archive=? AND success IS NULL '
                                               'AND due<=? AND lease<=? LIMIT 1',(self.archive_id,now,now)).fetchone()
         if not warm and not self.ready_jobs(now): return None
         # 回傳帶 owner 與請求識別的任務；取得租約後才可向交易所送出要求。
@@ -212,9 +215,9 @@ class Schedule:
         if self.fresh:
             # 空閒租約把下一次 OI 留給新 A/B。舊程式只看 lease，若新側全部失聯可在寬限後接管。
             rows.extend(self.db.execute("SELECT id,market,symbol,channel,interval,priority FROM jobs WHERE "
-                                        "channel='openInterest' AND due<=? AND lease>? AND owner IS NULL",(now,now)))
+                                        "id IN eligible AND channel='openInterest' AND due<=? AND lease>? AND owner IS NULL",(now,now)))
         for priority in (0, 1):
-            rows.extend(self.db.execute('SELECT id,market,symbol,channel,interval,priority FROM jobs WHERE due<=? AND lease<=? AND priority=? ORDER BY due LIMIT 100', (now, now, priority)).fetchall())
+            rows.extend(self.db.execute('SELECT id,market,symbol,channel,interval,priority FROM jobs WHERE id IN eligible AND due<=? AND lease<=? AND priority=? ORDER BY due LIMIT 100', (now, now, priority)).fetchall())
         return rows
 
     def active_requests(self, now):
@@ -340,10 +343,10 @@ class Schedule:
         # 可查詢實際生效週期，讓容量不足的降頻在唯一運行日誌中可見。
         # 依市場和來源彙整商品數、有效間隔及暖機進度，供分析配額有效容量。
         query = '''SELECT market,channel,max(interval),count(*) FROM jobs
-            WHERE symbol<>'' GROUP BY market,channel'''
+            WHERE id IN eligible AND symbol<>'' GROUP BY market,channel'''
         result = []
         for market, channel, period, count in self.db.execute(query):
-            remaining = self.db.execute('SELECT count(*) FROM jobs j LEFT JOIN progress p ON j.id=p.id WHERE market=? AND channel=? AND p.id IS NULL', (market, channel)).fetchone()[0]
+            remaining = self.db.execute('SELECT count(*) FROM jobs j LEFT JOIN progress p ON j.id=p.id WHERE j.id IN eligible AND market=? AND channel=? AND p.id IS NULL', (market, channel)).fetchone()[0]
             policy = adapter(market).rest_policy
             cost = policy.cost(market, channel)
             per_minute = int(self.capacity(market) * (policy.snapshot_percent / 100) // cost) if channel == policy.snapshot else None
