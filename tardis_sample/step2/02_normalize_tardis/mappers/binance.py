@@ -83,14 +83,28 @@ class BookEngine:
         # 建立目前／候選 book 容器與最近一次序號問題紀錄。
         # current 供現行報價，pending 在等待新快照接合期間獨立維護。
         self.market=market; self.limit=limit; self.current=None; self.pending=None; self.generation=None
-        self.issue=None
+        self.issue=None; self.request_started_us=0; self.snapshot_seq=None
     def begin(self,generation):
         # 啟動指定 generation 的候選快照，保留仍有效的目前 book。
         # generation 將請求與稍後回應配對，避免遲到的舊快照覆寫新候選。
         self.pending=Book(self.market,self.limit); self.generation=generation
+    def joins_candidate(self, low, high, prev, received):
+        # 候選快照的首筆依原生區間判斷，不能被仍停在缺口前方的舊簿攔截。
+        candidate = self.pending
+        if not candidate or candidate.last is None or received < self.request_started_us:
+            return False
+        anchor = candidate.last
+        if prev is None:
+            return low<=anchor+1<=high
+        return high>=anchor and (prev==anchor or low<=anchor)
+
     def promote(self,row):
         # 候選 book 同步成功後才取代目前 book，避免快照更新造成假空窗。
         # 回傳新簿接合時的那一列，後續增量會直接套用到新的 current。
+        if self.pending and self.current and self.pending.synced and self.pending.last<self.current.last:
+            self.pending=None
+            self.issue='stale_candidate'
+            return None
         if self.pending and self.pending.synced and not (self.pending.branch and self.pending.branch.other is not None):
             self.current,self.pending=self.pending,None
             return row
@@ -107,7 +121,7 @@ class BookEngine:
         if self.current:
             try: row=self.current.update(d,local,unit)
             except BookError as e: self.issue=str(e); self.current=None
-        if self.pending:
+        if self.pending and local>=self.request_started_us:
             try: promoted=self.promote(self.pending.update(d,local,unit))
             except BookError as e: self.issue=str(e); self.pending=None
         # 優先回傳剛接合的新報價，否則回傳仍有效的現行簿結果。
@@ -234,7 +248,7 @@ class Mapper:
                 self.previous_bbo.pop(pair, None)
                 if record.get('legacy_schema'):
                     self.books[pair].begin(-1)
-            elif event == 'snapshot_error':
+            elif event == 'snapshot_error' and record.get('generation',engine.generation)==engine.generation:
                 engine.pending = None
         if channel in ('ticker', 'markPrice@1s', 'openInterest'):
             if event in ('session_end', 'disconnected', 'rest_error', 'rest_failure'):
@@ -256,8 +270,8 @@ class Mapper:
         if record.get('snapshot_protocol')=='control' and record['channel']=='depthSnapshot':
             if not engine.pending or record.get('generation')!=engine.generation:
                 raise ValueError('missing or mismatched snapshot_begin')
-        elif record.get('merged'):
-            self.merged_depth(record, data, engine)
+        elif record.get('merged') and not self.merged_depth(record, data, engine):
+            return None
         if record['channel'] == 'depthSnapshot':
             row = engine.snapshot(data, local, unit, record['generation'])
         else:
@@ -290,18 +304,28 @@ class Mapper:
                             (*pair, serial % engine.limit, serial, record['local_timestamp'], record.get('time_unit', 'ms'),
                              str(data['u']), record['raw'], record.get('encoding') == 'base64', record['kind'] == 'ws'))
             self.depth_history[pair] = serial + 1
-            return
+            return True
         # 快照以 request_started_us 找回候選所需的增量，歷史被覆寫時記錄超限。
         started = record['request_started_us']
-        engine.begin(record['generation'])
         if serial >= engine.limit:
             oldest = self.db.execute('SELECT received FROM depth_history WHERE market=? AND symbol=? AND slot=?',
                                      (*pair, serial % engine.limit)).fetchone()[0]
             if oldest > started:
-                engine.pending = None
+                # 只清未裝入快照的暫存。過舊請求不能廢棄已就緒的候選。
+                if engine.pending and engine.pending.last is None:
+                    engine.pending = None
                 self.issues['merged_snapshot_history_overflow'] += 1
                 return
+        if (started < engine.request_started_us or
+                engine.pending and engine.pending.last is not None and int(data['lastUpdateId'])<engine.pending.last or
+                engine.current and int(data['lastUpdateId'])<engine.current.last and started==engine.request_started_us):
+            self.issues['stale_snapshot'] += 1
+            return False
+        engine.request_started_us = started
+        engine.snapshot_seq = record.get('seq')
+        engine.begin(record['generation'])
         engine.pending.buffer = self.snapshot_updates(pair, started)
+        return True
 
     def snapshot_updates(self, pair, started):
         # 只排序符合請求時間的輕量序號；同 u 沿用提交順序，一次還原一筆原文。

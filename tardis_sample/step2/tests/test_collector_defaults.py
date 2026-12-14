@@ -60,6 +60,7 @@ class CollectorDefaultsTests(unittest.TestCase):
         for folder in ('01_collector', 'common'):
             shutil.copytree(step / folder, app / 'step2' / folder,
                             ignore=shutil.ignore_patterns('output', '__pycache__'))
+        shutil.copyfile(step.parent/'.dockerignore',app/'.dockerignore')
         shutil.copytree(step.parent / 'exchange_info', app / 'exchange_info')
         data = self.root / 'data'
         for family in settings.FAMILIES:

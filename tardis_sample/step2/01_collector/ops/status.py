@@ -26,6 +26,9 @@ def coverage(cfg, states, now):
         lines = [s.get('lines',{}).get(group['id'],{}) for s in states.values()]
         for feed in group['feeds']:
             reasons = {slot:seat_reason(cfg,states[slot],feed,now) for slot in SLOTS}
+            for slot,state in states.items():
+                if state.get('depth',{}).get(key(feed),{}).get('status')=='unconfirmed':
+                    reasons[slot] = 'depth_unconfirmed'
             values = set(reasons.values())
             good = sum(v in ('healthy','quiet') for v in reasons.values())
             if key(feed)==probe_feed(cfg) and values & (QUIET|CHECKING):
@@ -35,6 +38,8 @@ def coverage(cfg, states, now):
                     label = 'degraded'
                 else:
                     label = 'suspect'
+            elif any(s.get('depth',{}).get(key(feed),{}).get('status') in ('checking','unconfirmed') for s in states.values()):
+                label = 'suspect' if good else 'uncovered'
             elif values=={'silent'} and not periodic(feed):
                 label = 'quiet'
             elif not good:
@@ -66,6 +71,11 @@ def observe(worker, status, peer, previous):
     leader = worker.worker_id=='A' or now-peer.get('updated',0)>worker.options['worker_timeout']
     for name,value in status['coverage'].items():
         old = previous.get('coverage',{}).get(name,{})
+        # 僅單席剛過時效需第二次觀察，斷線、雙席異常及落盤故障立即記錄。
+        if (value['status']=='degraded' and 'silent' in value['seats'].values()
+                and old.get('status') in ('healthy','quiet') and old.get('seats',{}).get('A')!='silent'
+                and old.get('seats',{}).get('B')!='silent'):
+            value.update(status=old['status'],confirming=True)
         changed = old.get('status')!=value['status']
         value['since'] = now if changed else old.get('since',now)
         first = previous.get('warming') and value['status']=='uncovered'
@@ -129,6 +139,25 @@ def read_seat(source, slot, prior):
     return state
 
 
+def combined_coverage(parent, root, ex, now, feeds):
+    # 保留候選的原判斷，另列重疊期間任一批實際落盤的行情來源，不跨批混用收據。
+    job = read_deployment(parent/'.rotation.json')
+    other = {}
+    if job.get('old') and Path(job['old'])!=root:
+        source = Path(job['old'])/ex
+        m = read(source/'manifest.json')
+        if m.get('status')=='running':
+            other = coverage(m['config'],{s:read_seat(source,s,{}) for s in SLOTS},now)
+    result = {}
+    for name,item in feeds.items():
+        entries = [item,other.get(name,{})]
+        valid = [tag for tag,entry in zip(('selected','previous'),entries)
+                 if 'healthy' in entry.get('seats',{}).values()]
+        result[name] = dict(durable_in=valid,selected=item['status'],previous=entries[1].get('status'),
+                            down=not valid and all(e.get('status','uncovered')=='uncovered' for e in entries))
+    return result
+
+
 def report(parent, ex, now, docker):
     # 讀取已發布的健康資料及歸檔水位，沒有運行中的 worker 時如實標明缺席。
     root = deployment(parent,ex)
@@ -157,7 +186,15 @@ def report(parent, ex, now, docker):
         roles = engine.running_roles(root,ex,items)
         for role in roles.values():
             role.update(metrics.get(role['id'],{}))
+    from ..runtime.redundancy import code_version
+    code = m.get('identity',{}).get('code_hash')
+    current = code_version()
+    release = read_deployment(root/'release.json')
     return dict(batch=os.path.relpath(root),run_id=m['run_id'],archive_id=m.get('archive_id'),coverage=feeds,
+                combined_coverage=combined_coverage(parent,root,ex,now,feeds),cohort_id=m.get('cohort_id',m['run_id']),
+                code=code,image=roles.get('A',{}).get('image') or release.get('image'),
+                pending_code=current if code!=current else None,
+                snapshots=newest.get('snapshots',{}),
                 workers=states,archive=info,quota=newest.get('quota'),rest=newest.get('rest'),docker=roles)
 
 
@@ -174,8 +211,10 @@ def summary(ex, row):
     limit = (row.get('quota') or {}).get('windows',{}).get('300')
     quota = f"{limit['used']}/{limit['limit']}" if limit else '?'
     archive = 'CHECK' if row['archive']['issues'] else 'OK'
+    total = sum(v['down'] for v in row.get('combined_coverage',{}).values())
+    pending = (row.get('pending_code') or '-')[:10]
     return (f"{ex:<10} {counts[0]:2}/{len(feeds):<4} {counts[1]:2}/{len(feeds):<4} {down:>4} {quiet:>5} "
-            f"{ws:>4} +{trials:<3} {quota:>8}  {archive}")
+            f"{ws:>4} +{trials:<3} {quota:>8}  {archive:<5} {total:>5}  {pending}")
 
 
 def status(args):
@@ -198,7 +237,7 @@ def status(args):
         if args.json:
             print(json.dumps(dict(exchanges=rows,docker_error=docker_error),ensure_ascii=False),flush=True)
         else:
-            print('Exchange   A       B       Down Quiet   WS Trial    Quota  Archive')
+            print('Exchange   A       B       Down Quiet   WS Trial    Quota  Archive DownAll Pending')
             for ex,row in rows.items():
                 print(summary(ex,row))
                 for name,entry in row.get('coverage',{}).items():

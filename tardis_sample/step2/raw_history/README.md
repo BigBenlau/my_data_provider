@@ -205,3 +205,25 @@ python3 -B 02_normalize_tardis/02_normalize_tardis.py \
 ```bash
 python3 -B -m unittest discover -s raw_history/tests
 ```
+
+## 複核 2026-12-14 報告的 Binance 與 OKX 深度
+
+在 server 的 `tardis_sample/step2` 執行。以下依 `step2-01-c9g7ox1d` 報告的登記時窗，按當前 `gaps` 尚待核對與未覆蓋的紀錄，核對當時 Binance 28 筆與 OKX 177 筆。若原索引其後重新分類，清單數可不同。舊清單的準確端點也能用 `--gap FEED START_U END_U` 重複指定，這時移除兩個 `--reported-*` 選項。所有時間區間含起點、不含終點。OKX 選擇自交接前開始的接收區間，涵蓋較晚登記的舊資料。核對可能需要數小時，不影響 cron。
+
+```bash
+mkdir -p raw_history/output
+REPORT=$(mktemp -d raw_history/output/depth-review.XXXXXXXX)
+echo "$REPORT"
+nice -n 10 python3 -B raw_history depth-gaps \
+  --root 01_collector/output/raw/merged/binance --symbols BTCUSDT ETHUSDT SOLUSDT GRTUSDT \
+  --reported-from 2026-12-13T18:03:00+08:00 --reported-to 2026-12-14T18:03:00+08:00 \
+  --receive-from 2026-12-13T17:00:00+08:00 --receive-to 2026-12-14T18:03:00+08:00 \
+  > "$REPORT/binance.json"
+nice -n 10 python3 -B raw_history depth-gaps \
+  --root 01_collector/output/raw/merged/okx --symbols BTC ETH SOL GRT \
+  --reported-from 2026-12-07T22:00:00+08:00 --reported-to 2026-12-14T18:03:00+08:00 \
+  --receive-from 2026-12-07T20:00:00+08:00 --receive-to 2026-12-14T18:03:00+08:00 \
+  > "$REPORT/okx.json"
+```
+
+OKX 的 `books` 取原文 `prevSeqId` 及 `seqId`。只有更新邊可以串連，快照可定位端點。`direct_chain` 有完整路徑，`self_loop` 表示合法的同號更新，`native_reset` 表示有前序的維護重設。`different_epoch` 或 `ambiguous_epoch` 不跨維護世代推論，`missing_endpoint` 表示選定時段未找到端點，`not_connected_in_window` 表示在該範圍內無法證明接通。輸出不改寫正式缺口表，重建後能接續報價也無法補回斷鏈期間缺失的原文。

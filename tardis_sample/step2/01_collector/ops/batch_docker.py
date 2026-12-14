@@ -1,6 +1,7 @@
 """按 Compose 身分、實際掛載和入口核對兩批容器，僅操作已登記的席位。"""
 import json
 from pathlib import Path
+from datetime import datetime, timezone
 import subprocess
 
 from .container_logs import ENTRY, docker, option
@@ -37,7 +38,10 @@ def seats(root, family, inventory, project=None):
                      and option(cmd,'--output')=='/data')
         if not valid:
             raise ValueError(f'{service}: command does not match capture role')
-        roles[role] = dict(id=c['Id'],image=c['Image'],user=c['Config']['User'],project=owner,
+        started = c['State'].get('StartedAt')
+        # Docker 回傳 UTC 奈秒；主機以微秒核對重啟後的首份歸檔報告。
+        epoch = datetime.fromisoformat(started.rstrip('Z')[:26]).replace(tzinfo=timezone.utc).timestamp() if started and not started.startswith('0001-') else 0
+        roles[role] = dict(id=c['Id'],image=c['Image'],user=c['Config']['User'],project=owner,started_at=epoch,
                            running=c['State']['Running'],health=c['State'].get('Health',{}).get('Status'))
     return roles
 

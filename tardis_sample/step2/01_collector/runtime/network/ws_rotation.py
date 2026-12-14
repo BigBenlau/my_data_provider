@@ -22,6 +22,9 @@ class GroupLines:
         self.reason = None
         self.failed_session = None
         self.metrics = Counter()
+        self.emergency_until = 0
+        self.depth_session = None
+        self.last_error = None
 
     def next_refresh(self, now):
         # 只有 Binance 有 24 小時硬期限。兩席分開，在 23:40 至 23:50 間啟動候選。
@@ -41,7 +44,7 @@ class GroupLines:
 
     def priority(self, group, failures):
         # 開機及正常期限換線留有預算，故障復原優先。
-        if any(key(f) in self.worker.uncovered for f in self.base['feeds']):
+        if time.time()<self.emergency_until or any(key(f) in self.worker.uncovered for f in self.base['feeds']):
             return 0
         if failures or self.failed_session or self.token or any(s.get('session') for s in group['stats'].values()):
             return 1
@@ -61,10 +64,12 @@ class GroupLines:
         except asyncio.TimeoutError:
             pass
 
-    def suspect(self, session):
+    def suspect(self, session, depth=False):
         # 活躍線缺 Pong 不直接關閉，候選失聯則交給其獨立重試迴圈。
         if not self.active or next(iter(self.active[0].values()))['session']!=session:
             return False
+        if depth:
+            self.depth_session = session
         if not self.failed_session:
             self.failed_session = session
             self.reason = 'probe'
@@ -74,7 +79,7 @@ class GroupLines:
 
     def recovered(self, session):
         # 只有原本標記的會話能撤銷心跳異常。
-        if self.failed_session==session:
+        if self.failed_session==session and self.depth_session!=session:
             self.failed_session = None
             self.reason = None
             self.refresh_at = self.expires_at
@@ -99,8 +104,17 @@ class GroupLines:
         if any(not s['connected'] or not s['subscribed'] or s['session']!=expected
                for s,expected in zip(self.candidate[0].values(),sessions)):
             return False
+        # 限額等待期間也可能斷鏈。最後一次驗證和切換之間不得讓出事件迴圈。
+        for name,raw in self.candidate[0].items():
+            if not raw.get('chain_ok',True):
+                return False
+            if name.endswith('/books') and not 0<raw.get('probe_snapshot',0)<raw.get('probe_join',0)<=self.worker.spool.written:
+                return False
         old,self.active = self.active,self.candidate
         self.worker.stats.update(self.active[0])
+        if hasattr(self.worker,'depth'):
+            self.worker.depth.promoted(self.active[0])
+        self.depth_session = None
         self.candidate = self.failed_session = None
         self.refresh_at = self.expires_at = self.next_refresh(self.opened)
         self.reason = None
@@ -124,6 +138,12 @@ class GroupLines:
             if not self.candidate:
                 self.scheduled_until = 0
         elif self.refresh_at is not None and now>=self.refresh_at:
+            # 接手席已通過覆蓋驗證時延後例行換線，故障修復及硬期限仍優先。
+            born = next(iter(self.active[0].values())).get('session_started_us',0)/1e6
+            limit = born+23*3600+50*60
+            if not self.failed_session and now<min(limit,getattr(self.worker,'handover_until',0)):
+                self.refresh_at = min(limit,now+30)
+                return
             self.reason = 'probe' if self.failed_session else 'expiry'
             self.opened = now
             self.candidate = self.start()
@@ -143,7 +163,7 @@ class GroupLines:
         return dict(token=self.token,feeds=self.candidate[0] if self.candidate else {},completed=self.completed,
                     active=bool(self.active and any(s['connected'] for s in self.active[0].values())),
                     candidate=bool(self.candidate and any(s['connected'] for s in self.candidate[0].values())),
-                    suspect=self.failed_session,refresh_at=self.refresh_at,metrics=dict(self.metrics))
+                    last_disconnect=self.last_error,suspect=self.failed_session,refresh_at=self.refresh_at,metrics=dict(self.metrics))
 
     async def close(self, line):
         # 取消網路接收並等候連線關閉，已收訊資料仍由 spool 交付。

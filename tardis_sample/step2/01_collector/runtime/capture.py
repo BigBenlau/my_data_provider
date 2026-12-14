@@ -38,8 +38,11 @@ class Capture(Worker):
         previous = await asyncio.to_thread(worker_state,self.root,self.worker_id)
         peer = 'A' if self.worker_id=='B' else 'B'
         while True:
+            tick = time.monotonic()
             try:
                 decision = await asyncio.to_thread(read,self.root/'_state'/'ws-health.json')
+                hint = await asyncio.to_thread(read,self.root/'_state/handover.json')
+                self.handover_until = hint.get('until',0) if hint.get('cohort')==self.cohort_id else 0
                 trial = decision.get('trial') or {}
                 apply_order(self,trial if trial.get('expires',0)>time.time() else {})
             except (ValueError,AttributeError,OSError):
@@ -53,24 +56,28 @@ class Capture(Worker):
                             raw['last_activity_us'] = max(latest,raw.get('last_activity_us',0))
             for name,value in self.stats.items():
                 old = previous.get('feeds',{}).get(name,{})
+                saved = self.spool.commits.get(name,{}).get(value.get('session'))
+                if saved and saved[0]<=self.spool.written:
+                    seq,received,at = saved
+                    value.update(durable=seq,durable_us=received,disk_confirmed_us=at,disk_lag_ms=(at-received)/1000)
                 receipt = feed_snapshot(value,old,self.spool.written)
-                if receipt['durable'] and receipt['durable']!=value.get('durable'):
-                    value['disk_confirmed_us'] = time.time_ns()//1000
                 value.update(durable=receipt['durable'],durable_us=receipt['durable_us'],
                              seq=receipt['seq'],data_us=receipt['data_us'])
             status = deepcopy(self.status())
             other = await asyncio.to_thread(worker_state,self.root,peer)
             try:
-                status.update(await self.schedule.call('telemetry'))
-            except sqlite3.Error as exc:
-                status['telemetry_error'] = str(exc)
+                status.update(await asyncio.wait_for(self.schedule.call('telemetry'),.75))
+            except (asyncio.TimeoutError,sqlite3.Error) as exc:
+                status['telemetry_error'] = str(exc) or 'schedule telemetry overdue'
+            self.depth.update_recovery(status.get('snapshots',{}))
+            status['depth'] = deepcopy(self.depth.summary)
             observe(self,status,other,previous)
             previous = status
             try:
                 await asyncio.to_thread(publish,self.folder/'health.json',status)
             except OSError:
                 LOG.exception('event=worker_health_unwritable worker=%s',self.worker_id)
-            await asyncio.sleep(self.options['heartbeat_seconds'])
+            await asyncio.sleep(max(.05,tick+self.options['heartbeat_seconds']-time.monotonic()))
 
     async def finish(self, sender):
         # 先等正在進行的封段結束，再發布最後一段；關閉後不等待合併器。
@@ -89,7 +96,7 @@ class Capture(Worker):
     async def seal_prefix(self, target, boundary, stopped=False):
         # 可提前釋放已落盤的資料；尚未涵蓋整個時間窗時保留上一個完成邊界。
         boundary = max(boundary,self.published_boundary)
-        stop_info = dict(run_id=self.run_id)
+        stop_info = dict(run_id=self.run_id,cohort_id=self.cohort_id)
         if stopped:
             stop_info['capture_end_us_exclusive'] = self.capture_end_us_exclusive
         await asyncio.to_thread(seal_worker,self.spool,self.folder,self.worker_id,target,boundary,stopped,**stop_info)
@@ -124,7 +131,7 @@ async def capture(args):
         worker.folder, worker.seal_lock = folder, asyncio.Lock()
         worker.run_id = json.loads((root/'manifest.json').read_bytes())['run_id']
         try:
-            worker.published_boundary = resume_watermark(worker.spool,folder,args.slot,worker.run_id)
+            worker.published_boundary = resume_watermark(worker.spool,folder,args.slot,worker.run_id,worker.cohort_id)
         except Exception:
             worker.spool.close()
             worker.spool.close_database()

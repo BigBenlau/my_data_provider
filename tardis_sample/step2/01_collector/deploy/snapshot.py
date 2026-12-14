@@ -17,7 +17,9 @@ REQUIRED = ('.dockerignore', 'step2/01_collector/settings.json', 'step2/01_colle
             'step2/01_collector/deploy/compose.yaml', 'step2/01_collector/deploy/Dockerfile',
             'step2/01_collector/deploy/rotate.py', 'step2/common/__init__.py')
 # 只有尚未保存部署程式的舊交接需要 Git。版本來自已核對的發行清單，不解讀日誌中的 Git 參數。
+COMPATIBLE_UPGRADE = 'cc6596b982c738f120f53cd0bb73330942e4a0af554905f562dbf694388d6006'
 LEGACY = {
+    COMPATIBLE_UPGRADE: 'ca487b9512d267fa72ee776e3c83ccbe20928b6e',
     'ced26fe39894f9cd3591514617803063df7eae01957d25874df5e49128a00863': '8e7bdfb99655c0677b152282bd89292db39e46ab',
     'a126a10cfe7027c5f566a76733ca668a5d7b686ec1d5963e8e018098e16043c0': '59a143c49f0a5213455417692f526afde6ce2a0a',
 }
@@ -129,7 +131,7 @@ def collect(code, commit):
         raise ValueError(f'incomplete rotation snapshot: {sorted(missing)}')
     if not commit:
         expected = code_hashes()
-        actual = {k:hashes.get(k if k.startswith('exchange_info/') else 'step2/'+k) for k in expected}
+        actual = {k:hashes.get(k if k=='.dockerignore' or k.startswith('exchange_info/') else 'step2/'+k) for k in expected}
         if capture_digest(expected) != code or actual != expected:
             raise ValueError('rotation source changed while saving; check checkout and exchange_info')
     return files, dict(schema=1, code=code, sha256=fingerprint(hashes))
@@ -168,3 +170,30 @@ def save(parent, code, *, legacy=False):
         root.rename(dest)
         sync_directory(base)
     return ref
+
+
+def prune(parent, job):
+    # 只回收本控制器產生、完整驗證的舊程式快照。保留現行、前一版及任何未結案工作。
+    import shutil
+    from ..runtime.state import read
+    from common import LOG
+    base = store(parent)
+    if not base.is_dir() or (parent/'.rotation.json').exists():
+        return
+    trusted(base)
+    keep = {read(Path(job[k])/'release.json').get('controller',{}).get('sha256')
+            for k in ('old','new','target') if job.get(k)}
+    recent = sorted((p for p in base.iterdir() if re.fullmatch('[0-9a-f]{64}',p.name) and not p.is_symlink()),
+                    key=lambda p:p.stat().st_mtime,reverse=True)
+    for path in recent[3:]:
+        if path.name in keep:
+            continue
+        try:
+            trusted(path)
+            app = path/'app'
+            trusted(app)
+            if (list(path.iterdir())==[app] and all((app/f).is_file() for f in REQUIRED)
+                    and digest(app)==path.name):
+                shutil.rmtree(path)
+        except (OSError,ValueError) as exc:
+            LOG.warning('event=deployment_snapshot_retained path=%s error=%s',path,exc)

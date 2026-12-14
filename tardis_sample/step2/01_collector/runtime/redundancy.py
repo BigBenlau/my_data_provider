@@ -39,7 +39,9 @@ def code_hashes():
     # 容器內執行的探針屬於採集版本；僅在主機讀 Docker 日誌的工具可獨立更新。
     paths.extend(COLLECTOR_ROOT/'ops'/name for name in ('capture_health.py','ws_health.py','observations.py','status.py','batch_docker.py'))
     paths.extend(COLLECTOR_ROOT/'deploy'/name for name in ('compose.yaml','Dockerfile'))
+    paths = [p for p in paths if 'tests' not in p.relative_to(STEP2_ROOT).parts and not p.name.startswith('test_')]
     hashes = {str(path.relative_to(STEP2_ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    hashes['.dockerignore'] = hashlib.sha256((STEP2_ROOT.parent/'.dockerignore').read_bytes()).hexdigest()
     for market in ADAPTERS:
         path = METADATA / (market + '.json')
         hashes['exchange_info/' + path.name] = hashlib.sha256(path.read_bytes()).hexdigest()

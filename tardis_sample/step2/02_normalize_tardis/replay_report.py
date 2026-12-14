@@ -107,7 +107,8 @@ class ReplayJournal:
                     started_us=manifest['started_us'], ended_us=manifest.get('ended_us'),
                     expected_sources=expected_sources(manifest,mapper))
         history = manifest.get('configuration_history',dict(status='legacy_unverified'))
-        item.update(configuration_history=history,as_of_mode=manifest.get('as_of_mode','sealed'),
+        item.update(archive_id=manifest.get('archive_id',manifest.get('run_id')),cohort_id=manifest.get('cohort_id'),
+                    configuration_history=history,as_of_mode=manifest.get('as_of_mode','sealed'),
                     requested_sequence=manifest.get('requested_sequence'),archive_run_id=manifest.get('run_id'))
         if history.get('cohorts') and any(c.get('settings') for c in history['cohorts']):
             item['source_intervals'] = list(source_intervals(manifest,mapper))

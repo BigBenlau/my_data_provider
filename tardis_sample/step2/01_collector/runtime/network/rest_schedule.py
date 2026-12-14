@@ -18,6 +18,7 @@ class Schedule:
         # 共用 SQLite 登記任務租約、用量視窗及路由結果，使兩個 worker 可協調派送。
         self.archive_id = archive_id
         self.config = config; self.db = database(path); self.lock = threading.RLock()
+        self.gate = asyncio.Lock()
         self.epoch = time.time(); self.monotonic = time.monotonic()
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS usage(scope TEXT,at REAL,weight INTEGER,regular INTEGER);
@@ -32,20 +33,26 @@ class Schedule:
         CREATE TABLE IF NOT EXISTS startup(archive,id,market,symbol,due,lease DEFAULT 0,owner,request_id,success,
             PRIMARY KEY(archive,id)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS progress(id TEXT PRIMARY KEY,last_success REAL);
+        CREATE TABLE IF NOT EXISTS snapshot_health(id TEXT PRIMARY KEY,first REAL,requested REAL,success REAL,
+             update_u INTEGER,started INTEGER,request_id TEXT,joined INTEGER,proof TEXT,error TEXT,urgent INTEGER);
         CREATE TABLE IF NOT EXISTS quote_check(id TEXT PRIMARY KEY,requested REAL,book TEXT);
         ''')
         # 每一連線的白名單只取自本批設定，跨版本仍共用持久租約及出口預算。
         self.db.execute('CREATE TEMP TABLE eligible(id TEXT PRIMARY KEY) WITHOUT ROWID')
         self.initialize()
         self.fresh = bool(archive_id and self.db.execute('SELECT 1 FROM startup WHERE id IN eligible AND archive=? LIMIT 1',(archive_id,)).fetchone())
-        self.next_transfer = 0
+        self.next_transfer = self.next_link_check = 0
+        self.depth_markets = tuple(m for m,c in config['market_settings'].items()
+                                   if any(ch.startswith('depth@') for ch in c['channels']))
         # 同一批次的訂閱固定，只有已登記 REST 任務時才需要 worker 領取租約。
         self.has_rest_jobs = self.db.execute('SELECT 1 FROM eligible LIMIT 1').fetchone() is not None
 
     async def call(self, method, *args, **kwargs):
         # 跨程序鎖競爭與磁碟同步不得阻塞行情收訊；同一連線仍序列化。
         # 將同步排程方法交給背景執行緒，等待者取得該方法的原始結果。
-        return await asyncio.to_thread(self.serial, method, args, kwargs)
+        # 先按到達順序在事件迴圈等候，不讓數十個握手佔滿執行緒池而卡住心跳和封段。
+        async with self.gate:
+            return await asyncio.to_thread(self.serial, method, args, kwargs)
 
     def serial(self, method, args, kwargs):
         # 背景工作可能在協程取消後完成；關閉也必須取得相同鎖。
@@ -118,9 +125,51 @@ class Schedule:
         from .handshake import budget
         plan = budget(self.db,self.config,self.now())
         rest = dict(self.db.execute('SELECT id,last_success FROM progress'))
-        if self.fresh:
-            rest.update(self.db.execute('SELECT id,success FROM startup WHERE id IN eligible AND archive=?',(self.archive_id,)))
-        return dict(quota=plan,rest=rest)
+        first = dict(self.db.execute('SELECT id,success FROM startup WHERE id IN eligible AND archive=?',(self.archive_id,)))
+        for name,stamp in first.items():
+            if stamp and stamp>rest.get(name,0):
+                rest[name] = stamp
+        details = {}
+        for name,initial,requested,success,u,started,rid,joined,proof,error in self.db.execute(
+                'SELECT id,first,requested,success,update_u,started,request_id,joined,proof,error FROM snapshot_health'):
+            last = max(rest.get(name) or 0,success or 0) or None
+            details[name] = dict(first_success=first.get(name) or initial,last_request=requested,
+                                 last_success=last,last_update_id=u,request_started_us=started,
+                                 request_id=rid,joined=joined,proof=json.loads(proof) if proof else None,error=error)
+        return dict(quota=plan,rest=rest,snapshots=details)
+
+    def diagnostic(self, market, listing=False):
+        # 共用出口限流。額外查證每交易所每分鐘最多十二次，Upbit 查訂閱另計連線訊息。
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if listing:
+                gate = self.db.execute("SELECT until FROM cooldown WHERE scope='ws-handshake'").fetchone()
+                return (not gate or gate[0]<=self.now()) and self.available('list:upbit',1,1,1)
+            family = self.config['family']
+            if self.db.execute("SELECT 1 FROM startup WHERE archive='health:trades' AND id=? AND lease>?",
+                               (market,self.now())).fetchone():
+                return False
+            if self.active_requests(self.now())>=self.config['redundancy']['rest_concurrency']:
+                return False
+            if not self.available('diagnostic:'+family,1,12,60):
+                return False
+            if adapter(market).rest_policy and not self.reserve(market,'recentTrades',False):
+                return False
+            token = uuid.uuid4().hex
+            self.db.execute("INSERT OR REPLACE INTO startup(archive,id,market,symbol,lease,owner,request_id) "
+                            "VALUES('health:trades',?,?,'GRT',?,'diagnostic',?)",(market,market,self.now()+20,token))
+            return token
+
+    def diagnostic_feedback(self, market, cooldown, headers, token):
+        # 公開查詢也遵守交易所限流；沒有正式 REST 任務的交易所共用同一個診斷冷卻。
+        with self.db:
+            self.db.execute("DELETE FROM startup WHERE archive='health:trades' AND id=? AND request_id=?",(market,token))
+            if adapter(market).rest_policy:
+                self.rest_feedback(market,cooldown,headers,self.now())
+            if cooldown:
+                self.db.execute('INSERT INTO cooldown VALUES(?,?,-1) ON CONFLICT(scope) DO UPDATE SET '
+                                'until=max(until,excluded.until),used=-1',
+                                ('diagnostic:'+self.config['family'],self.now()+cooldown))
 
     def pause_ws(self,seconds):
         # 429 與主動錯峰共用同一出口閘門，較晚的冷卻期限優先。
@@ -208,15 +257,29 @@ class Schedule:
         except BaseException:
             self.db.rollback(); raise
 
+    def retry_unlinked(self, now):
+        # 快照成功後若持有者重啟，逾時仍無接合證據就重新排隊，不搶現役租約。
+        if now<self.next_link_check or not self.depth_markets or self.db.in_transaction:
+            return
+        self.next_link_check = now+3
+        markets = ','.join('?' for _ in self.depth_markets)
+        condition = (f"market IN ({markets}) AND id IN eligible AND due IS NULL AND lease<=? "
+                     "AND id IN (SELECT id FROM snapshot_health WHERE joined IS NOT 1 AND success<=?) AND id NOT IN (SELECT id FROM progress WHERE last_success>?)")
+        args = (*self.depth_markets,now,now-20,now-20)
+        if self.db.execute('SELECT 1 FROM jobs WHERE '+condition+' LIMIT 1',args).fetchone():
+            with self.db:
+                self.db.execute('UPDATE jobs SET priority=1,due=0 WHERE '+condition,args)
+
     def ready_jobs(self, now):
         # 各優先佇列都取一批，避免五百個等配額的快照擋住較輕的 OI。
         # 只考慮已到期且可再領取的工作，再交由 claim 核對來源是否就緒。
+        self.retry_unlinked(now)
         rows = []
         if self.fresh:
             # 空閒租約把下一次 OI 留給新 A/B。舊程式只看 lease，若新側全部失聯可在寬限後接管。
             rows.extend(self.db.execute("SELECT id,market,symbol,channel,interval,priority FROM jobs WHERE "
                                         "id IN eligible AND channel='openInterest' AND due<=? AND lease>? AND owner IS NULL",(now,now)))
-        for priority in (0, 1):
+        for priority in (1, 0):
             rows.extend(self.db.execute('SELECT id,market,symbol,channel,interval,priority FROM jobs WHERE id IN eligible AND due<=? AND lease<=? AND priority=? ORDER BY due LIMIT 100', (now, now, priority)).fetchall())
         return rows
 
@@ -324,18 +387,57 @@ class Schedule:
         cap, windows = policy.rate_limits(data, self.config['market_settings'][market]['symbols'],
                                          self.config['rest_weight_per_minute'].get(market, 1200))
         with self.db:
-            self.db.execute('UPDATE limits SET capacity=?,verified=1,raw=? WHERE market=?', (cap, stable_json(data), market))
+            # 完整回應另以原文壓縮保存，避免在 A/B 共用的 SQLite WAL 同步整個交易所數十 MB。
+            symbols = set(self.config['market_settings'][market]['symbols'])
+            selected = dict(rateLimits=data['rateLimits'],symbols=[s for s in data['symbols'] if s['symbol'] in symbols])
+            self.db.execute('UPDATE limits SET capacity=?,verified=1,raw=? WHERE market=?', (cap, stable_json(selected), market))
             self.db.executemany('INSERT OR REPLACE INTO rate_windows VALUES(?,?,?,?)',
                                 [(market, *window) for window in windows])
             for channel in policy.channels:
                 self.db.execute('UPDATE jobs SET interval=? WHERE market=? AND channel=?', (self.interval(market, channel), market, channel))
 
-    def request_snapshot(self, market, symbol):
-        # 只有合併來源仍有缺口才提高快照優先級，worker 重連不觸發全量快照。
+    def snapshot_attempt(self, job, started):
+        # 請求時間與最近成功時間分欄；以實際租約識別過期回應。
+        with self.db:
+            self.db.execute('INSERT INTO snapshot_health(id,requested,request_id) VALUES(?,?,?) '
+                            'ON CONFLICT(id) DO UPDATE SET requested=excluded.requested,request_id=excluded.request_id '
+                            'WHERE requested IS NULL OR requested<=excluded.requested',
+                            (job['id'],started/1e6,job['request_id']))
+
+    def snapshot_result(self, job, started, update=None, error=None):
+        # 只記錄已持久化且有效的快照序號。錯誤不會刪除上次成功與接合證據。
+        with self.db:
+            args = (job['id'],job['request_id'])
+            if error is not None:
+                self.db.execute('UPDATE snapshot_health SET error=? WHERE id=? AND request_id=?',(error,*args))
+            else:
+                now = self.now()
+                self.db.execute('UPDATE snapshot_health SET first=coalesce(first,?),success=?,started=?,update_u=?,'
+                                'joined=NULL,proof=NULL,error=NULL WHERE id=? AND request_id=?',(now,now,started,update,*args))
+
+    def snapshot_link(self, market, symbol, item, joined, evidence):
+        # 只允許本次成功快照的使用者更新邊界。遲到的舊結果不得重派任務。
+        name = '/'.join((market,symbol,'depthSnapshot'))
+        proof = json.dumps(dict(snapshot=item,edge=evidence))
+        with self.db:
+            changed = self.db.execute('UPDATE snapshot_health SET joined=?,proof=? WHERE id=? AND started=? AND joined IS NULL',
+                                      (joined,proof,name,item['started'])).rowcount
+            if changed and not joined:
+                self.db.execute('UPDATE jobs SET priority=1,due=0 WHERE id=?',(name,))
+
+    def request_snapshot(self, market, symbol, observed_us=None):
+        # 實時監察與正式核對共用一件排程任務，跨席近乎同時的要求合併。
         # 只調整對應商品的快照任務，正式深度資料仍獨立保存。
         policy = adapter(market).rest_policy
         if not policy: return
         with self.db:
+            if observed_us is not None:
+                name = '/'.join((market,symbol,policy.snapshot))
+                changed = self.db.execute('INSERT INTO snapshot_health(id,urgent) VALUES(?,?) ON CONFLICT(id) '
+                            'DO UPDATE SET urgent=excluded.urgent WHERE (urgent IS NULL OR urgent+1500000<excluded.urgent) '
+                            'AND (requested IS NULL OR requested*1000000<excluded.urgent)',(name,observed_us)).rowcount
+                if not changed:
+                    return
             self.db.execute('UPDATE jobs SET due=0,priority=1 WHERE market=? AND symbol=? AND channel=?',
                             (market, symbol, policy.snapshot))
 

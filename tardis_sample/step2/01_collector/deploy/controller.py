@@ -24,7 +24,11 @@ def rotate(previous=None, hours=24, retry=False, *, parent=None):
                 job = select_job(parent, previous, hours)
                 if 'status' in job:
                     return job
-            return dispatch(parent, job, lock, previous, hours)
+            result = dispatch(parent, job, lock, previous, hours)
+            if result.get('status')=='complete':
+                from .snapshot import prune
+                prune(parent, job)
+            return result
     except BlockingIOError:
         return dict(status='busy')
 
@@ -38,10 +42,12 @@ def dispatch(parent, job, lock, previous=None, hours=24):
         ref = target['controller']
     else:
         if job.get('upgrade') and code not in snapshot.LEGACY:
-            from .upgrade import verify_release
-            from ..runtime.redundancy import code_version
-            verify_release(Path(job['target']), target)
-            code = code_version()
+            from .upgrade import PINNED_CAPTURE, PINNED_HANDOVER, verify_release
+            if code in (PINNED_CAPTURE,PINNED_HANDOVER):
+                # 由原相容控制器核對舊 runtime、預期身分和映像，不以本版替代。
+                code = snapshot.COMPATIBLE_UPGRADE
+            else:
+                verify_release(Path(job['target']), target)
         ref = snapshot.save(parent, code, legacy=True)
     source = snapshot.verified(parent, ref)
     script = source/'01_collector/deploy/controller.py'

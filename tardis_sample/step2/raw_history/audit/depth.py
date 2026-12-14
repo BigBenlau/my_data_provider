@@ -1,4 +1,4 @@
-"""用正式歸檔核對 Binance 深度告警。通報時間只選事件，接收時間只選原文。"""
+"""用正式歸檔核對 Binance／OKX 深度告警。通報時間只選事件，接收時間只選原文。"""
 import argparse
 from collections import Counter
 from contextlib import closing
@@ -20,7 +20,7 @@ from ..lib.inventory import Source, family_of, read
 from ..lib.sources import archived
 
 
-CHANNELS = {'binance': 'depth@100ms', 'binance-futures': 'depth@0ms'}
+CHANNELS = {'binance': 'depth@100ms', 'binance-futures': 'depth@0ms', 'okex':'books','okex-swap':'books'}
 
 
 def utc_us(text):
@@ -49,7 +49,7 @@ def arguments(commands):
     cmd.add_argument('--receive-to', type=utc_us, required=True)
     cmd.add_argument('--reported-from', type=utc_us)
     cmd.add_argument('--reported-to', type=utc_us)
-    cmd.add_argument('--symbols', nargs='+', default=['BTCUSDT', 'ETHUSDT'])
+    cmd.add_argument('--symbols', nargs='+', help='Binance 預設 BTC、ETH，OKX 預設四個商品的現貨與永續')
     cmd.add_argument('--gap', action='append', nargs=3, metavar=('FEED', 'START_U', 'END_U'))
     cmd.add_argument('--all-reported', action='store_true', help='也複核工作庫中已解決的合併缺口')
     coverage = commands.add_parser('coverage', help='唯讀統計各商品及頻道的共同失效與單席降級通報')
@@ -90,6 +90,8 @@ def targets(root, args):
     # 事件登記時間只篩選工作庫紀錄。手動指定原生序號時不讀工作庫。
     if args.receive_from >= args.receive_to:
         raise ValueError('--receive-from must precede --receive-to')
+    okx = family_of(read(root/'manifest.json'))=='okx'
+    channels = {m:c for m,c in CHANNELS.items() if m.startswith('okex')==okx}
     if args.gap:
         if args.reported_from is not None or args.reported_to is not None or args.all_reported:
             raise ValueError('choose --gap or a report interval')
@@ -97,13 +99,22 @@ def targets(root, args):
         for feed, left, right in args.gap:
             market, symbol, channel = feed.split('/')
             start, end = int(left), int(right)
-            if not symbol or CHANNELS.get(market) != channel or not 0 <= start < end < 2**63:
-                raise ValueError(f'invalid Binance depth interval: {feed} {left} {right}')
+            if not symbol or channels.get(market) != channel or not (0<=start<2**63 and 0<=end<2**63 and (okx or start<end)):
+                raise ValueError(f'invalid native depth interval: {feed} {left} {right}')
             found.append(dict(feed=feed, start_u=start, end_u=end))
         return sorted({r['feed'] for r in found}), found
     if args.reported_from is None or args.reported_to is None or args.reported_from >= args.reported_to:
         raise ValueError('provide --reported-from and --reported-to or use --gap')
-    feeds = sorted({f'{m}/{s}/{c}' for m,c in CHANNELS.items() for s in args.symbols})
+    symbols = args.symbols or (['BTC','ETH','SOL','GRT'] if okx else ['BTCUSDT','ETHUSDT'])
+    feeds = []
+    for m,c in channels.items():
+        for token in symbols:
+            s = token
+            if okx and '-' not in token:
+                s += '-USDT'+('-SWAP' if m=='okex-swap' else '')
+            if not okx or s.endswith('-SWAP')==(m=='okex-swap'):
+                feeds.append(f'{m}/{s}/{c}')
+    feeds = sorted(set(feeds))
     path = (root/'_state/merge.sqlite').as_uri() + '?mode=ro'
     where = '' if args.all_reported else ' AND resolved<>1'
     found = []
@@ -158,7 +169,7 @@ def receive_parts(src, start, end, have_issues):
             raise ValueError('receive interval extends beyond the stopped archive')
         src.info['through_seq'] = high
     else:
-        raise ValueError('a continuous or finalized Binance archive is required')
+        raise ValueError('a continuous or finalized depth archive is required')
     if not have_issues:
         return []
     days = utc_text(start)[:10], utc_text(end-1)[:10]
@@ -187,13 +198,29 @@ def link(row, spot):
     return last, previous
 
 
+def okx_edge(row, epochs, feed):
+    # 原生 snapshot 只能提供端點。自環沒有進度，維護重設則另開世代，避免同號誤接。
+    kind,data = classify(row,decode(row))
+    if kind!='data' or data.get('action') not in ('snapshot','update') or len(data['data'])!=1:
+        raise ValueError(f"invalid OKX books route at seq {row['seq']}")
+    item = data['data'][0]
+    u = int(item['seqId'])
+    prev = None if data['action']=='snapshot' else int(item['prevSeqId'])
+    if u<0 or prev is not None and prev<0:
+        raise ValueError('invalid OKX sequence')
+    if prev is not None and u<prev:
+        epochs[feed] += 1
+    return u,prev
+
+
 def collect(db, src, parts, wanted, endpoints, start, end):
     # 每個被選的實體來源只解壓一次。只在暫存庫留下指定市場、商品、頻道的原生序號邊。
     # 只有本次查核用的暫存庫可省略日誌。任何讀取失敗都中止整份報告。
     db.executescript('PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-16384; '
                      'CREATE TABLE links(feed INTEGER,u INTEGER,native INTEGER,'
                      ' PRIMARY KEY(feed,u,native)) WITHOUT ROWID;')
-    counts, last_log = Counter(), time.monotonic()
+    db.execute('CREATE TABLE okx_edges(feed,epoch,u,prev,PRIMARY KEY(feed,epoch,u,prev)) WITHOUT ROWID')
+    counts,epochs,last_log = Counter(),Counter(),time.monotonic()
     for number, first in enumerate(parts, 1):
         with db, closing(archived(src, first, single=True)) as stream:
             for row in stream:
@@ -204,13 +231,24 @@ def collect(db, src, parts, wanted, endpoints, start, end):
                 if route not in wanted:
                     continue
                 feed = wanted[route]
-                u, native = link(row, route[0]=='binance')
-                db.execute('INSERT OR IGNORE INTO links VALUES(?,?,?)', (feed,u,native))
+                if route[2]=='books':
+                    u,native = okx_edge(row,epochs,feed)
+                    if native is not None and native<u:
+                        db.execute('INSERT OR IGNORE INTO okx_edges VALUES(?,?,?,?)',(feed,epochs[feed],u,native))
+                else:
+                    u,native = link(row,route[0]=='binance')
+                    db.execute('INSERT OR IGNORE INTO links VALUES(?,?,?)',(feed,u,native))
                 counts[feed] += 1
                 key = (feed,u)
                 if key in endpoints and endpoints[key] is None:
-                    origin = {k:row[k] for k in ('source_run_id','source_slot','source_session') if row.get(k)}
+                    origin = {k:row[k] for k in ('source_run_id','source_cohort_id','source_slot','source_session') if row.get(k)}
                     endpoints[key] = dict(seq=row['seq'], received_utc=utc_text(received), **origin)
+                    if route[2]=='books':
+                        endpoints[key].update(epoch=epochs[feed],previous=native)
+                elif key in endpoints and route[2]=='books' and endpoints[key]['epoch']!=epochs[feed]:
+                    endpoints[key]['ambiguous'] = True
+                if key in endpoints and route[2]=='books' and native==u:
+                    endpoints[key]['self_loop_seq'] = row['seq']
         if time.monotonic()-last_log >= 30:
             LOG.info('event=depth_gap_audit verified_segments=%d/%d depth_rows=%d', number, len(parts), sum(counts.values()))
             last_log = time.monotonic()
@@ -218,8 +256,32 @@ def collect(db, src, parts, wanted, endpoints, start, end):
     return counts
 
 
+def okx_outcome(db,feed,issue,endpoints):
+    # 維護重設可直接核對原生前序，跨世代或同號歧義不宣稱補齊。
+    a,b = issue['start_u'],issue['end_u']
+    start,end = endpoints[feed,a],endpoints[feed,b]
+    result = dict(issue,start_record=start,end_record=end,intervening_links=0)
+    if not start or not end:
+        return dict(result,outcome='missing_endpoint')
+    if start.get('ambiguous') or end.get('ambiguous'):
+        return dict(result,outcome='ambiguous_epoch')
+    if start['epoch']!=end['epoch']:
+        reset = end['epoch']==start['epoch']+1 and end['previous']==a and b<a
+        return dict(result,outcome='native_reset' if reset else 'different_epoch')
+    if a==b:
+        return dict(result,outcome='self_loop' if end.get('self_loop_seq') else 'not_connected_in_window')
+    args = (feed,start['epoch'],a,b)
+    where = ' FROM okx_edges WHERE feed=? AND epoch=? AND u>? AND u<=?'
+    result['intervening_links'] = db.execute('SELECT count(*)'+where,args).fetchone()[0]
+    edges = db.execute('SELECT u,prev,NULL'+where+' ORDER BY u',args)
+    reached = reachable_update(a,b,edges)
+    return dict(result,outcome='direct_chain' if reached==b else 'not_connected_in_window',furthest_direct_u=reached)
+
+
 def outcome(db, feed, issue, endpoints):
     # 兩個端點都必須來自實際歸檔，分支另需共同前序與共同後繼。
+    if issue['feed'].endswith('/books'):
+        return okx_outcome(db,feed,issue,endpoints)
     start, end = issue['start_u'], issue['end_u']
     count = db.execute('SELECT count(*) FROM links WHERE feed=? AND u>? AND u<=?',(feed,start,end)).fetchone()[0]
     result = dict(issue, start_record=endpoints[feed,start], end_record=endpoints[feed,end], intervening_links=count)
@@ -245,8 +307,8 @@ def inspect(args, db):
     # 唯讀解析固定入口，正式歸檔與工作庫使用同一實體根。合併器時間不參與訂單簿判定。
     root = args.root.resolve(strict=True)
     manifest = read(root/'manifest.json')
-    if family_of(manifest) != 'binance':
-        raise ValueError('a Binance archive root is required')
+    if family_of(manifest) not in ('binance','okx'):
+        raise ValueError('a Binance or OKX archive root is required')
     feeds, issues = targets(root, args)
     index = {name:i for i,name in enumerate(feeds)}
     src = Source(root, manifest, {})

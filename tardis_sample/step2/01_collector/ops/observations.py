@@ -86,5 +86,10 @@ def seat_reason(cfg, state, feed, now):
     if not 0<raw.get('durable',0)<=state.get('written',0):
         return 'awaiting_disk' if raw.get('last_delivery') else 'silent'
     if not 0<=now-raw.get('durable_us',0)/1e6<=limit:
+        if (raw.get('last_delivery',0)>state.get('written',0)
+                and 0<=now-(raw.get('last_data_us') or 0)/1e6<=limit):
+            return 'awaiting_disk'
+        if raw.get('durable_us',0) and now-state.get('updated',0)>cfg['redundancy']['heartbeat_seconds']+1:
+            return 'sample_late'
         return 'silent'
     return 'healthy'

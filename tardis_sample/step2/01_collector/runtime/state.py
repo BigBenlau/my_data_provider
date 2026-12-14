@@ -57,7 +57,7 @@ def new_run_id():
     return utc(time.time_ns() // 1000, '%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
 
 
-def initialize_run(root, config, *, image_code=None, **metadata):
+def initialize_run(root, config, *, image_code=None, previous=None, **metadata):
     # 兩個固定席位共用同一份設定與 run ID，啟動競爭不會覆寫 manifest。
     from ..storage.archive.channels import directory
     from .redundancy import identity
@@ -77,7 +77,14 @@ def initialize_run(root, config, *, image_code=None, **metadata):
             if value['status'] != 'running':
                 raise ValueError('capture run finalized; select a new output directory')
         else:
+            rid = new_run_id()
+            if previous is not None:
+                # 新版本首批沿用單一識別，讓前一代合併器也能安全接手回退。
+                metadata['cohort_id'] = rid
+                if previous.get('archive_id') and previous.get('identity')==expected:
+                    rid = previous['run_id']
+                    metadata['run_started_us'] = previous.get('run_started_us',previous['started_us'])
             publish(path,dict(schema_version=3,archive_layout_version=2,capture_mode='sealed_workers',
-                              dedup_rule_version=RULE_VERSION,run_id=new_run_id(),started_us=time.time_ns()//1000,
+                              dedup_rule_version=RULE_VERSION,run_id=rid,started_us=time.time_ns()//1000,
                               config=config,identity=expected,status='running',outputs=['raw_jsonl'],**metadata))
         publish(root/'_state'/'config.json',config)

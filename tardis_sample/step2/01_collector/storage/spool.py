@@ -21,6 +21,7 @@ class DurableSpool:
         self.root = Path(root); self.root.mkdir(parents=True, exist_ok=True)
         self.options = options; self.lock = threading.RLock()
         self.space = threading.Condition(self.lock)
+        self.commits = {}
         self.written_bytes = 0
         self.capacity_waits = 0; self.last_capacity_warning = None
         self.memory_lock = threading.Lock(); self.queued_bytes = 0
@@ -67,7 +68,8 @@ class DurableSpool:
             limit = self.options.get('memory_queue_bytes', 64 * 1024**2)
             if self.queued_bytes + size > limit:
                 raise StorageError(f'spool memory byte limit exceeded: queued_bytes={self.queued_bytes} record_bytes={size} limit_bytes={limit}')
-            try: self.queue.put_nowait((sequence, payload, key(record), record['local_timestamp']))
+            session = record.get('session') if record['kind']=='ws' else None
+            try: self.queue.put_nowait((sequence, payload, key(record), record['local_timestamp'], session))
             except queue.Full as exc: raise StorageError('spool memory queue full') from exc
             self.seq = sequence
             self.queued_bytes += size
@@ -86,6 +88,17 @@ class DurableSpool:
                 pending_ranges.record_ranges(self.db,[(r[0],r[2],r[3]) for r in batch])
                 self.db.execute('UPDATE state SET seq=? WHERE id=1', (batch[-1][0],))
                 self.save_usage(batch[-1][0], self.ack, self.bytes + size)
+            # 每路最多兩個會話，候選與現役各用自己的提交收據；只在交易成功後替換。
+            committed = time.time_ns()//1000
+            newest = {}
+            for row in batch:
+                if len(row)>4 and row[4]:
+                    newest[row[2],row[4]] = (row[0],row[3],committed)
+            for (name,session),receipt in newest.items():
+                lanes = self.commits.setdefault(name,{})
+                lanes[session] = receipt
+                if len(lanes)>2:
+                    del lanes[min(lanes,key=lanes.get)]
             self.written = batch[-1][0]; self.bytes += size; self.written_bytes += size
             if not self.oldest_us: self.refresh_oldest()
             self.last_write = time.monotonic()

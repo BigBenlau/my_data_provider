@@ -178,7 +178,7 @@ def coverage_report(report, family, lanes, incident, policy):
     return dict(stock=stock(items),sources=[s.info for s in lanes],configuration=list(changes(report,[family])),
                 archive_health=evidence,okx_detail_inputs=policy.indexed,okx_trades=[
                     dict(feed=f,outcome=o,count=n,example=policy.examples[f,o]) for (f,o),n in sorted(policy.outcomes.items())],
-                inventory=[{k:r.get(k) for k in ('path','aliases','run_id','layout','result','error','read_from','through_seq',
+                inventory=[{k:r.get(k) for k in ('path','aliases','run_id','cohort_id','layout','result','error','read_from','through_seq',
                                                  'included_through','ready','partial','workers','archive_health')} for r in items])
 
 

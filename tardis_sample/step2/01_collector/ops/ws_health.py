@@ -71,10 +71,10 @@ def diagnose(config, groups, states, samples, prev, now):
             issues[who].append(f'{who}: durable spool stalled')
         for group in groups:
             for feed in group['feeds']:
-                name = key(feed)
-                raw = states[who].get('feeds',{}).get(name,{})
-                s = own['feeds'].get(name,{})
-                p = other['feeds'].get(name,{})
+                name,raw = key(feed),states[who].get('feeds',{}).get(key(feed),{})
+                s,p = own['feeds'].get(name,{}),other['feeds'].get(name,{})
+                if states[who].get('depth',{}).get(name,{}).get('status')=='unconfirmed':
+                    issues[who].append(f'{who}/{name}: depth recovery unconfirmed')
                 baseline = prev.get(who,{})
                 old = baseline.get('feeds',{}).get(name,{}) if baseline.get('started') == own['started'] else {}
                 limit = silence(config,feed)
@@ -131,6 +131,8 @@ def candidate_ready(feed, cand, other, written, peer_written, opts, now, since):
     if feed['channel'] in ('level2_batch','books','orderbook.50','orderbook.1'):
         if not 0<cand.get('probe_snapshot',0)<=written:
             return False
+    if feed['channel']=='books' and not cand['probe_snapshot']<cand.get('probe_join',0)<=written:
+        return False
     recent = max(born,now-max(opts['verify_seconds'],2*opts['repair_grace_seconds']))
     active = (other.get('connected') and other.get('subscribed') and
               (other.get('last_data_us') or 0)>=recent*1e6)

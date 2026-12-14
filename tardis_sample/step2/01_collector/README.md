@@ -9,7 +9,7 @@ python3 tardis_sample/step2/01_collector/01_collect.py
 
 ## 版本交接與保護快照
 
-- 共用出口仍共用配額、冷卻和租約。每個 worker 只可領取自己配置內的輪詢、快照和接手任務。擴充訂閱之前先將交接兩側更新至支援此篩選的程式版本。不同映像共用排程時，舊映像不會自動取得新保護。
+- 共用出口仍共用配額、冷卻和租約。Binance 每個市場最新的完整 exchangeInfo 原文獨立保存在排程目錄的 exchangeInfo-市場.json.gz。排程庫只存限額與訂閱商品的規格，避免整份規格佔用共用交易。每個 worker 只可領取自己配置內的輪詢、快照和接手任務。擴充訂閱之前先將交接兩側更新至支援此篩選的程式版本。不同映像共用排程時，舊映像不會自動取得新保護。
 - 同一市場及商品的原生深度分岔留下序號證據後，保護快照沿用排程器配額，對同一來源合併請求並設 60 秒冷卻。價量匯合與 quotes 是否可發由 02 判斷。
 - 可在 settings.json 的 redundancy 物件中指定 `quiet_quote_symbol`。省略沿用 `GRTUSDT`，可改為已訂閱的 Binance 現貨大寫商品，設為 null 即停用。靜默探測結果只作健康證據。
 - 備份靜態批次時連同 manifest 及完整 archive 目錄一起保存。catalog.sqlite 的 configurations 與 prefixes 在發布已驗證水位時記錄批次設定和正式序號。若部署了歷史視圖，另保留該版本的 history、切點與對應 live 歸檔。詳見 [跨階段契約](../review/ACCEPTANCE.md)。
@@ -33,7 +33,7 @@ python3 tardis_sample/step2/01_collector/01_collect.py
 1. `start` 保存設定快照並分開管理採集及合併專案。五家各有 A/B 和一個固定合併器，平時共 15 個容器。每日只換十個採集席位。[啟動器](deploy/launch.py) · [Compose](deploy/compose.yaml)
 2. 同一市場、頻道、端點和查詢參數的商品共用連線，按交易所限制切組。Binance 期貨一檔拆出 BTC，期貨深度另拆出 BTC 和 ETH。健康時持續使用，Binance 在連線存續 23 小時 40 至 50 分鐘間錯峰建立候選。候選失敗保留現役。A/B 共用退役許可及出口配額。[分組](runtime/redundancy.py) · [換線](runtime/network/ws_rotation.py) · [排程](runtime/network/rest_schedule.py)
 3. 每席先寫獨立 spool，預設每 60 秒發布封段與 SHA-256。合併器每輪完成後預設等 30 秒，有積壓會接續處理。只讀已封段且經過 180–300 秒緩衝的資料，預設 300 秒。各路預讀一筆，以已確認接收水位及席內交付順序交錯合併。每批最多 2,048 筆或 16 MiB，單筆過大時單獨提交。[封段](storage/segments/worker.py) · [合併](storage/segments/merge.py)
-4. `來源 run_id / 席位 / delivery_sequence` 定位輸入，`市場 / 商品 / 原生 channel / 事件 ID` 加內容摘要辨別副本，正式 `seq` 跨採集批次遞增。單席資料直接保存。相同可靠 ID 的每種內容各一份，保留最早的原文及接收時間。批量訊息按成員比對，缺可靠 ID 者逐筆保留，REST 用 `request_id`。[副本規則](runtime/replicas/replica_protocol.py)
+4. `來源 cohort_id / 席位 / delivery_sequence` 定位輸入，`市場 / 商品 / 原生 channel / 事件 ID` 加內容摘要辨別副本，正式 `seq` 跨採集批次遞增。單席資料直接保存。相同可靠 ID 的每種內容各一份，保留最早的原文及接收時間。批量訊息按成員比對，缺可靠 ID 者逐筆保留，REST 用 `request_id`。[副本規則](runtime/replicas/replica_protocol.py)
 5. Binance 現貨與 USDⓈ-M `trade` 只有 `data.E` 不同時合併。原文保留最早版本的 E，T、價量、方向、X 及其他欄位仍參與比對。其他頻道的發布時間沿用各自規則。真正的內容衝突記錄變動欄位和兩側序號。[提交與衝突](storage/delivery.py)
 6. 每家每個 UTC 接收日一個混合 gzip。核對遊標、筆數、連續序號、成員和原文摘要後才能刪 worker 原檔。全是副本也會重驗先前歸檔。最近摘要須等相關輸入全部處理過首次接收時間加十分鐘，且歸檔已驗證才分頁回收。更晚的舊成交仍保存，可確定延遲時記 `late_trade`。沒有歷史指紋時無法證實它是重送。[歸檔](storage/archive/channels.py) · [限時索引](storage/window.py)
 
@@ -53,7 +53,9 @@ merged/binance/
 <批次>/release.json               worker 專案、固定合併專案及設定指紋
 ```
 
-每輪由 [部署入口](deploy/controller.py) 先保存並驗證主機程式及 Docker 建置來源。交接期間可更新 checkout，原排程使用該輪固定版本續跑。新程式會在下一輪開始時生效，採集指紋變更時自動建置映像。保留 `output/.rotate-versions/` 及 `output/raw/.rotation.json`，詳見 [日常更新與交接版本](deploy/DOCKER_DEPLOYMENT.md#日常更新與交接版本)。
+正式歸檔 manifest 的 `run_id` 對應採集端的 `archive_id`。採集端的 `run_id` 代表程式與實際設定版本，每天重建 A/B 只換 `cohort_id`。每個 worker 重啟另記 `worker_generation`，每次連線另記 session。正式原文保留 `source_run_id`、`source_cohort_id`、席位與原始交付序號。舊資料以原 run 作為 cohort。資料夾名稱只是部署目錄，不能作為每家交易所的採集版本。
+
+每輪由 [部署入口](deploy/controller.py) 先保存並驗證主機程式及 Docker 建置來源。交接期間可更新 checkout，原排程使用該輪固定版本續跑。沒有交接中的批次時，採集指紋變更會在下次 cron 自動建置並開始新版交接，沿用現役設定。保留 `output/.rotate-versions/` 及 `output/raw/.rotation.json`，詳見 [日常更新與交接版本](deploy/DOCKER_DEPLOYMENT.md#日常更新與交接版本)。
 
 主機 cron 每分鐘執行 `rotate`，各家滿 24 小時後依次啟動新 A/B，至少重疊收訊十分鐘。新舊席位共用合併器，所有重疊段都參與排序。每家獨立核對接手證據，兩個新席位即使全是副本，能指出已驗證的正式序號亦可接手。舊席正常封尾、等待緩衝、排空並核對 spool 後移除舊容器及暫存庫。02 一直讀 `output/raw/merged/<交易所>`，簿和 ticker 在換批時延續。[部署及回收指令](deploy/DOCKER_DEPLOYMENT.md#定期輪換與磁碟回收)
 
@@ -82,7 +84,9 @@ merged/binance/
 | 單席降級 `degraded` | 只有 A 或 B 能提供該來源的有效證據。例如 A 訂閱未確認，B 的行情持續落盤，此時仍可由 B 歸檔。 |
 | 共同失效 `uncovered` | A、B 同時缺乏該來源所需的證據。例如兩席都斷線，或深度行情在兩席都超過落盤時限。這段期間有漏收風險，實際缺口查原生前序或獨立行情。 |
 
-`status` 的 `Down` 是當下處於 `uncovered` 的來源數。日誌每分鐘彙總，狀態轉換另記來源、時間與 A/B 交付序號。合併後查 `_state/merge.sqlite` 的 `coverage_changes.details` JSON，依 `current` 統計進入該狀態的次數，以 `end - start` 計算 `previous` 的持續時間。同一來源恢復後又降級會再計一次，多個商品共用一條斷線也可能同時各計一次。換批暖機時可能只留下離開初始狀態的紀錄。整台機器、磁碟或共同網絡故障仍可能造成不可恢復的缺口。
+`status` 的 `Down` 是所選批次當下處於 `uncovered` 的來源數。`DownAll` 合計重疊的兩批仍無覆蓋的來源，`Pending` 顯示待更新的程式指紋。用 `--json` 讀取完整身分、combined_coverage、各席 depth、落盤延遲 disk_lag_ms、各組最後連線錯誤及 snapshots。配額資料查詢逾時會標記 telemetry_error，心跳仍可發布。日誌每分鐘彙總，狀態轉換另記來源、時間與 A/B 交付序號。合併後查 `_state/merge.sqlite` 的 `coverage_changes.details` JSON，依 `current` 統計進入該狀態的次數，以 `end - start` 計算 `previous` 的持續時間。同一來源恢復後又降級會再計一次，多個商品共用一條斷線也可能同時各計一次。換批暖機時可能只留下離開初始狀態的紀錄。整台機器、磁碟或共同網絡故障仍可能造成不可恢復的缺口。
+
+[即時序號檢查](runtime/network/depth_watch.py) 每路只保留最近 4,096 條序號邊，發現異常才向對席核對已提交序號，等待約 1.5 秒。共同斷鏈會立即提高握手優先級。Binance 經共用 REST 租約請求快照，OKX 候選必須有已落盤快照及後續接合增量。depth_recovered 只代表恢復接收可接合的更新，歷史缺口另列，L2 一律由 02 重建。
 
 合併器另行檢查原生更新鏈。Binance 期貨與 OKX 可沿 A/B 提供的不同前序路徑接到終點，Binance 現貨深度可用重疊的更新範圍銜接。升級後首次檢查會重核工作索引仍有終點證據的既有缺口。索引已回收的歷史區間須用正式歸檔核對。
 

@@ -46,7 +46,7 @@ class Policy:
         self.db, self.incident = db, incident
         self.originals = {(s.root,s.run): (s.start, s.end) for s in lanes if s.archive and not s.interleaved}
         self.origin_paths = {}
-        self.slots = {(s.run,s.slot): (s.start,s.end) for s in lanes if s.slot}
+        self.slots = {(getattr(s,'item',{}).get('cohort_id',s.run),s.slot): (s.start,s.end) for s in lanes if s.slot}
         self.raw_overlaps = {s.run:s.info['receipt_overlap'] for s in lanes if s.info.get('receipt_overlap')}
         roots = {}
         for s in lanes:
@@ -73,7 +73,7 @@ class Policy:
             if lo <= native_seq <= hi:
                 counts['verified_archive_copies'] += 1
                 return True
-        run, slot, delivery = row.get('source_run_id'), row.get('source_slot'), row.get('delivery_sequence')
+        run, slot, delivery = row.get('source_cohort_id',row.get('source_run_id')), row.get('source_slot'), row.get('delivery_sequence')
         bounds = self.slots.get((run,slot))
         overlap = self.raw_overlaps.get(lane.run)
         if not lane.slot and (lane.run in self.shared_runs or overlap and any(lo<=row['seq']<=hi for lo,hi in overlap)):

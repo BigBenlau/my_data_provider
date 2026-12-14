@@ -4,14 +4,14 @@ import os
 from pathlib import Path
 import time
 
-from common.contracts import cohort, publish_prefix
+from common.contracts import cohort, cohort_id, publish_prefix
 from common.segments import validate_worker_mark
 from ...runtime.state import exclusive, publish, read
 from ..archive.channels import directory, catalog
 from ..delivery import MergeStore
 
 
-def attach(batch, archive, config, *, image_code=None):
+def attach(batch, archive, config, *, image_code=None, previous=None):
     # 啟動 worker 前先登記其批次；同一鎖使合併器永遠在固定的來源集合上推進。
     from ...runtime.state import initialize_run
     source = archive/'inputs'/batch.parent.name
@@ -19,7 +19,7 @@ def attach(batch, archive, config, *, image_code=None):
     with exclusive(archive/'_state/merge.lock',wait=True):
         if batch.exists() and batch.resolve()!=source.resolve():
             raise ValueError(f'{batch}: use rotate --from to adopt an existing collector')
-        initialize_run(source,config,image_code=image_code)
+        initialize_run(source,config,image_code=image_code,previous=previous or {})
         incoming = read(source/'manifest.json')
         manifest = read(archive/'manifest.json')
         if not manifest:
@@ -27,7 +27,8 @@ def attach(batch, archive, config, *, image_code=None):
             manifest = read(archive/'manifest.json')
         if not manifest.get('continuous') or manifest['config']['family']!=config['family']:
             raise ValueError(f'incompatible continuous archive: {archive}')
-        if incoming.get('archive_id',manifest['run_id'])!=manifest['run_id']:
+        if (incoming.get('archive_id',manifest['run_id'])!=manifest['run_id']
+                or previous and previous.get('archive_id',manifest['run_id'])!=manifest['run_id']):
             raise ValueError(f'{source}: wrong archive identity')
         if manifest['identity']!=incoming['identity']:
             publish(archive/'manifest.json',dict(manifest,config=config,identity=incoming['identity']))
@@ -35,9 +36,11 @@ def attach(batch, archive, config, *, image_code=None):
         publish(source/'manifest.json',dict(incoming,archive_id=manifest['run_id']))
         registry = archive/'_state/cohorts.json'
         active = read(registry)
-        if source.name in active.values() and active.get(incoming['run_id'])!=source.name:
+        if source.name in active.values() and active.get(cohort_id(incoming))!=source.name:
             raise ValueError(f'{source}: duplicated cohort directory')
-        active[incoming['run_id']] = source.name
+        if active.get(cohort_id(incoming),source.name)!=source.name:
+            raise ValueError('duplicate cohort identity')
+        active[cohort_id(incoming)] = source.name
         publish(registry,active)
         if not batch.exists():
             batch.symlink_to(os.path.relpath(source,batch.parent),target_is_directory=True)
@@ -45,13 +48,13 @@ def attach(batch, archive, config, *, image_code=None):
 
 
 def worker_marks(store, root, manifest, observed):
-    # 日期目錄只是路徑；所有封段及進度均以真正的採集 run_id 驗證。
+    # 日期目錄只是路徑；所有封段及進度均以不可重用的 cohort_id 驗證。
     from .merge import marker, SLOTS
     marks = {}
     for rid,name in read(root/'_state/cohorts.json').items():
         folder = root/'inputs'/name
         source = read(folder/'manifest.json')
-        if (source.get('run_id')!=rid or source.get('archive_id')!=manifest['run_id']
+        if (cohort_id(source)!=rid or source.get('archive_id')!=manifest['run_id']
                 or source['config']['family']!=manifest['config']['family']):
             raise ValueError(f'{folder}: registered capture identity mismatch')
         for slot in SLOTS:
@@ -59,7 +62,7 @@ def worker_marks(store, root, manifest, observed):
             store.folders[key] = folder/'workers'/slot
             mark = marker(store.folders[key],slot)
             if mark:
-                if mark.get('run_id')!=rid:
+                if cohort_id(mark)!=rid or mark.get('run_id')!=source['run_id']:
                     raise ValueError(f'{key}: sealed data belongs to another run')
                 validate_worker_mark(source,slot,mark,int(observed*1e6))
                 mark['retiring'] = mark['stopped'] and (folder/'retiring.json').exists()
@@ -161,11 +164,11 @@ def delivered(archive, manifest, end):
     # 收據以新席位提交過的事件和驗證過的整段為準，全數副本也可證明交付。
     from ..archive.reclaim import connect
     with connect(archive/'_state/merge.sqlite') as db:
-        lanes = [f"{manifest['run_id']}/{s}" for s in ('A','B')]
+        lanes = [f"{cohort_id(manifest)}/{s}" for s in ('A','B')]
         rows = db.execute('SELECT DISTINCT s.worker FROM source_counts s JOIN verified_inputs v USING(worker) '
                           'WHERE s.worker IN (?,?) AND s.first_input<=v.last AND s.first_seq<=?',(*lanes,end))
         done = {key for key, in rows}
-    return [f'{slot}: awaiting verified delivery' for slot in ('A','B') if f"{manifest['run_id']}/{slot}" not in done]
+    return [f'{slot}: awaiting verified delivery' for slot in ('A','B') if f"{cohort_id(manifest)}/{slot}" not in done]
 
 
 def drained(source, archive, rid):
@@ -176,7 +179,7 @@ def drained(source, archive, rid):
         for slot in ('A','B'):
             folder = source/'workers'/slot
             mark = read(folder/'sealed.json')
-            if mark.get('worker')!=slot or mark.get('run_id')!=rid or mark.get('stopped') is not True:
+            if mark.get('worker')!=slot or cohort_id(mark)!=rid or mark.get('stopped') is not True:
                 raise ValueError(f'{rid}/{slot}: invalid final watermark')
             last = mark['last']
             key = f'{rid}/{slot}'
@@ -200,7 +203,7 @@ def retire(source):
     archive = archive_root(source)
     with exclusive(archive/'_state/merge.lock',wait=True), exclusive(source/'.collector.lock'):
         manifest = read(source/'manifest.json')
-        rid = manifest['run_id']
+        rid = cohort_id(manifest)
         registry = archive/'_state/cohorts.json'
         active = read(registry)
         if manifest['archive_id']!=read(archive/'manifest.json')['run_id']:
@@ -216,9 +219,9 @@ def retire(source):
             files = checkpoint_files(source,['_spool/A/spool.sqlite','_spool/B/spool.sqlite'])
             publish(source/'manifest.json',dict(manifest,status='stopped',ended_us=end-1,capture_end_us_exclusive=end,
                     capture_end_basis=basis,finalized_us=now))
-            proof = dict(run_id=rid,status='verified',files=files)
+            proof = dict(run_id=manifest['run_id'],cohort_id=rid,status='verified',files=files)
             publish(receipt,proof)
-        if proof['run_id']!=rid or manifest.get('archive_id') is None:
+        if cohort_id(proof)!=rid or proof['run_id']!=manifest['run_id'] or active.get(rid,source.name)!=source.name:
             raise ValueError('wrong retirement receipt')
         active.pop(rid,None)
         publish(registry,active)

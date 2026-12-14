@@ -147,7 +147,7 @@ def verified_rest(root, archive, seq):
     manifest = read(root/'manifest.json')
     cfg = manifest['config']
     expected = {name for name,f in source_inventory(cfg).items() if f['channel'] in ('depthSnapshot','openInterest')}
-    lanes = [manifest['run_id']+'/'+s for s in ('A','B')]
+    lanes = [manifest.get('cohort_id',manifest['run_id'])+'/'+s for s in ('A','B')]
     with connect(schedule_path(root)) as db:
         ok = dict(db.execute('SELECT id,request_id FROM startup WHERE archive=? AND success IS NOT NULL',
                              (manifest['archive_id'],)))

@@ -62,7 +62,7 @@ def upstream_summary(report, root):
     # 以警告類型和原始序號計量，成功走冷盤與真正缺序分開統計。
     if not report:
         return dict(status='legacy_unverified',root=str(root))
-    keys = ('run','run_id','manifest_status','started_us','ended_us','capture_end_us_exclusive','finalized_us',
+    keys = ('run','run_id','archive_id','cohort_id','manifest_status','started_us','ended_us','capture_end_us_exclusive','finalized_us',
             'capture_end_basis','archive_identity','sealed_through_seq','replay_through_seq','requested_receive_through_us',
             'configuration_history','verified_receive_through_us','source_intervals','as_of_mode','history',
             'expected_raw_records','observed_raw_records','raw_segments_without_archive_receipt','live_coverage')

@@ -7,6 +7,7 @@ import time
 
 from common.channel_archive import archive_db, read_catalog
 from common.protocol import FAMILIES
+from common.contracts import cohort_id
 from ..ops import batch_docker as engine
 from ..ops.capture_health import archive_issues, rest_issues
 from ..ops.ws_health import snapshot
@@ -33,9 +34,13 @@ def begin(old, parent, forced, hours):
                 or (old/ex/'_state/cold.json').exists()):
             raise ValueError(f'{old/ex}: expected a running, single-directory fixed A/B run')
     due = min(m['started_us'] for m in manifests.values())/1e6 + hours*3600
-    if not forced and time.time()<due:
-        return dict(status='collecting',active=os.path.relpath(old),next_rotation=due)
     release = read(old/'release.json')
+    code = code_version()
+    changed = bool(release.get('code') and release['code']!=code and all(m.get('archive_id') for m in manifests.values()))
+    if not forced and not changed and time.time()<due:
+        return dict(status='collecting',active=os.path.relpath(old),next_rotation=due)
+    if not forced and release and fingerprint(read(old/'settings.json'))!=release.get('settings'):
+        raise ValueError('active settings were modified; restore the release settings')
     settings = load_settings(old/'settings.json' if release and not forced else None)
     expected = {}
     for ex,m in manifests.items():
@@ -45,17 +50,16 @@ def begin(old, parent, forced, hours):
             raise ValueError(f'{ex}: replacement omits {sorted(missing)}')
         expected[ex] = identity(cfg)
     roles = engine.register(old,manifests)
-    code = code_version()
     images = {r['merge']['image'] for r in roles.values()}
     reuse = len(images)==1 and all(m['identity']['code_hash']==code for m in manifests.values())
-    families = {ex:dict(old_id=m['run_id'],expected=expected[ex],roles=roles[ex],phase='overlap') for ex,m in manifests.items()}
+    families = {ex:dict(old_id=m['run_id'],old_cohort=cohort_id(m),same_run=m.get('identity')==expected[ex],expected=expected[ex],roles=roles[ex],phase='overlap') for ex,m in manifests.items()}
     job = dict(old=str(old),new=str(parent/new_run_id()),code=code,settings=settings,
                image=images.pop() if reuse else None,families=families)
     if all(m.get('archive_id') for m in manifests.values()):
         job['stagger'] = True
         for ex,record in families.items():
             record.update(phase='queued',overlap_seconds=600,
-                          due=0 if forced else manifests[ex]['started_us']/1e6+hours*3600)
+                          due=0 if forced or changed else manifests[ex]['started_us']/1e6+hours*3600)
     if any(record['expected']['code_hash'] != code for record in families.values()):
         raise ValueError('capture source changed while planning rotation; retry after checkout completes')
     job['controller'] = save(parent, code)
@@ -112,10 +116,97 @@ def launch_next(job, path):
     layout(root,[ex],job['settings'],previous=Path(job['old']))
     release = read_deployment(root/'release.json')
     publish_deployment(root/'release.json',dict(release,image=image,previous=job['old']))
-    if compose_up(root,project,[ex],image,replace=record['roles']['merge']['image']!=image):
-        raise RuntimeError(f'{ex}: failed to launch replacement')
-    record.update(phase='overlap')
+    if record.get('rollback_count'):
+        role = engine.running_roles(root,ex,engine.containers(),project).get('merge',{})
+        if not role.get('running') or role.get('image')!=record['roles']['merge']['image']:
+            rollback(job,ex,record,path)
+            return
+        if role.get('health')!='healthy' or not writer_report(root/ex,role,record.get('restored_at',0)):
+            record['waiting'] = ['awaiting previous writer recovery']
+            publish_deployment(path,job)
+            return
+    replacing = record['roles']['merge']['image']!=image
+    try:
+        if compose_up(root,project,[ex],image,replace=replacing):
+            raise RuntimeError(f'{ex}: failed to launch replacement')
+    except ERRORS:
+        if replacing:
+            rollback(job,ex,record,path)
+        raise
+    record.update(phase='overlap',launched_at=time.time(),waiting=[])
     publish_deployment(path,job)
+
+
+def rollback(job, ex, record, path):
+    # 固定同一個 Compose 寫入者服務，不啟動額外的 merger，也不改動已登記的待驗輸入。
+    from .launch import restore_writer
+    record.update(phase='queued',restoring=True)
+    publish_deployment(path,job)
+    restore_writer(Path(job['new']),ex,record['roles']['merge'])
+    record.pop('restoring')
+    record['restored_at'] = time.time()
+    record['rollback_count'] = record.get('rollback_count',0)+1
+    job['retry_at'] = time.time()+min(1800,120*2**min(record['rollback_count']-1,4))
+    record['waiting'] = ['verifying previous writer before retry after cooldown']
+    publish_deployment(path,job)
+
+
+def empty_frontiers(job):
+    # 啟動中斷也要讓舊批繼續歸檔。只在取得候選席位獨占鎖並確認從未交付時推進空水位。
+    from ..runtime.state import exclusive
+    if not job.get('stagger'):
+        return
+    for ex,record in job['families'].items():
+        root = Path(job['new'])/ex
+        if record['phase'] not in ('queued','overlap') or not root.is_symlink():
+            continue
+        meta = read(root/'manifest.json')
+        if meta.get('identity')!=record['expected'] or cohort_id(meta)==record.get('old_cohort'):
+            raise ValueError(f'{ex}: unexpected candidate for empty frontier')
+        for slot in 'AB':
+            folder = root/'workers'/slot
+            if (folder/'sealed.json').exists() and read(folder/'sealed.json').get('last')!=0:
+                continue
+            folder.mkdir(parents=True,exist_ok=True)
+            try:
+                with exclusive(folder/'capture.lock'):
+                    if any(p.name not in ('capture.lock','sealed.json') for p in folder.iterdir()):
+                        continue
+                    mark = read(folder/'sealed.json')
+                    if mark and (mark.get('last')!=0 or mark.get('stopped') or cohort_id(mark)!=cohort_id(meta)):
+                        continue
+                    spool = root/'_spool'/slot/'spool.sqlite'
+                    if spool.exists():
+                        with connect(spool.resolve()) as db:
+                            if db.execute('SELECT seq,ack FROM state WHERE id=1').fetchone()!=(0,0):
+                                continue
+                    publish(folder/'sealed.json',dict(worker=slot,run_id=meta['run_id'],cohort_id=cohort_id(meta),
+                            last=0,boundary=time.time(),stopped=False,unstarted=True))
+            except BlockingIOError:
+                continue
+
+
+def writer_report(source,role,start):
+    # 共用歸檔仍有舊合併器的健康紀錄。只有本次程序啟動後成功的輪次可放行。
+    data = read(archive_root(source)/'_state/archive-health.json')
+    return (data.get('ok') is True and not data.get('waiting_for') and
+            data.get('updated',0)>=max(start,role.get('started_at',0)))
+
+
+def monitor_writer(job, ex, record, path):
+    # 給起動及首輪驗證足夠時間。持續失敗只回退該家寫入者，舊 worker 繼續採集。
+    if (not job.get('stagger') or record.get('phase')!='overlap'
+            or record['roles']['merge']['image']==job['image'] or not record.get('launched_at')):
+        return
+    role = engine.running_roles(Path(job['new']),ex,engine.containers(),job['project']).get('merge',{})
+    if (role.get('running') and role.get('health')=='healthy' and role.get('image')==job['image']
+            and writer_report(Path(job['new'])/ex,role,record['launched_at'])):
+        record.pop('failed_since',None)
+        return
+    since = record.setdefault('failed_since',time.time())
+    if time.time()-since>=180:
+        record.pop('failed_since')
+        rollback(job,ex,record,path)
 
 
 def overlap_issues(root, record, manifest, now, roles):
@@ -130,7 +221,7 @@ def overlap_issues(root, record, manifest, now, roles):
         # 新席重啟後，舊程序已驗證的序號不能證明這次交付。舊版心跳沒有此欄位。
         if 'first_market_delivery' in state:
             first_seq = state['first_market_delivery']
-            if not first_seq or first_seq>verified.get(manifest['run_id']+'/'+slot,0):
+            if not first_seq or first_seq>verified.get(cohort_id(manifest)+'/'+slot,0):
                 issues.append(f'{slot}: awaiting verified delivery from this worker process')
         first = state.get('first_market_us',state.get('started',0)*1e6)
         if not first or not state.get('started') or now-max(first/1e6,state['started']) < record['overlap_seconds']:
@@ -159,18 +250,35 @@ def readiness(root, family, job, record):
     config_hash = fingerprint({k:v for k,v in cfg.items() if k!='config_hash'})
     if (m.get('identity')!=record['expected'] or m['identity']['config_hash']!=config_hash
             or cfg['family']!=family or m.get('status')!='running' or not m.get('run_id')
-            or m['run_id']==record['old_id'] or m.get('archive_layout_version')!=2):
+            or cohort_id(m)==record.get('old_cohort',record['old_id']) or m.get('archive_layout_version')!=2
+            or (m['run_id']==record['old_id'])!=record.get('same_run',False)):
         raise ValueError(f'{root}: replacement manifest identity mismatch')
     archive = archive_root(root) if m.get('archive_id') else root
-    issues = worker_issues(root,cfg,m)
+    old = Path(job['old'])/family if job.get('stagger') else None
+    if (old and record.get('launched_at') and record['roles']['merge']['image']!=job['image']
+            and not writer_report(root,roles['merge'],record['launched_at'])):
+        return ['waiting for successful archive report from replacement writer']
+    if old:
+        from .quiet_handover import observe
+        observe(root,old,cfg,m)
+    issues = worker_issues(root,cfg,m,old=old)
     now = time.time()
+    if old and not issues and family=='binance':
+        publish(old/'_state/handover.json',dict(cohort=record.get('old_cohort'),until=now+90))
     issues.extend(archive_issues(archive,now))
     if record.get('overlap_seconds'):
         issues.extend(overlap_issues(root,record,m,now,roles))
+    issues.extend(archive_readiness(root,archive,cfg,m,now))
+    return issues
+
+
+def archive_readiness(root,archive,cfg,m,now):
+    # 重用共用排程，正式收據必須覆蓋本批兩席與有效歸檔末端。
+    issues = []
     expected_rest = {name for name,feed in source_inventory(cfg).items()
                      if (policy:=adapter(feed['exchange']).rest_policy) and feed['channel'] in policy.channels}
     if expected_rest:
-        issues.extend(rest_issues(root,cfg,now))
+        issues.extend(rest_issues(root,cfg,now,handover=True))
         with connect(schedule_path(root)) as db:
             since = m['started_us']/1e6 if m.get('archive_id') else 0
             successful = {n for n, in db.execute('SELECT id FROM progress JOIN jobs USING(id) WHERE last_success>0 '
@@ -194,7 +302,7 @@ def advance(job, ex, record):
     # 每家獨立交接及結案；在操作舊容器前核對不可變批次、掛載及續跑階段。
     root = Path(job['old'])/ex
     manifest = read(root/'manifest.json')
-    if manifest.get('run_id')!=record['old_id']:
+    if manifest.get('run_id')!=record['old_id'] or cohort_id(manifest)!=record.get('old_cohort',record['old_id']):
         raise ValueError(f'{root}: old manifest changed')
     roles = record['roles']
     project = roles['A']['project']
@@ -212,10 +320,11 @@ def advance(job, ex, record):
         engine.stop([roles['A'],roles['B']])
         for slot in ('A','B'):
             mark = read(root/'workers'/slot/'sealed.json')
-            if mark.get('stopped') is not True or mark.get('run_id')!=record['old_id'] or mark.get('worker')!=slot:
+            if (mark.get('stopped') is not True or mark.get('run_id')!=record['old_id'] or mark.get('worker')!=slot
+                    or cohort_id(mark)!=cohort_id(manifest)):
                 raise ValueError(f'{ex}/{slot}: graceful stop has not sealed the old run')
         if manifest.get('archive_id'):
-            publish(root/'retiring.json',dict(run_id=manifest['run_id']))
+            publish(root/'retiring.json',dict(run_id=manifest['run_id'],cohort_id=cohort_id(manifest)))
         record.update(phase='buffer',after=time.time()+300)
         return []
     if time.time()<record['after']:
@@ -307,6 +416,23 @@ def select_job(parent, previous, hours):
     return begin(Path(previous or active).resolve(),parent,bool(previous),hours)
 
 
+def launch_registered(job,journal):
+    # 失敗後保留同一組交接資料及冷卻期限，讓後續 cron 核實舊寫入者後再試。
+    try:
+        empty_frontiers(job)
+        if time.time()>=job.get('retry_at',0):
+            restoring = next(((ex,r) for ex,r in job['families'].items() if r.get('restoring')),None)
+            if restoring:
+                rollback(job,*restoring,journal)
+            else:
+                launch(job,journal)
+    except ERRORS as exc:
+        job.update(retry_at=max(job.get('retry_at',0),time.time()+60),last_error=str(exc))
+        publish_deployment(journal,job)
+        empty_frontiers(job)
+        raise
+
+
 def tick(parent, previous, hours):
     # 鎖內只推進已登記的一輪。寫入日誌與 active 指標的順序允許任一步中斷後重跑。
     journal,pointer = parent/'.rotation.json',parent/'.active-run.json'
@@ -323,12 +449,14 @@ def tick(parent, previous, hours):
         raise ValueError('--from differs from the active batch; use rotate without --from to continue')
     if active and active not in (job['old'],job['new']):
         raise ValueError('active batch changed during handover')
-    launch(job,journal)
+    launch_registered(job,journal)
     errors = {}
     for ex,record in job['families'].items():
         if record['phase'] not in ('complete','queued'):
             try:
-                record['waiting'] = advance(job,ex,record)
+                monitor_writer(job,ex,record,journal)
+                if record['phase']!='queued':
+                    record['waiting'] = advance(job,ex,record)
             except ERRORS as exc:
                 errors[ex] = str(exc)
                 record['waiting'] = [str(exc)]
@@ -336,6 +464,8 @@ def tick(parent, previous, hours):
     result = dict(status='handover',old=os.path.relpath(job['old']),new=os.path.relpath(job['new']),
                   exchanges={ex:{k:v for k,v in r.items() if k in ('phase','after','waiting','removed_bytes')}
                              for ex,r in job['families'].items()},errors=errors)
+    if time.time()<job.get('retry_at',0):
+        result.update(retry_at=job['retry_at'],last_error=job.get('last_error'))
     if all(r['phase']=='complete' for r in job['families'].values()):
         engine.remove_network(next(iter(job['families'].values()))['roles']['A']['project'])
         publish_deployment(pointer,dict(path=job['new']))

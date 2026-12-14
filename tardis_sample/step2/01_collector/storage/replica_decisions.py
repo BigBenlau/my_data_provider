@@ -14,7 +14,7 @@ class ReplicaDecisions:
                 self.db.execute('INSERT OR IGNORE INTO coverage_changes VALUES(?,?,?,?)',
                                 (worker,key(record),record['local_timestamp'],stable_json(record['details'])))
                 return
-            if record.get('event') in ('disconnected','connect_attempt','ws_rate_limited'):
+            if record.get('event') in ('disconnected','connect_attempt','ws_rate_limited','depth_recovery','depth_recovered'):
                 self.db.execute('INSERT INTO transport_log(worker,feed,event,details,received) VALUES(?,?,?,?,?)',
                                 (worker,key(record),record['event'],stable_json(record.get('details',{})),record['local_timestamp']))
             self.notice(record.get('event', 'worker_event'), worker=worker,
@@ -101,15 +101,23 @@ class ReplicaDecisions:
             if category != 'native_content_conflict':
                 break
         created = time.time()
-        if category in ('publication_timestamp_variant', 'rolling_statistics_variant'):
+        record = event['record']
+        fields = None
+        if category=='native_content_conflict' and record['exchange']=='coinbase' and record['channel']=='ticker':
+            from .window import changed_fields
+            fields = changed_fields(self,previous,record)
+        # 只調整日誌。額外統計欄位的原文及 02 的去重類別不變。
+        rolling = fields and set(fields)<={'volume_24h','volume_30d','open_24h','high_24h','low_24h'}
+        if rolling or category in ('publication_timestamp_variant', 'rolling_statistics_variant'):
             # 與逐筆衝突及原文在同一次交易計數，輸入重送不會重複計入摘要。
             record = event['record']
             self.db.execute('INSERT INTO variant_notice_counts VALUES(?,?,?,?,1) '
                             'ON CONFLICT(minute,market,channel,category) DO UPDATE SET total=total+1',
-                            (int(created // 60), record['exchange'], record['channel'], category))
+                            (int(created // 60), record['exchange'], record['channel'], 'rolling_statistics_notice' if rolling else category))
         else:
             from .window import changed_fields
-            fields = changed_fields(self,previous,event['record'])
+            if fields is None:
+                fields = changed_fields(self,previous,event['record'])
             if self.continuous:
                 self.db.execute('INSERT INTO conflict_fields VALUES(?,?)',(self.sequence+1,stable_json(fields)))
             self.notice('content_conflict',worker=worker,feed=feed,previous_seq=previous,seq=self.sequence+1,

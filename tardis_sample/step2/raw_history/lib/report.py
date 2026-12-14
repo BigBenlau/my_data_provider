@@ -21,7 +21,7 @@ def worker_data(root):
         if not folder.is_dir():
             continue
         mark = read(folder/'sealed.json')
-        row = {k: mark.get(k) for k in ('stopped', 'run_id', 'last', 'boundary', 'capture_end_us_exclusive')}
+        row = {k: mark.get(k) for k in ('stopped', 'run_id', 'cohort_id', 'last', 'boundary', 'capture_end_us_exclusive')}
         ready = sorted(folder.glob('*.ready'))
         row.update(ready=len(ready), partial=sum(1 for _ in folder.glob('*.part')), raw_files=0, raw_bytes=0)
         for path in folder.glob('*.jsonl'):

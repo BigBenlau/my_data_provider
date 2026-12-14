@@ -102,7 +102,7 @@ def describe(root, info):
     if not m:
         raise ValueError('missing manifest.json')
     cfg = m.get('config', {})
-    info.update(run_id=m.get('run_id'), status=m['status'], schema=m.get('schema_version', m.get('raw_schema_version')),
+    info.update(run_id=m.get('run_id'),cohort_id=m.get('cohort_id',m.get('run_id')), status=m['status'], schema=m.get('schema_version', m.get('raw_schema_version')),
                 started_us=m.get('started_us'), ended_us=m.get('ended_us'), declared_records=m.get('raw_records'),
                 markets=cfg.get('markets'), symbols=cfg.get('symbols'), dedup_rule=m.get('dedup_rule_version'))
     info['exchange'] = family_of(m)

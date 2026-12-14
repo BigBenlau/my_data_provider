@@ -33,11 +33,15 @@ class Worker:
         from ..storage.segments.cohorts import schedule_path
         from .state import read
         manifest = read(self.root/'manifest.json')
-        self.owner = f"{manifest.get('run_id','')}/{worker_id}"
+        self.run_id = manifest.get('run_id','')
+        self.cohort_id = manifest.get('cohort_id',self.run_id)
+        self.owner = f"{self.cohort_id}/{worker_id}"
         self.schedule = Schedule(schedule_path(self.root), config, manifest.get('archive_id'))
         self.groups = feed_groups(config); self.draining = False
         self.route_cooldowns = {}
         self.loop_lag_ms = self.max_loop_lag_ms = 0
+        from .network.depth_watch import DepthWatch
+        self.depth = DepthWatch(self)
         self.uncovered = set()
         self.probe_group = None
         self.first_market_us = self.first_market_delivery = None
@@ -78,8 +82,9 @@ class Worker:
             for feed in group['feeds']:
                 group.get('stats', self.stats)[key(feed)].update(connected=False, subscribed=False, session=session, last_data_us=None, first_data_us=None,
                                              session_started_us=time.time_ns() // 1000, received=0, last_delivery=0,
-                                             first_delivery=0, disk_confirmed_us=0, last_control_us=0, durable=0, durable_us=0, last_activity_us=0, probe=[], probe_u=None, probe_snapshot=0, chain_ok=True)
+                                             first_delivery=0, disk_confirmed_us=0, listed_at=0, depth_snapshot=0, depth_join=0, last_depth_u=None, probe_join=0, last_control_us=0, durable=0, durable_us=0, last_activity_us=0, probe=[], probe_u=None, probe_snapshot=0, chain_ok=True)
             error = None
+            group['wire'] = dict(born=time.time(),peer=None)
             try:
                 async with self.ws_http.ws_connect(endpoint, params=adapter(group['feeds'][0]['exchange']).query(group['feeds'][0]),
                         autoping=False, heartbeat=None, proxy=self.proxy, max_msg_size=8 * 1024**2) as ws:
@@ -87,13 +92,32 @@ class Worker:
             except (aiohttp.ClientError, OSError, TimeoutError, ValueError, ConnectionError) as exc:
                 line.metrics['disconnects'] += 1
                 error = exc
-                self.event(group['feeds'][0], 'disconnected', group=group['id'], session=session, endpoint=endpoint, reason=reason(exc))
+                self.disconnect(group,session,endpoint,exc)
             finally:
                 for feed in group['feeds']: group.get('stats', self.stats)[key(feed)]['connected'] = False
             valid = any(group.get('stats', self.stats)[key(f)]['last_data_us'] for f in group['feeds'])
-            if not valid: await self.route_failed(group, endpoint, error, failures)
-            failures = 0 if valid else failures + 1
+            if not valid:
+                await self.route_failed(group,endpoint,error,failures)
+            short = time.time()-group['wire']['born']<90
+            failures = failures+1 if not valid or short else 0
+            if valid and short and failures>=2 and len(group['urls'])>1:
+                self.route_cooldowns[group['id'],endpoint] = time.monotonic()+min(120,10*failures)
             await asyncio.sleep(random.uniform(.5, min(30, 2 ** min(failures + 1, 5))))
+
+    def disconnect(self, group, session, endpoint, error):
+        # 保留讀取時的第一個錯誤，避免關閉傳輸層時的例外遮蓋原始原因。
+        line = self.lines[group['id']]
+        states = group.get('stats',self.stats)
+        now = time.time()
+        wire = group['wire']
+        wire.update(at=now,lifetime_s=round(now-wire['born'],3),loop_lag_ms=self.loop_lag_ms,
+                    last_data_us=max((v.get('last_data_us') or 0 for v in states.values()),default=0),
+                    last_control_us=max((v.get('last_control_us') or 0 for v in states.values()),default=0),
+                    ping_us=line.metrics.get('last_ping_us'),pong_us=line.metrics.get('last_pong_us'),
+                    disk_lag_ms=max((v.get('disk_lag_ms',0) for v in states.values()),default=0))
+        line.last_error = dict(group=group['id'],session=session,endpoint=endpoint,reason=reason(error),wire=wire)
+        LOG.warning('event=ws_disconnected worker=%s details=%s',self.owner,line.last_error)
+        self.event(group['feeds'][0],'disconnected',**line.last_error)
 
     async def route_failed(self, group, endpoint, error, failures):
         # 網路暫時失敗只冷卻本 worker，不能讓另一條健康連線的路由被全域封鎖。
@@ -109,6 +133,10 @@ class Worker:
 
     async def receive(self, ws, group, endpoint, session):
         # 傳送一次多商品訂閱，之後只保留一個讀取者及一個期限計時器。
+        response = getattr(ws,'_response',None)
+        transport = getattr(getattr(response,'connection',None),'transport',None)
+        if transport:
+            group.setdefault('wire',{})['peer'] = transport.get_extra_info('peername')
         await ws.send_json(subscription(group))
         self.lines[group['id']].connected(group)
         return await Pulse(self,group,session).run(ws,endpoint)
@@ -152,6 +180,15 @@ class Worker:
         if probe and isinstance(obj,dict) and 'id' in obj and probe.reply(obj):
             self.control(group)
             return 0
+        if group.get('list_ticket') and isinstance(obj,dict) and obj.get('method')=='LIST_SUBSCRIPTIONS':
+            from .network.sparse_trade import listed
+            listed(group,obj)
+            return 0
+        return self.route_native(raw,group,endpoint,session,received,initial,obj,binary)
+
+    def route_native(self,raw,group,endpoint,session,received,initial,obj,binary):
+        # 控制回應不計行情；已解碼行情在同一事件迴圈完成路由和交付。
+        probe = group.get('quote_probe')
         kind, matching = classify_group(group, obj)
         if kind == 'error': raise ValueError(str(obj))
         if kind == 'ack':
@@ -186,8 +223,10 @@ class Worker:
             state['first_data_us'] = received
             self.event(feed, 'first_message', session=session, endpoint=endpoint)
         state.update(subscribed=True,last_data_us=received,received=state['received']+1)
-        if feed['channel'].startswith('depth@') and isinstance(obj['data'].get('u'), int):
-            group.get('stats', self.stats)[key(feed)]['last_depth_u'] = obj['data']['u']
+        if state['received']==1 and group.get('pulse'):
+            group['pulse'].recovery(received)
+        if feed['channel'] in ('depth@0ms','depth@100ms','books'):
+            self.depth.observe(group,feed,obj,state,received,delivery)
         return 1
 
     def application_control(self, group, obj):
@@ -211,6 +250,8 @@ class Worker:
                 await asyncio.sleep(.2); continue
             try: await self.request(job)
             except (aiohttp.ClientError, TimeoutError, ValueError, OSError) as exc:
+                if job['channel']=='depthSnapshot':
+                    await self.schedule.call('snapshot_result',job,0,error=str(exc))
                 await self.schedule.call('finish', self.owner, job, False)
                 self.event(dict(exchange=job['market'], symbol=job['symbol'], channel=job['channel']),
                            'rest_error', reason=reason(exc))
@@ -236,19 +277,25 @@ class Worker:
         depth_state = self.stats.get('/'.join((market, job['symbol'], depth_channel)), {}) if depth_channel else {}
         last_depth_u = depth_state.get('last_depth_u')
         started = time.time_ns() // 1000
+        if channel==policy.snapshot:
+            await self.schedule.call('snapshot_attempt',job,started)
         async with self.rest_http.get(endpoint, params=params, proxy=self.proxy,
                 timeout=aiohttp.ClientTimeout(total=self.config['rest_timeout'])) as response:
             raw = await response.text(); received = time.time_ns() // 1000
             if response.status != 200:
                 pause = retry_after(response.headers.get('Retry-After')) if response.status in policy.throttle_statuses else 5
+                if channel==policy.snapshot:
+                    await self.schedule.call('snapshot_result',job,started,error=f'HTTP {response.status}')
                 await self.schedule.call('finish', self.owner, job, False, pause)
                 self.event(dict(exchange=market, symbol=job['symbol'], channel=channel),
                            'rest_rate_limited' if response.status in policy.throttle_statuses else 'rest_error',
                            status=response.status, cooldown=pause)
                 return
-            data = json.loads(raw)
-            if channel == policy.metadata_channel: await self.schedule.call('metadata', market, data)
+            if channel == policy.metadata_channel:
+                data = await asyncio.to_thread(self.save_metadata,market,raw)
+                await self.schedule.call('metadata', market, data)
             else:
+                data = json.loads(raw)
                 record = dict(kind='rest', exchange=market, symbol=job['symbol'], channel=channel, raw=raw,
                               time_unit=policy.time_unit, generated=True, session='rest', request_id=job['request_id'],
                               generation=started, worker_generation=self.generation, endpoint=endpoint,
@@ -262,15 +309,40 @@ class Worker:
                     await asyncio.sleep(.01)
                 if channel == policy.snapshot:
                     policy.check_snapshot(data, last_depth_u)
+                    update = int(data['lastUpdateId'])
+                    await self.schedule.call('snapshot_result',job,started,update)
+                    if depth_channel in self.config['market_settings'][market]['channels']:
+                        self.depth.snapshot(market,job['symbol'],update,started,sequence)
                 self.stats[key(record)].update(connected=True, subscribed=True, last_data_us=received,
                                                received=self.stats[key(record)]['received'] + 1)
             await self.schedule.call('finish', self.owner, job, True, headers=dict(response.headers))
+
+    def save_metadata(self, market, raw):
+        # 只保留每市場最新一份完整規格，與十二路正式 REST 原文分開存放。
+        import gzip
+        import os
+        from tempfile import NamedTemporaryFile
+        from ..storage.segments.cohorts import schedule_path
+        data = json.loads(raw)
+        folder = schedule_path(self.root).parent
+        path = folder/f'exchangeInfo-{market}.json.gz'
+        with NamedTemporaryFile(dir=folder,delete=False) as output:
+            try:
+                with gzip.GzipFile(fileobj=output,mode='wb',compresslevel=1) as stream:
+                    stream.write(raw.encode())
+                output.flush()
+                os.fsync(output.fileno())
+                os.replace(output.name,path)
+            finally:
+                Path(output.name).unlink(missing_ok=True)
+        return data
 
     def status(self):
         # 每個來源保留自己的收訊時間；REST 的健康由獨立探針讀取共用排程取得。
         # 回報程序起點、各線 session、已寫與已確認序號，獨立探針據此比較兩次心跳的進度。
         if self.spool.error: raise self.spool.error
-        return dict(first_market_us=self.first_market_us,first_market_delivery=self.first_market_delivery,
+        return dict(run_id=self.run_id,cohort_id=self.cohort_id,worker_generation=self.generation,
+                    depth=self.depth.summary,first_market_us=self.first_market_us,first_market_delivery=self.first_market_delivery,
                     loop_lag_ms=self.loop_lag_ms,max_loop_lag_ms=self.max_loop_lag_ms,
                     queue_peak=self.spool.high_water,worker=self.worker_id, pid=os.getpid(), started=self.started, updated=time.time(), identity=self.identity,
                     draining=self.draining, feeds=self.stats, lines={g:v.status() for g,v in self.lines.items() }, enqueued=self.spool.seq, written=self.spool.written,
@@ -305,6 +377,8 @@ class Worker:
         sender = asyncio.create_task(self.sender()); watcher = asyncio.create_task(self.watchdog())
         control = asyncio.create_task(self.control_sender())
         captures = [asyncio.create_task(line.run()) for line in self.lines.values()]
+        if hasattr(self,'depth') and self.config['family'] in ('binance','okx'):
+            captures.append(asyncio.create_task(self.depth.run()))
         if self.rest_http is not None and self.schedule.has_rest_jobs:
             captures.extend(asyncio.create_task(self.rest_loop()) for _ in range(2))
         stop = asyncio.create_task(self.stop.wait())

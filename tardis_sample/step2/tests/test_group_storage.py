@@ -49,6 +49,22 @@ class StorageTests(unittest.TestCase):
         published = [r for row in rows for r in mapper.consume(row)]
         self.assertEqual(len(published),1)
 
+    def test_coinbase_summary_does_not_hide_price_conflict(self):
+        # 只有開高低及成交量欄位的差異降為分鐘彙總，最佳買價有異仍逐筆告警。
+        data = dict(type='ticker',product_id='BTC-USD',sequence=101,best_bid='10',
+                    time='2026-11-28T12:00:00.123456Z',high_24h='10')
+        item = dict(f.event(),exchange='coinbase',symbol='BTC-USD',channel='ticker',raw=json.dumps(data))
+        with patch.object(self.store,'notice') as notice:
+            f.send(self.store,'a',[item])
+            f.send(self.store,'b',[dict(item,raw=json.dumps(dict(data,high_24h='11')))])
+            f.send(self.store,'c',[dict(item,raw=json.dumps(dict(data,best_bid='9')))])
+        conflicts = [v for v in notice.call_args_list if v.args[0]=='content_conflict']
+        self.assertEqual(len(conflicts),1)
+        self.assertIn('best_bid',conflicts[0].kwargs['changed_fields'])
+        self.assertEqual(self.store.db.execute('SELECT category,total FROM variant_notice_counts').fetchall(),
+                         [('rolling_statistics_notice',1)])
+        self.assertEqual(self.store.sequence,3)
+
     def test_coinbase_ticker_variant_from_two_workers(self):
         # 兩份只差滾動成交量的原文必須留在 01，02 只發布相同序號的一檔一次。
         data = dict(type='ticker', product_id='BTC-USD', sequence=123, best_bid='5',

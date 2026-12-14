@@ -24,6 +24,9 @@ def observations(root, opts):
 
 def seat_issue(slot, state, mark, manifest, sample, prev):
     # 兩席都要有正確身分、封段及可核對的同一程序前後兩次觀測。
+    from common.contracts import cohort_id
+    if manifest.get('cohort_id') and (cohort_id(mark)!=cohort_id(manifest) or cohort_id(state)!=cohort_id(manifest)):
+        return f'{slot}: unexpected worker cohort'
     if (mark.get('run_id')!=manifest['run_id'] or mark.get('worker')!=slot or mark.get('stopped') is not False
             or mark.get('last',0)<=0 or state.get('worker')!=slot or state.get('identity')!=manifest['identity']):
         return f'{slot}: waiting for current worker and sealed data'
@@ -40,6 +43,11 @@ def evidence(config, feed, state, measured, now):
     # 訂閱、心跳、REST 及其他商品不能代替本商品已落盤的行情。
     name = key(feed)
     raw = state.get('feeds',{}).get(name,{})
+    if state.get('depth',{}).get(name,{}).get('status') in ('checking','unconfirmed'):
+        return 'depth_unconfirmed'
+    if feed['channel']=='books' and 'depth_snapshot' in raw:
+        if not 0<raw['depth_snapshot']<raw.get('depth_join',0)<=state['written']:
+            return 'awaiting_snapshot_join'
     if not raw.get('session') or raw['session']!=measured.get('session'):
         return 'unconfirmed'
     # 沿用 status 的時效與控制訊息檢查，舊版心跳以同會話探針補齊落盤收據。
@@ -88,7 +96,7 @@ def progressing(name, measured, previous, now):
         and 0<prev.get('durable',0)<=measured['durable'])
 
 
-def coverage_issues(config, states, samples, previous, now):
+def coverage_issues(config, states, samples, previous, now, confirmed=()):
     # 每路至少一席有效。正常雙邊靜默仍須各自有過本會話行情；稀疏清算依訂閱與心跳。
     issues, advancing = [],set()
     for feed in configured_feeds(config):
@@ -100,6 +108,11 @@ def coverage_issues(config, states, samples, previous, now):
             if reasons[slot]=='healthy' and progressing(name,point,previous[slot],now):
                 advancing.add(slot)
         good = [s for s in SLOTS if reasons[s] in ('healthy','control')]
+        if 'depth_unconfirmed' in reasons.values():
+            issues.append(f'{name}: waiting for depth recovery evidence')
+            continue
+        if name in confirmed and set(reasons.values())=={'awaiting_disk'}:
+            continue
         if not good and set(reasons.values())!={'quiet'}:
             issues.append(f"A/B/{name}: missing WS coverage (A={reasons['A']}, B={reasons['B']})")
         elif len(good)==1:
@@ -110,7 +123,7 @@ def coverage_issues(config, states, samples, previous, now):
     return issues
 
 
-def worker_issues(root, config, manifest, now=None):
+def worker_issues(root, config, manifest, now=None, old=None):
     # 先驗兩席，才比較同一批現役來源。先前快照只能證明進度，不能覆蓋現在的共同失聯。
     opts = config['redundancy']
     plan = read(root/'_state/ws-health.json')
@@ -126,4 +139,6 @@ def worker_issues(root, config, manifest, now=None):
         problem = seat_issue(slot,states[slot],marks[slot],manifest,samples[slot],prev)
         if problem:
             issues.append(problem)
-    return issues or coverage_issues(config,states,samples,previous,now)
+    from .quiet_handover import confirmed
+    quiet = confirmed(root,old,config,states,now) if old and not issues else set()
+    return issues or coverage_issues(config,states,samples,previous,now,quiet)

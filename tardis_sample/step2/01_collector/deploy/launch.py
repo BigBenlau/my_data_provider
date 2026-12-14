@@ -59,7 +59,8 @@ def layout(root, families, settings, *, previous=None, filtered=False, image_cod
     merged = Path(release.get('merged',base))
     for family in families:
         target = (merged/family).resolve()
-        attach(root/family,target,group_config(family,settings=settings),image_code=image_code)
+        attach(root/family,target,group_config(family,settings=settings),image_code=image_code,
+               previous=read(previous/family/'manifest.json') if previous else {})
         if previous and not read(previous/family/'manifest.json').get('archive_id'):
             from ..storage.segments.predecessor import register
             register(target,previous/family)
@@ -131,6 +132,20 @@ def compose_up(root, project, families, image=None, *, replace=False):
         if result.returncode:
             return result.returncode
     return 0
+
+
+def restore_writer(root, family, prior):
+    # 只重建原專案的合併器。掛載根目錄按實體路徑解析，保留 Binance 獨立歸檔。
+    release = read_deployment(root/'release.json')
+    owner = release.get('merger_projects',{}).get(family,release['merger_project'])
+    if owner!=prior['project'] or not prior['image']:
+        raise ValueError('unexpected previous merger identity')
+    physical = (root/family).resolve().parents[1]
+    env = dict(os.environ,DATA_ROOT=bind_source(root),MERGED_ROOT=bind_source(physical.parent),
+               RAW_ROOT=bind_source(physical.parent.parent),COLLECTOR_IMAGE=prior['image'],
+               COLLECTOR_USER=f'{os.getuid()}:{os.getgid()}')
+    env['QUOTA_'+family.upper()] = bind_source(schedule_path(physical).parent)
+    subprocess.run([*compose_command(owner),'up','-d','--no-build','--no-deps',family],env=env,check=True)
 
 
 def start_stack(settings, plans, output, *, filtered=False):

@@ -1,5 +1,13 @@
 # Tardis 原碼核對紀錄
 
+## 2026-12-15 深度恢復及跨批身分
+
+本次修改前重新連線讀取 [tardis-node 57970f89d196c890f5b5ce55eda1cca0b20b1c3b](https://github.com/tardis-dev/tardis-node/tree/57970f89d196c890f5b5ce55eda1cca0b20b1c3b/src)。五個 mapper、狀態 helper、booksnapshot、orderbook、handy 和 priceleveltree 的十份原碼 SHA-256 全部與下方 12 月 10 日的永久連結及摘要表一致。未更動隨附的第三方檔案。
+
+- [Binance](../mappers/binance.py) 與 [前序核對](../books/binance.py) 保留現貨 U ≤ last+1 ≤ u，USDⓈ-M 首次接合 U ≤ last ≤ u 或 pu = last，後續依 pu。只在最佳價或數量改變時輸出報價，時間沿用增量 E、快照 T 或原接收時間，成交仍取 T，local_timestamp 仍為原接收時間。缺少合法雙邊、越界或前序未接通時不發布不可信報價。
+- 上游緩存 2,000 筆，對後續人工快照有不同限制。本地保留每商品 20,000 筆磁碟環形索引，按 request_started_us 與 generation 區分候選，既有簿斷鏈時仍能重播等待中的增量，允許後續新快照重新接合。成功恢復只清掉已被跨過的待核對增量，保留原缺口與前後序號。來源失效或獨立 run 邊界清空狀態，正式歸檔內日常輪換不中斷。分支驗證與品質警告為本地擴充。
+- [設定區間](../../common/contracts.py) 與 [報告](../replay_report.py) 分開保存正式歸檔、採集版本及 cohort。Bybit、OKX、Coinbase、Upbit 的欄位、事件時間、接收時間、缺值處理、ticker 變化觸發及訂單簿重置沿用既有規則。離線驗收對照固定資料及恢復案例，不據此聲稱所有輸出均與上游逐列相同。
+
 ## 2026-12-14 五批重構
 
 每批修改前連線讀取 [tardis-node 57970f89d196c890f5b5ce55eda1cca0b20b1c3b](https://github.com/tardis-dev/tardis-node/commit/57970f89d196c890f5b5ce55eda1cca0b20b1c3b) 的十份檔案。永久連結與 SHA-256 均與下方 12 月 10 日表相同。報告保留原有隨附版本，另記實際核對版本和本地實作指紋。

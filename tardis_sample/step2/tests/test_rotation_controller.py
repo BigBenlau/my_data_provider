@@ -111,12 +111,56 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.journal.exists())
         self.assertEqual(read(self.active)['path'], first['new'])
 
+    def test_daily_and_auto_only_pin_collector(self):
+        # 02、文件及新設定不會觸發自動發版，同版滿期的席位只換 cohort。
+        old = self.start(rotation.code_version())
+        (self.step/'01_collector/settings.json').write_text('{}')
+        (self.step/'01_collector/README.md').write_text('測試文件')
+        (self.step/'02_normalize_tardis/test_fixture.py').write_text('# 測試隔離')
+        self.assertEqual(self.cli()['status'],'collecting')
+        path = old/'binance/manifest.json'
+        publish(path,dict(read(path),started_us=int((time.time()-87000)*1e6)))
+        self.cli()
+        job = read(self.journal)
+        self.assertEqual(job['image'],'image')
+        new = self.raw/job['new']
+        self.assertEqual(read(old/'settings.json'),read(new/'settings.json'))
+        before,after = (read(r/'binance/manifest.json') for r in (old,new))
+        self.assertEqual(after['run_id'],before['run_id'])
+        self.assertNotEqual(after['cohort_id'],before['cohort_id'])
+        self.assertNotIn(' build collector',(self.base/'commands').read_text())
+
+    def test_require_writer_report_after_start_and_restart(self):
+        # 切回舊映像或重新啟動後的容器不能借用前一個程序留下的綠燈。
+        old = self.start(rotation.code_version())
+        path = self.raw/'merged/binance/_state/archive-health.json'
+        publish(path,dict(ok=True,updated=100))
+        self.assertFalse(rotation.writer_report(old/'binance',{},101))
+        self.assertFalse(rotation.writer_report(old/'binance',dict(started_at=101),90))
+        self.assertTrue(rotation.writer_report(old/'binance',dict(started_at=95),90))
+
+    def test_restore_unhealthy_merger_preserves_seats(self):
+        # 只有換版後長期不健康的合併器可回退，仍由同專案接手，且冷卻後再試。
+        job = dict(stagger=True,image='new',new=str(self.raw/'target'),project='p')
+        record = dict(phase='overlap',roles={'merge':dict(image='old')},launched_at=time.time()-400)
+        with patch.object(rotation.engine,'containers',return_value=[]), patch.object(
+                rotation.engine,'running_roles',return_value={}),patch.object(launch,'restore_writer') as restore:
+            rotation.monitor_writer(job,'binance',record,self.journal)
+            restore.assert_not_called()
+            record['failed_since'] -= 181
+            rotation.monitor_writer(job,'binance',record,self.journal)
+            restore.assert_called_once_with(Path(job['new']),'binance',record['roles']['merge'])
+        self.assertEqual(record['phase'],'queued')
+        self.assertGreater(job['retry_at'],time.time())
+
     def test_interrupted_build_then_pull_and_next_round(self):
         # 寫入決策後建置失敗。更新後故意讓工作樹的交接模組無法匯入，整輪仍可完成。
         old = self.start('earlier')
-        self.assertEqual(self.cli()['status'], 'collecting')
+        # 程式變更即使未到 24 小時亦須自動更新；模擬失敗冷卻期結束。
         self.assertFalse(snapshot.store(self.raw).exists())
-        self.cli('--from', old, failure='non-zero exit status', INTERRUPT='1')
+        self.cli(failure='non-zero exit status', INTERRUPT='1')
+        self.assertIn('retry_at', self.cli())
+        publish(self.journal,dict(read(self.journal),retry_at=0))
         original = read(self.journal)
         self.assertIsNone(original['image'])
         frozen = snapshot.verified(self.raw, original['controller'])

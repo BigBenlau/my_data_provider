@@ -38,7 +38,12 @@ def seal(root, slot, rows, boundary=DAY+60, *, first=1, stopped=False, age=305):
     # 每份封段附有與生產環境相同的批次身分，可各自前進或停在緩衝期。
     path = ready(root,slot,rows,boundary,age,first)
     mark = path.parent/'sealed.json'
-    publish(mark,dict(read(mark),run_id=read(root/'manifest.json')['run_id'],stopped=stopped))
+    meta = read(root/'manifest.json')
+    batch = {'cohort_id':meta['cohort_id']} if meta.get('cohort_id') else {}
+    publish(mark,dict(read(mark),run_id=meta['run_id'],stopped=stopped,**batch))
+    entry = path.with_suffix('.ready')
+    if entry.exists():
+        publish(entry,dict(read(entry),**batch))
     return path
 
 
@@ -256,7 +261,7 @@ class ContinuousTests(unittest.TestCase):
         for slot in 'AB':
             name = 'bybit/BTCUSDT/publicTrade'
             feed = dict(connected=True,subscribed=True,session=slot,last_data_us=int((now-1)*1e6),last_delivery=1)
-            state = dict(worker=slot,identity=m['identity'],started=now-100,updated=now-1,written=1,feeds={name:feed})
+            state = dict(worker=slot,identity=m['identity'],cohort_id=m.get('cohort_id'),started=now-100,updated=now-1,written=1,feeds={name:feed})
             samples[slot] = rotation.snapshot(state,{},now-1,cfg['redundancy'])
             feed['last_delivery'] = state['written'] = 2
             publish(folder/'workers'/slot/'health.json',state)

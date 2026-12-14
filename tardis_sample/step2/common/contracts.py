@@ -23,10 +23,15 @@ def digest(path):
     return value.hexdigest()
 
 
+def cohort_id(manifest):
+    # 舊版每次換席都重建 run，舊有游標毋須搬移。
+    return manifest.get('cohort_id',manifest.get('run_id'))
+
+
 def cohort(manifest):
     # 保存生效的原生設定。行情首末接收證據由 02 另列。
     config = manifest.get('config',{})
-    return dict(cohort_run_id=manifest.get('run_id'),identity=manifest.get('identity',{}),
+    return dict(cohort_run_id=manifest.get('run_id'),cohort_id=cohort_id(manifest),identity=manifest.get('identity',{}),
                 from_us=manifest.get('started_us'),to_us_exclusive=capture_end(manifest),
                 settings=config.get('market_settings',{}))
 
@@ -86,7 +91,8 @@ def source_intervals(manifest, mapper):
                             'alternative' if mapper.family=='okx' and target=='trades' else 'required')
                     for symbol in settings['symbols']:
                         yield dict(exchange=market,symbol=symbol,channel=channel,type=target,role=role,
-                                   from_us=low,to_us_exclusive=end,cohort_run_id=entry.get('cohort_run_id'))
+                                   from_us=low,to_us_exclusive=end,cohort_run_id=entry.get('cohort_run_id'),
+                                   cohort_id=entry.get('cohort_id',entry.get('cohort_run_id')))
 
 
 def csv_receipts(root, db):

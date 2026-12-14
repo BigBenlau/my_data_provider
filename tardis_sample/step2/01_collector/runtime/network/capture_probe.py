@@ -18,11 +18,15 @@ def sample(feed, obj, state, received, delivery):
     except (ValueError,KeyError,IndexError,TypeError,AttributeError):
         return
     if snapshot:
-        state['probe_snapshot'] = delivery
+        state.update(probe_snapshot=delivery,probe_join=0)
     if marker is not None:
         previous = state.get('probe_u')
-        if snapshot or marker.get('reset'):
+        if snapshot:
             state['chain_ok'] = True
+        elif feed['channel']=='books' and previous is not None:
+            state['chain_ok'] = state.get('chain_ok',True) and marker['previous']==previous
+            if state['chain_ok'] and marker['u']!=previous and not state.get('probe_join'):
+                state['probe_join'] = delivery
         elif previous is not None and marker['u'] != previous:
             valid = marker['previous']==previous if marker['previous'] is not None else (marker['first'] or 0)<=previous+1
             state['chain_ok'] = state.get('chain_ok',True) and valid

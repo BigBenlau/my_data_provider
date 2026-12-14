@@ -82,6 +82,12 @@ class Pulse:
             elif now-(self.last_ping if self.cls.fixed_ping else max(self.last_ping,self.last_wire))>=self.cls.idle_seconds:
                 await self.send(ws,now)
 
+    def recovery(self, received):
+        # 計算重新收到有效行情的耗時，候選握手及單純收到 ACK 均不計。
+        failure = getattr(self.line,'last_error',None)
+        if failure and 'recovery_ms' not in failure and failure['session']!=self.session:
+            failure.update(recovered_session=self.session,recovery_ms=max(0,received/1000-failure['wire']['at']*1000))
+
     async def read(self, ws, endpoint):
         # 唯一收訊者依原始順序交付。大量已緩存訊息也會定期讓出事件迴圈。
         turn = 0
@@ -100,9 +106,13 @@ class Pulse:
                 if self.count and self.route is None:
                     self.route = asyncio.create_task(self.worker.schedule.call('route_result',self.group,endpoint,True))
             else:
-                raise ConnectionError(f'websocket_closed code={ws.close_code} error={ws.exception()}')
+                raw = msg.data if msg.type==aiohttp.WSMsgType.ERROR else ws.exception()
+                self.group.setdefault('wire',{}).update(frame=msg.type.name,close_code=ws.close_code,
+                    close_reason=str(getattr(msg,'extra',''))[:512],original=repr(raw)[:1024])
+                raise ConnectionError(f'websocket_closed code={ws.close_code} error={raw}') from (
+                    raw if isinstance(raw,BaseException) else None)
             turn += 1
-            if turn%128==0:
+            if turn%32==0:
                 await asyncio.sleep(0)
         return self.count
 
@@ -112,6 +122,9 @@ class Pulse:
         for value in self.stats.values():
             value['connected'] = True
         tasks = [asyncio.create_task(self.read(ws,endpoint)),asyncio.create_task(self.timer(ws))]
+        if self.feed['exchange']=='upbit' and self.feed['channel']=='trade' and 'upbit/KRW-GRT/trade' in self.stats:
+            from .network.sparse_trade import list_subscriptions
+            tasks.append(asyncio.create_task(list_subscriptions(ws,self.worker,self.group)))
         name = probe_feed(self.worker.config)
         if name in self.stats:
             probe = self.group['quote_probe'] = SpotBookProbe(self.worker,self.stats[name],self.session,
@@ -128,5 +141,6 @@ class Pulse:
             await asyncio.gather(*tasks,return_exceptions=True)
             if self.route:
                 await self.route
+            self.group.pop('list_ticket',None)
             self.group.pop('pulse',None)
             self.group.pop('quote_probe',None)

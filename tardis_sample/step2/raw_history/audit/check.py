@@ -42,7 +42,7 @@ def issue(result, reason):
         result['examples'].append(str(reason).replace(str(Path.cwd())+'/', ''))
 
 
-def scan_section(result, parts, src, slot, db, start, end):
+def scan_section(result, parts, src, slot, db, start, end, item):
     # 交易及統計皆以整段為單位，尾端 SHA 或 CRC 失敗時不採用該段的任何行情。
     section = dict(feeds={}, rows=0, checked=0)
     expected = start
@@ -57,7 +57,7 @@ def scan_section(result, parts, src, slot, db, start, end):
                 feed.pop('last_update', None)
         saved = deepcopy(section)
         try:
-            with db, closing(rows(part, src, slot)) as stream:
+            with db, closing(rows(part, src, slot,item)) as stream:
                 for row in stream:
                     observe(section, result['exchange'], row, db)
                     section['rows'] += 1
@@ -102,7 +102,7 @@ def check_source(root, item, slot, limit, db):
         for label, chosen in sections(parts, limit):
             lo = None if label == 'tail' else start
             hi = None if label == 'head' else end
-            result['sections'][label] = scan_section(result, chosen, src, slot, db, lo, hi)
+            result['sections'][label] = scan_section(result, chosen, src, slot, db, lo, hi,item)
     except READ_ERRORS as exc:
         issue(result, exc)
     return result

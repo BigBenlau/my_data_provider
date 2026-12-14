@@ -55,6 +55,26 @@ class DepthGapTests(unittest.TestCase):
         with closing(sqlite3.connect(':memory:')) as db:
             return inspect(args,db)
 
+    def test_okx_chain_loop_reset_and_gap(self):
+        # 原生自環及維護重設分開列出，跳過上一個更新的斷鏈仍須報告。
+        from test_normalize_markets import okx
+        self.root = self.base/'merged/okx'
+        source = self.base/'batch/okx'
+        cohorts.attach(source,self.root,old.config('okx'))
+        feed = 'okex-swap/BTC-USDT-SWAP/books'
+        rows = []
+        for i,(prev,seq) in enumerate([(-1,90),(90,100),(100,100),(100,10),(10,20),(30,40)]):
+            item = dict(ts=str(DAY*1000+i),prevSeqId=prev,seqId=seq,bids=[['99','1','0','1']],asks=[['101','2','0','1']])
+            row = okx('books',item,'snapshot' if prev<0 else 'update')
+            rows.append(dict(row,local_timestamp=DAY*1_000_000+i))
+        for slot in 'AB':
+            seal(source,slot,rows,DAY+1200)
+        merge.merge_once(self.root)
+        report = self.check('--gap',feed,'90','100','--gap',feed,'100','100',
+                            '--gap',feed,'100','10','--gap',feed,'20','40')
+        self.assertEqual([r['outcome'] for r in report['gaps']],
+                         ['direct_chain','self_loop','native_reset','not_connected_in_window'])
+
     def test_count_coverage_by_symbol_market_channel_and_current_state(self):
         # 只計窗內進入狀態的通報，恢復、選窗終點及另一商品的告警不可灌入 BTC。
         options = ['coverage','--root',str(self.root),'--from','2024-01-01T00:00:00Z','--to','2024-01-01T00:01:00Z']

@@ -17,7 +17,7 @@ class Lane:
         self.slot, self.scratch, self.incident = slot, scratch, incident
         self.run, self.item = item['run_id'], item
         name = item['path'] + (f'/workers/{slot}' if slot else '')
-        self.info = dict(path=name, run_id=self.run, exchange=item['exchange'],
+        self.info = dict(path=name, run_id=self.run, cohort_id=item.get('cohort_id',self.run), exchange=item['exchange'],
                          layout=item.get('layout', 'unfinalized'), status=item['status'], slot=slot)
         self.interleaved = not slot and item.get('layout') == 'raw' and item['schema'] != 3
         if self.interleaved:
@@ -57,7 +57,7 @@ class Lane:
         # 只用可以完整讀到段末的封段決定接收區間，毀損段在正式掃描時另外登記。
         for part in parts:
             try:
-                with closing(rows(part, self.archive, self.slot)) as stream:
+                with closing(rows(part, self.archive, self.slot, self.item)) as stream:
                     return bound(row['local_timestamp'] for row in stream)
             except READ_ERRORS:
                 if self.archive:
@@ -67,7 +67,7 @@ class Lane:
     def checked(self, part):
         # 歸檔的最終 SHA 失敗會令整個成品作廢。可搶救的舊原檔則先驗完整段才往外送。
         if self.archive:
-            yield from rows(part, self.archive, self.slot)
+            yield from rows(part, self.archive, self.slot, self.item)
             return
         with SpooledTemporaryFile(max_size=2*1024**2,dir=self.scratch) as spool, closing(self.originals(part)) as stream:
             while True:
@@ -86,7 +86,7 @@ class Lane:
     def originals(self, part):
         # 未發布的舊連續歸檔封段也可能只帶歷史引用，先讀回被引用的原段再保留原文。
         prior = self.manifest.get('predecessor')
-        with closing(References(self.root,prior)) as refs, closing(rows(part,None,self.slot)) as stream:
+        with closing(References(self.root,prior)) as refs, closing(rows(part,None,self.slot,self.item)) as stream:
             for row in stream:
                 if 'archive_ref' in row:
                     if not prior:
@@ -114,7 +114,8 @@ class Lane:
             expected = part[0]
             for row in self.checked(part):
                 if self.slot:
-                    row.update(seq=row['delivery_sequence'], source_run_id=self.run, source_slot=self.slot)
+                    row.update(seq=row['delivery_sequence'], source_run_id=self.run, source_slot=self.slot,
+                               source_cohort_id=self.item.get('cohort_id',self.run))
                 if reset:
                     row['_history_gap'], reset = True, False
                 expected += 1
@@ -144,5 +145,6 @@ class Lane:
             self.info['last_us'] = max(stamp, self.info['last_us'])
             order = max(order, stamp)
             yield order, row
-        if read(self.root/'manifest.json').get('run_id') != self.run:
+        meta = read(self.root/'manifest.json')
+        if meta.get('run_id')!=self.run or meta.get('cohort_id',self.run)!=self.item.get('cohort_id',self.run):
             raise ValueError(f'{self.info["path"]}: input identity changed')

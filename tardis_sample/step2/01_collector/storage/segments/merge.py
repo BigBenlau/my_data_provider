@@ -139,6 +139,8 @@ def worker_stream(store, slot, mark, cutoff, batch, stopped, observed):
     order = max(last[0] if last else 0, int(boundary * 1_000_000))
     while (item := next_segment(store,slot,mark)):
         path, info = item
+        if info.get('cohort_id',mark.get('run_id'))!=mark.get('cohort_id',mark.get('run_id')):
+            raise ValueError(f'{slot}: mismatched segment cohort')
         if info['closed'] > cutoff:
             yield int(boundary * 1_000_000), None, 0
             return
@@ -150,7 +152,8 @@ def worker_stream(store, slot, mark, cutoff, batch, stopped, observed):
                 order = max(order, record['local_timestamp'])
                 if record['delivery_sequence'] > cursor:
                     if slot in store.folders:
-                        record.update(source_run_id=mark['run_id'],source_slot=mark['worker'])
+                        record.update(source_run_id=mark['run_id'],source_slot=mark['worker'],
+                                      source_cohort_id=mark.get('cohort_id',mark['run_id']))
                     yield order, record, size
         batch.finish(info,order)
         boundary = max(boundary,info['boundary'])
@@ -203,6 +206,12 @@ def clean_workers(store, verified, previous, progress):
         folder = store.folders.get(slot,store.root/'workers'/slot)
         path = folder/f'{first:020d}.jsonl'
         ready = path.with_suffix('.ready')
+        if slot in store.folders and ready.is_file():
+            seal = json.loads(ready.read_bytes())
+            meta = json.loads((folder.parent.parent/'manifest.json').read_bytes())
+            if (seal.get('cohort_id',meta['run_id'])+'/'+seal['worker']!=slot
+                    or seal['first']!=first or seal['last']!=last or seal['sha256']!=digest):
+                raise ValueError(f'{slot}: cleanup receipt identity changed')
         if not state or path.exists():
             verify_input(path, dict(first=first,last=last,sha256=digest))
         if not state:

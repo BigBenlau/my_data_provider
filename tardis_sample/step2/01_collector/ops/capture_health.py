@@ -16,12 +16,20 @@ from .ws_health import check
 from ..runtime.state import read
 
 
-def rest_issues(root, config, now):
+def rest_issues(root, config, now, *, handover=False):
     # 同出口 REST 任一席位成功都有效；有租約而從未成功的請求不能當成健康。
     from ..storage.segments.cohorts import schedule_path
     uri = schedule_path(root).resolve().as_uri()+'?mode=ro'
     issues = []
     with closing(sqlite3.connect(uri,uri=True)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot_health'").fetchone():
+            rows = db.execute('SELECT id,success,joined FROM snapshot_health WHERE success IS NOT NULL AND joined IS NOT 1')
+            for name,success,joined in rows:
+                market,symbol,_ = name.split('/')
+                cfg = config.get('market_settings',{}).get(market,{})
+                if (symbol in cfg.get('symbols',[]) and any(ch.startswith('depth@') for ch in cfg['channels'])
+                        and (handover or joined==0 or now-success>20)):
+                    issues.append(f'{name}: waiting for snapshot boundary evidence')
         query = ('SELECT jobs.id,interval,due,last_success FROM jobs LEFT JOIN progress USING(id)')
         for name, interval, due, last in db.execute(query):
             grace = max(config['rest_timeout'] * 2, config['redundancy']['worker_timeout'])

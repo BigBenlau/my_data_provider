@@ -38,7 +38,8 @@ def identity(root, item):
     if not path.is_relative_to(root.resolve(strict=True)):
         raise ValueError('source outside raw root')
     manifest = read(path/'manifest.json')
-    if manifest.get('run_id') != item['run_id'] or family_of(manifest) != item['exchange']:
+    if (manifest.get('run_id') != item['run_id'] or family_of(manifest) != item['exchange']
+            or manifest.get('cohort_id',item['run_id'])!=item.get('cohort_id',item['run_id'])):
         raise ValueError('manifest identity changed since inventory')
     return path, manifest
 
@@ -56,7 +57,8 @@ def health_reports(report, families):
             result.update(updated=state.get('updated'), reported_seq=state.get('verified_through_seq'),
                           merged_sequence_gaps=state.get('merged_sequence_gaps'))
             proof = read(path/'_state/reclaim.json')
-            if proof.get('run_id') == item['run_id'] and proof.get('status') == 'complete':
+            if (proof.get('run_id') == item['run_id'] and proof.get('status') == 'complete'
+                    and proof.get('cohort_id',item['run_id'])==item.get('cohort_id',item['run_id'])):
                 result['incident_rows_all_workers'] = proof.get('incidents', {}).get('counts', {}).get('gaps')
         except READ_ERRORS as exc:
             result['error'] = str(exc).replace(str(Path.cwd())+'/', '')
@@ -68,7 +70,8 @@ def worker_parts(path, item, slot):
     folder = path/'workers'/slot
     saved = item['workers'][slot]
     mark = read(folder/'sealed.json')
-    if (mark.get('worker') != slot or mark.get('run_id') != item['run_id'] or
+    if (mark.get('cohort_id',mark.get('run_id'))!=item.get('cohort_id',item['run_id'])
+            or mark.get('worker') != slot or mark.get('run_id') != item['run_id'] or
             mark.get('stopped') is not True or mark.get('last') != saved['last']):
         raise ValueError('worker is active or final identity changed')
     files = sorted(folder.glob('*.ready'))
@@ -121,14 +124,15 @@ def prepare(root, item, slot):
     return sorted((first_seq(n), path/'raw'/n) for n in names), 1, item['declared_records'], None
 
 
-def rows(part, src, slot):
+def rows(part, src, slot, item):
     # 一次只開一段。讀到末端才有 SHA、gzip 和筆數證據，不能提早退出。
     first, ref = part
     if src:
         stream, last = archived(src, first, single=True), ref
     elif slot:
         info = read(ref)
-        if info['worker'] != slot or info['first'] != first:
+        if (info.get('cohort_id',item['run_id'])!=item.get('cohort_id',item['run_id'])
+                or info['worker'] != slot or info['first'] != first):
             raise ValueError('worker receipt mismatch')
         stream, last = input_rows(ref.with_suffix('.jsonl'), info), info['last']
     else:

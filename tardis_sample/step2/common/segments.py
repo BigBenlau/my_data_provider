@@ -24,7 +24,9 @@ def volume(root, binding):
 
 def validate_worker_mark(manifest, slot, mark, observed_us):
     # 具名標記在消費原文前核對；只有停收標記可帶精確採集右界。
-    if mark['worker'] != slot or 'run_id' in mark and mark['run_id'] != manifest.get('run_id'):
+    from .contracts import cohort_id
+    if (mark['worker'] != slot or 'run_id' in mark and mark['run_id'] != manifest.get('run_id')
+            or manifest.get('cohort_id') and cohort_id(mark)!=cohort_id(manifest)):
         raise ValueError(f'worker stop marker run mismatch: {slot}')
     if 'capture_end_us_exclusive' in mark:
         end = mark['capture_end_us_exclusive']
