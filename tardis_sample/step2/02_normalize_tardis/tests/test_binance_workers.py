@@ -108,10 +108,15 @@ class BinanceWorkerTests(unittest.TestCase):
     def test_distinct_runs_share_trade_ids_and_empty_runs(self):
         # 空 run 也有完整輸入報告。相連 run 的同一成交版本只計一次。
         parent = self.work/'runs'
-        manifest(parent/'a', 'binance', 0)
+        manifest(parent/'a', 'binance', 0, capture_end_us_exclusive=MS*1000)
         data = dict(t=22, p='7', q='0.3', m=False, T=MS)
         for index in (2, 3):
-            run_input(parent/str(index), [event(1,'BTCUSDT','trade',data), book(2,'ETHUSDT')], start=index)
+            start = MS*1000+(index-2)*10000
+            folder = parent/str(index)
+            manifest(folder,'binance',2,started_us=start,capture_end_us_exclusive=start+10000,
+                     config=dict(markets=['binance','binance-futures']))
+            rows = [event(1,'BTCUSDT','trade',data,local=start+1),dict(book(2,'ETHUSDT'),local_timestamp=start+2)]
+            (folder/'raw/1.jsonl').write_bytes(jsonl(rows))
         report = self.compare(parent)
         self.assertEqual(report['mapper_issues']['duplicate_trades'], 1)
         self.assertEqual([i['observed_raw_records'] for i in report['inputs']], [0, 2, 2])

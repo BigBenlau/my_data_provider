@@ -77,10 +77,16 @@ class ComparisonSampleTests(unittest.TestCase):
         self.assertEqual(peer['peer'], 'same_timestamp_candidate')
         self.assertEqual(set(peer['changed_fields']), {'index_price'})
 
+    def test_liquidation_requires_side_and_amount(self):
+        # 缺少方向和數量的舊測試原文不能當作有效清算。
+        self.write(self.ours,'trades',[])
+        self.write(self.ref,'liquidations',[dict(price='9')])
+        self.assertEqual(json.loads(self.sample('liquidations','--sample','2'))['assessment'],'invalid_input')
+
     def test_missing_local_scoped_to_known_instruments(self):
         # 共用參考樹中其他商品不能誤列為本地缺檔。
         self.write(self.ours, 'trades', [])
-        self.write(self.ref, 'liquidations', [dict(price='9')])
+        self.write(self.ref, 'liquidations', [dict(price='9',side='sell',amount='1')])
         self.write(self.ref, 'liquidations', [], symbol='OTHER')
         sample = json.loads(self.sample('liquidations', '--sample', '2'))
         self.assertEqual(sample['missing_files'], ['ours'])

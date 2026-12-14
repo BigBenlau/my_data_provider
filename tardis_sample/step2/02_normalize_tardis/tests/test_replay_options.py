@@ -199,14 +199,15 @@ class ReplayTests(unittest.TestCase):
         source = self.work/'runs'
         for run, started, data in [('a',1,range(1,141)),('b',2,(1,141))]:
             root = source/run
-            manifest(root, 'upbit', len(data), started_us=started)
+            low = MS*1000+(started-1)*141*86400000000
+            manifest(root, 'upbit', len(data), started_us=low,capture_end_us_exclusive=low+141*86400000000)
             rows = []
             for seq, tid in enumerate(data,1):
                 row = trade('upbit',seq,tid)
                 native = json.loads(row['raw'])
                 day = 1 if tid==141 else tid
                 native['trade_timestamp'] = MS + day*86400000
-                rows.append(dict(row, raw=json.dumps(native), local_timestamp=native['trade_timestamp']*1000))
+                rows.append(dict(row, raw=json.dumps(native), local_timestamp=low+day*86400000000))
             (root/'raw/1.jsonl').write_bytes(jsonl(rows))
         report = norm.replay(norm.mapper_for('upbit'), source, self.work/'out', batch_size=3)
         self.assertEqual(len(report['rows']),140)

@@ -31,3 +31,11 @@ def expected_sources(manifest, mapper):
                     targets.setdefault(target,[]).append(channel)
         result[market] = dict(symbols=settings['symbols'], outputs=targets)
     return result
+
+
+def capture_end(item):
+    # 新版右界不含終點，舊式結束接收時間包含末微秒。運行中只用可證實的凍結前綴。
+    for key in ('capture_end_us_exclusive','ended_us','verified_receive_through_us','requested_receive_through_us'):
+        value = item.get(key)
+        if value is not None:
+            return value + int(key=='ended_us')

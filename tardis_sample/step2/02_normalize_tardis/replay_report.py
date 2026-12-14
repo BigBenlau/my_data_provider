@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 
 from common import LOG, utc
-from common.source_coverage import expected_sources, DAY_US, MARGIN_US
+from common.source_coverage import capture_end, expected_sources, DAY_US, MARGIN_US
 
 
 class ReplayJournal:
@@ -46,13 +46,13 @@ class ReplayJournal:
         for root, manifest in runs:
             start = manifest['started_us']
             self.db.execute('INSERT INTO runs VALUES (?,?,?,?,NULL)', (
-                str(root), start, manifest.get('capture_end_us_exclusive',manifest.get('ended_us', start)), json.dumps(manifest)))
+                str(root), start, capture_end(manifest), json.dumps(manifest)))
         if handover:
             self.db.execute('CREATE TABLE incoming_files(path TEXT PRIMARY KEY, count INTEGER, low INTEGER, high INTEGER)')
         self.run_order = 'rowid' if handover else 'started,path'
         previous = None
-        for start, end in self.db.execute('SELECT started,ended FROM runs ORDER BY started,path'):
-            if not handover and previous is not None and start < previous:
+        for index,(start,end) in enumerate(self.db.execute('SELECT started,ended FROM runs ORDER BY started,path')):
+            if not handover and index and (previous is None or start < previous):
                 raise ValueError('overlapping runs require explicit replica merging; unsupported')
             previous = end
         self.db.commit()

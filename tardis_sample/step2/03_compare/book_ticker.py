@@ -20,7 +20,7 @@ class BookTickerCounts:
         self.buffers = {'ours': {}, 'tardis': {}}
         self.spilled = False
 
-    def read_member(self, path, side, intervals):
+    def read_member(self, path, side, intervals, receipt=None):
         # 直接讀固定的八個欄位，只為有效事件建鍵。
         events = self.buffers[side]
         other = 'tardis' if side == 'ours' else 'ours'
@@ -29,7 +29,7 @@ class BookTickerCounts:
         start, end = intervals[0] if single else (0, 0)
         count = 0
         low = high = None
-        for row in read_rows(path, SCHEMAS['book_ticker']):
+        for row in read_rows(path, SCHEMAS['book_ticker'],receipt=receipt):
             timestamp = int(row[2])
             if single:
                 if not start <= timestamp < end:
@@ -86,11 +86,11 @@ class BookTickerCounts:
         return matches, len(ours), len(tardis), len(ours_states), len(tardis_states), sum(map(large.__contains__, small))
 
 
-def count_book_ticker(db, row, ours, references, intervals, signatures, max_keys):
+def count_book_ticker(db, row, ours, references, intervals, signatures, max_keys, receipt=None):
     # 每側只讀一次選中的檔案，所有檔案共用該商品的計數。
     started = perf_counter()
     counts = BookTickerCounts(db, max_keys)
-    row['ours'] = load_files(ours, 'ours', None, lambda path: counts.read_member(path, 'ours', intervals))
+    row['ours'] = load_files(ours, 'ours', None, lambda path: counts.read_member(path, 'ours', intervals, receipt))
     row['tardis'] = load_files(references, 'tardis', signatures, lambda path: counts.read_member(path, 'tardis', intervals))
     loaded = perf_counter()
     matches, unique_ours, unique_tardis, states_ours, states_tardis, shared = counts.totals()

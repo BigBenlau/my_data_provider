@@ -160,7 +160,8 @@ def export_inputs(args, report, version):
             for side, path in inputs.items():
                 db.execute(f"CREATE TABLE {side}(k TEXT,v TEXT,n INTEGER,local INTEGER,state TEXT,"
                            "PRIMARY KEY(k,v)) WITHOUT ROWID")
-                stats[side] = compare.load(db,path,args.channel,side,start,end,spans,signatures if side=='tardis' else None)
+                stats[side] = compare.load(db,path,args.channel,side,start,end,spans,signatures if side=='tardis' else None,
+                                           compare.receipt_for(report,path) if side=='ours' else None)
             if args.sample is not None:
                 result = sample_result(db,args,stats,fields,start,end,spans,missing)
                 compare.verify_report(args.ours,version)

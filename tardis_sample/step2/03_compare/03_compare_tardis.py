@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """第 03 階段離線比對本地 CSV 與 Tardis CSV。直接執行會使用檔頭的每日設定。"""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import closing
 from datetime import datetime,timezone
@@ -21,9 +21,9 @@ from common import SCHEMAS,BBO,STEP2_ROOT,dec,encode,atomic_json,LOG,configure_l
 from common.segments import utc_day
 from common.source_coverage import DAY_US,MARGIN_US
 from .book_ticker import count_book_ticker
-from .csv_input import load_files, read_csv, read_rows
+from .csv_input import load_files, read_csv, read_rows, receipt_for
 from .event_window import (CsvIdentityError, References, Scope, capture_end, days, normalization, report_version,
-                           union, upstream_summary, verify_report)
+                           union, upstream_summary, verify_report, signature)
 
 # Server 日常設定。直接執行腳本會比對這家交易所的一個完整 UTC 日。
 DEFAULT_DATE = '2026-11-28'
@@ -74,13 +74,13 @@ def canonical_values(row, fields):
     return values
 
 
-def load(db,path,target,which,start,end,intervals=None,signatures=None):
+def load(db,path,target,which,start,end,intervals=None,signatures=None,receipt=None):
     # 每個實體檔只載入一次，雙側共用同一組事件時間窗；無覆蓋與有效空檔分開。
     spans = intervals if intervals is not None else [(start, end)]
-    return load_files(path, which, signatures, lambda member: load_member(db, member, target, which, spans))
+    return load_files(path, which, signatures, lambda member: load_member(db, member, target, which, spans, receipt))
 
 
-def load_member(db,path,target,which,intervals):
+def load_member(db,path,target,which,intervals,receipt=None):
     # 只載入共同時間窗內的列到磁碟 SQLite，保留重複計數與接收時間。
     count=0;low=high=None
     schema=SCHEMAS[target]
@@ -94,7 +94,7 @@ def load_member(db,path,target,which,intervals):
         fields = [field for field in schema if field not in ('local_timestamp', 'exchange', 'symbol')]
     upsert = (f'INSERT INTO {which} VALUES (?,?,?,?,?) ON CONFLICT(k,v) '
               'DO UPDATE SET n=n+1,local=min(local,excluded.local)')
-    for row in read_csv(path,schema):
+    for row in read_csv(path,schema,receipt=receipt):
         t=int(row['timestamp'])
         if not any(a<=t<b for a,b in intervals):continue
         count+=1;low=t if low is None else min(low,t);high=t if high is None else max(high,t)
@@ -148,13 +148,13 @@ def compare_events(db, row):
         row['tardis_unique_bbo_states']=db.execute('SELECT count(DISTINCT state) FROM tardis').fetchone()[0]
 
 
-def compare_sqlite_pair(db, row, ours, reference, start, end, intervals, signatures):
+def compare_sqlite_pair(db, row, ours, reference, start, end, intervals, signatures, receipt=None):
     # 成交與其他 channel 沿用原有的磁碟事件索引。
     target = row['type']
     for table in ('ours', 'tardis'):
         db.execute(f'DROP TABLE IF EXISTS {table}')
         db.execute(f'CREATE TABLE {table}(k TEXT,v TEXT,n INTEGER,local INTEGER,state TEXT,PRIMARY KEY(k,v)) WITHOUT ROWID')
-    row['ours'] = load(db, ours, target, 'ours', start, end, intervals)
+    row['ours'] = load(db, ours, target, 'ours', start, end, intervals, receipt=receipt)
     row['tardis'] = load(db, reference, target, 'tardis', start, end, intervals, signatures)
     if target == 'trades':
         compare_trades(db, row)
@@ -164,18 +164,18 @@ def compare_sqlite_pair(db, row, ours, reference, start, end, intervals, signatu
         row[table]['duplicate_identical_rows'] = db.execute(f'SELECT coalesce(sum(n-1),0) FROM {table}').fetchone()[0]
 
 
-def compare_pair(db, identity, ours, reference, start, end, intervals=None, signatures=None, max_keys=DEFAULT_MAX_KEYS):
+def compare_pair(db, identity, ours, reference, start, end, intervals=None, signatures=None, max_keys=DEFAULT_MAX_KEYS, receipt=None):
     # 各商品單獨比對，缺檔與有效空窗保持原有區別。
     market, target, day, symbol = identity
     row = dict(exchange=market, symbol=symbol, type=target, date=day)
     if target == 'book_ticker':
         spans = intervals if intervals is not None else [(start, end)]
-        matches = count_book_ticker(db, row, ours, reference, spans, signatures, max_keys)
+        matches = count_book_ticker(db, row, ours, reference, spans, signatures, max_keys, receipt)
         event_matches(row, matches)
         if market == 'binance':
             row['timestamp_note'] = 'Spot bookTicker has no E; timestamp falls back to each collector local time. Prefer state coverage.'
     else:
-        compare_sqlite_pair(db, row, ours, reference, start, end, intervals, signatures)
+        compare_sqlite_pair(db, row, ours, reference, start, end, intervals, signatures, receipt)
     a, b = row['ours'], row['tardis']
     if not a['exists'] and not b['exists']:
         row['assessment'] = 'missing_both'
@@ -214,11 +214,11 @@ def invalid_pair(key, detail):
                 diagnostics=[detail], reference_coverage=None)
 
 
-def run_pair_job(scratch, key, ours, paths, spans, signatures, max_keys):
+def run_pair_job(scratch, key, ours, paths, spans, signatures, max_keys, receipt):
     # worker 自行開檔與暫存資料庫，程序間只交換路徑、時窗及結果。
     with TemporaryDirectory(dir=scratch) as work, closing(sqlite3.connect(Path(work)/'counts.sqlite')) as db:
         try:
-            return compare_pair(db, key, ours, paths, spans[0][0], spans[-1][1], spans, signatures, max_keys)
+            return compare_pair(db, key, ours, paths, spans[0][0], spans[-1][1], spans, signatures, max_keys, receipt)
         except CsvIdentityError as exc:
             return invalid_pair(key, exc.detail)
 
@@ -252,7 +252,7 @@ def day_results(scratch, own, refs, scope, jobs=1, max_keys=DEFAULT_MAX_KEYS):
             except CsvIdentityError as exc:
                 results.append(annotate_pair(invalid_pair(key, exc.detail), scope, key, spans, []))
                 continue
-            inputs = (scratch, key, own.get(key), paths, spans, {p: refs.signatures[p] for p in paths}, max_keys)
+            inputs = (scratch, key, own.get(key), paths, spans, {p: refs.signatures[p] for p in paths}, max_keys,receipt_for(scope.report,own.get(key)))
             if pool is None:
                 results.append(annotate_pair(run_pair_job(*inputs), scope, key, spans, missing))
             else:
@@ -298,7 +298,15 @@ def source_coverage(meta, start, end):
     return union(spans)
 
 
-def revisions_for_day(ours, tardis, out, scope, day, cache, history, jobs, max_keys):
+def covers_targets(path, meta, scope, required, start, end):
+    # 歷史報告可能缺少 family，沿用已登記市場與實際商品序列核驗。
+    if meta.get('family') and scope.report.get('family') and meta['family']!=scope.report['family']:
+        return False
+    candidate = Scope(meta,files(path),{},start,end)
+    return all(key in candidate.spans and candidate.intervals(key,start,end) for key in required)
+
+
+def revisions_for_day(ours, tardis, out, scope, day, cache, history, jobs, max_keys, required):
     # 不同 run 的兩份 CSV 各自暖機與去重，需要 02 按同一組原文重播才能當成完整校正版。
     start = timestamp(day+'T00:00:00Z')
     high = start+DAY_US
@@ -321,6 +329,8 @@ def revisions_for_day(ours, tardis, out, scope, day, cache, history, jobs, max_k
         end = min(high,b) if b is not None else high
         spans = source_coverage(meta,start,end)
         evidence.append(dict(ours=str(path),event_intervals_us=spans,runs=[v['run'] for v in meta.get('inputs',[]) if 'run' in v]))
+        if not covers_targets(path,meta,scope,required,start,end):
+            continue
         if spans==[[start,end]] and (path==revised or end==high):
             if revised is None or path==revised:
                 chosen = path,end
@@ -329,28 +339,35 @@ def revisions_for_day(ours, tardis, out, scope, day, cache, history, jobs, max_k
         return dict(status='needs_combined_replay' if revised else 'needs_local_history',local_sources=evidence)
     local,end = chosen
     dest = Path('revisions')/day
-    compare(local,tardis,out/dest,start,end,reference_index=cache,require_normalization_report=True,
+    child = compare(local,tardis,out/dest,start,end,reference_index=cache,require_normalization_report=True,
             jobs=jobs,book_ticker_max_keys=max_keys,_revise=False)
-    return dict(status='compared' if end==high else 'compared_to_cutoff',start_us=start,end_us_exclusive=end,
+    actual = {(r['exchange'],r['type'],r['symbol']) for r in child['results']
+              if r['date']==day and r['assessment']!='invalid_input'}
+    if not required.issubset(actual) or not actual:
+        return dict(status='needs_combined_replay',local_sources=evidence,missing_targets=sorted(required-actual))
+    return dict(strict_failed=strict_failures(child),targets=sorted(required),status='compared' if end==high else 'compared_to_cutoff',start_us=start,end_us_exclusive=end,
                 output=str(dest/'comparison.json'),ours=str(local))
 
 
 def revised_reports(ours, tardis, out, refs, scope, start, end, cache, history, jobs, max_keys):
     # 新收到的原文或參考會指向事件日，日中校正保留該版的明確截止時刻。
-    dirty = set(scope.report.get('revisions',{}))
+    dirty = {day:set() for day in scope.report.get('revisions',{})}
+    for item in scope.report.get('late_event_days',[]):
+        if item['date'] in dirty:
+            dirty[item['date']].add((item['exchange'],item['type'],item['symbol']))
     incoming_dates = {utc(n*DAY_US) for n in days(start,end+MARGIN_US)}
     for series in scope.spans:
         if series not in refs.events and any(d in incoming_dates for d,_ in refs.by_series[series]):
             refs.prepare(series)
     for number in days(start,end+MARGIN_US):
-        for day,first,last,earliest_event in refs.late.get(utc(number*DAY_US),()):
+        for day,first,last,earliest_event,series in refs.late.get(utc(number*DAY_US),()):
             if first<end+MARGIN_US and last>=start and earliest_event<start:
-                dirty.add(day)
+                dirty.setdefault(day,set()).add(series)
     result = {}
     for day in sorted(dirty):
         stamp = timestamp(day+'T00:00:00Z')
         if not (start<=stamp and stamp+DAY_US<=end):
-            result[day] = revisions_for_day(ours,tardis,out,scope,day,cache,history,jobs,max_keys)
+            result[day] = revisions_for_day(ours,tardis,out,scope,day,cache,history,jobs,max_keys,dirty[day])
     return result
 
 
@@ -365,6 +382,7 @@ def compare(ours, tardis, output, start, end, *, reference_index=None, local_his
     upstream = normalization(ours,require_normalization_report)
     verify_report(ours,version)
     own, ref = files(ours), files(tardis)
+    versions = {p:signature(p) for p in (*own.values(),*ref.values())}
     scope = Scope(upstream,own,ref,start,end)
     if not own and not scope.spans:
         raise ValueError('no collected CSV files or configured sources')
@@ -380,6 +398,8 @@ def compare(ours, tardis, output, start, end, *, reference_index=None, local_his
             cache.parent.mkdir(parents=True,exist_ok=True)
         report = build_report(ours,tardis,stage,own,ref,scope,start,end,cache,local_history,_revise,jobs,book_ticker_max_keys)
         verify_report(ours,version)
+        if any(signature(p)!=sig for p,sig in versions.items()) or own!=files(ours) or ref!=files(tardis):
+            raise ValueError('CSV changed during comparison')
         if output.exists():
             raise FileExistsError(output)
         stage.rename(output)
@@ -445,6 +465,7 @@ def cli_options():
     p.add_argument('--end', help='自訂比對終點（不含）')
     p.add_argument('--reference-index',type=Path,help='可共用的參考檔事件日索引')
     p.add_argument('--local-history',type=Path,help='較早的 02 輸出根，或其依 UTC 日期排列的父目錄')
+    p.add_argument('--strict',action='store_true',help='保留診斷後對無效輸入、缺檔或未完成修訂回傳非零')
     p.add_argument('--require-normalization-report',action='store_true',help='明確指定 --ours 時也要求已完成的 02 報告')
     p.add_argument('--jobs', type=int, default=DEFAULT_JOBS, help='並行程序數上限（預設 %(default)s）')
     p.add_argument('--book-ticker-max-keys', type=int, default=DEFAULT_MAX_KEYS,
@@ -478,4 +499,24 @@ def main():
               reference_index=a.reference_index,local_history=a.local_history,require_normalization_report=a.require_normalization_report,
               jobs=a.jobs,book_ticker_max_keys=a.book_ticker_max_keys)
     print(json.dumps({'comparisons':len(r['results']),'report':str(Path(a.output)/'comparison.json')}))
+    if a.strict and strict_failures(r):
+        raise SystemExit(2)
+
+
+def strict_failures(report):
+    # 只有完整可用的雙側證據才能通過嚴格驗收，合法的雙側空窗可接受。
+    if not report['results'] or report['upstream']['status']!='complete':
+        return True
+    if any(v['status']!='compared' or v.get('strict_failed') for v in report.get('revisions',{}).values()):
+        return True
+    for row in report['results']:
+        if row['assessment'] not in ('compared','empty_window') or row.get('missing_reference_receive_dates'):
+            return True
+        if any(row.get(k) for k in ('only_ours_ids','only_tardis_ids','unmatched_ours_rows','unmatched_tardis_rows')):
+            return True
+        if row.get('shared_trade_ids')!=row.get('ids_with_matching_content'):
+            return True
+    return False
+
+
 if __name__=='__main__':main()

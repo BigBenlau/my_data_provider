@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 
 from common import utc
-from common.source_coverage import DAY_US, MARGIN_US
+from common.source_coverage import DAY_US, MARGIN_US, capture_end
 
 
 def days(start, end):
@@ -82,21 +82,12 @@ def upstream_summary(report, root):
                 inputs=[{k:v[k] for k in keys if k in v} for v in report.get('inputs',[])])
 
 
-def capture_end(item):
-    # 新版固定收數右界採不含終點；舊的 ended_us 保留最後一微秒。
-    end = item.get('capture_end_us_exclusive')
-    if end is not None:
-        return end
-    ended = item.get('ended_us')
-    return ended+1 if ended is not None else item.get('requested_receive_through_us')
-
-
 class CsvIdentityError(ValueError):
-    """列內交易所或商品與檔案身分不符。"""
+    """CSV 身分、格式或交付收據不符，保留舊例外介面。"""
     def __init__(self, detail):
         # 結構化診斷可跨參考索引快取以及差異匯出共用。
         self.detail = detail
-        super().__init__(f'CSV identity mismatch: {detail}')
+        super().__init__(f'CSV input mismatch: {detail}')
 
 
 class Scope:
@@ -188,13 +179,13 @@ class References:
         self.unknown_event_days = {}
         self.late = defaultdict(set)
         with closing(sqlite3.connect(cache,timeout=60)) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS event_files_v4(path TEXT PRIMARY KEY, signature TEXT, summary TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS event_files_v5(path TEXT PRIMARY KEY, signature TEXT, summary TEXT)')
 
     def scan(self, db, path, target):
         # 同一份 gzip 只需建一次日期索引，空檔仍可提供名義接收日的覆蓋資訊。
         sig = signature(path)
         name = str(path.resolve())
-        row = db.execute('SELECT summary FROM event_files_v4 WHERE path=? AND signature=?',(name,sig)).fetchone()
+        row = db.execute('SELECT summary FROM event_files_v5 WHERE path=? AND signature=?',(name,sig)).fetchone()
         self.signatures[path] = sig
         if row:
             summary,error,unknown = json.loads(row[0])
@@ -214,7 +205,7 @@ class References:
             # 錯誤身分列只用時間歸屬受影響日期；連日期也無法辨認時隔離該商品的同類型資料。
             self.invalid.setdefault(path,dict(detail,side='tardis'))
             try:
-                day = utc(int(row['timestamp']))
+                day = utc(int(row.get('timestamp')))
                 summary.setdefault(day,{})
             except (ValueError,TypeError,OSError,OverflowError):
                 self.unknown_event_days[path] = True
@@ -232,7 +223,7 @@ class References:
         if signature(path) != sig:
             raise ValueError(f'reference changed while indexing: {path}')
         with db:
-            db.execute('INSERT OR REPLACE INTO event_files_v4 VALUES(?,?,?)',(name,sig,json.dumps([summary,self.invalid.get(path),path in self.unknown_event_days])))
+            db.execute('INSERT OR REPLACE INTO event_files_v5 VALUES(?,?,?)',(name,sig,json.dumps([summary,self.invalid.get(path),path in self.unknown_event_days])))
         return summary
 
     def prepare(self, series):
@@ -248,7 +239,7 @@ class References:
                 for day,receipts in summary.items():
                     by_day[day].append(path)
                     for received_day,(first,last,earliest) in receipts.items():
-                        self.late[received_day].add((day,first,last,earliest))
+                        self.late[received_day].add((day,first,last,earliest,series))
         self.events[series] = by_day
 
     def selection(self, key, spans):

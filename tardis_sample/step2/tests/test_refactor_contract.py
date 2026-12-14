@@ -89,3 +89,67 @@ class RefactorContracts(unittest.TestCase):
             self.assertNotEqual(a.claim('new')['request_id'],job['request_id'])
             a.finish('old',job,True)
             self.assertEqual(a.db.execute('SELECT owner FROM jobs WHERE id=?',(job['id'],)).fetchone()[0],'new')
+
+    def test_overlap(self):
+        # 已驗證的兩份運行中前綴相交，普通多批次模式須拒絕。
+        result = cases.overlap(self.root)
+        self.assertEqual(result['one']['rows'],2)
+        self.assertIn('overlapping',result['both'])
+
+    def test_half_open_inputs(self):
+        # 包含式舊右界加一微秒，明確右界優先。
+        for left,valid in [({'ended_us':99},True),({'ended_us':100},False),
+                           ({'capture_end_us_exclusive':100,'ended_us':110},True),({},False)]:
+            with closing(cases.sqlite3.connect(':memory:')) as db:
+                journal = cases.norm.ReplayJournal(db)
+                runs = [('a',dict(left,started_us=1)),('b',dict(started_us=100,ended_us=120))]
+                if valid:
+                    journal.plan(runs)
+                else:
+                    with self.assertRaises(ValueError):
+                        journal.plan(runs)
+
+    def test_revision(self):
+        # Binance 的昨日成交不能採用其他交易所的歷史報告。
+        result = cases.revision(self.root)
+        self.assertEqual((result['status'],result['revision_pairs']),('needs_local_history',[]))
+
+    def test_csv_check(self):
+        # 兩列成交只保留一列、空檔與格式異常必須隔離。
+        result = cases.csv_check(self.root)
+        self.assertEqual(result['valid']['observed'],2)
+        for name in ('truncated','zero','extra','time'):
+            self.assertEqual(result[name]['assessment'],'invalid_input',name)
+            self.assertEqual(result[name]['invalid'],1)
+
+    def test_csv_corruption_and_strict(self):
+        # 參考壓縮檔截斷時仍有診斷，嚴格模式以非零結束。
+        import subprocess
+        import sys
+        import gzip
+        cases.csv_check(self.root)
+        ours = self.root/'ours'
+        member = next(ours.glob('*/trades/*.csv'))
+        member.write_text(member.read_text().replace('bad',str(cases.MID+1000)))
+        path = cases.csv_file(self.root/'ref',cases.MARKET,'trades','2024-01-02',cases.SYMBOL,[])
+        path.write_bytes(path.read_bytes()[:-4])
+        dest = self.root/'strict'
+        result = subprocess.run([sys.executable,'-B',cases.compare.__file__,'--strict','--ours',ours,
+                                 '--tardis',self.root/'ref','--date',cases.DATE,'--output',dest],capture_output=True)
+        self.assertNotEqual(result.returncode,0)
+        report = cases.read(dest/'comparison.json')
+        self.assertEqual(report['invalid_pairs'],1)
+        self.assertEqual(report['results'][0]['diagnostics'][0]['side'],'tardis')
+        with gzip.open(path,'wt') as f:
+            f.write(member.read_text().splitlines()[0]+'\n')
+        for value in ('short','nan','empty'):
+            data = member.read_text().splitlines()
+            if value=='short':
+                data[1] = data[1].rsplit(',',1)[0]
+            elif value=='nan':
+                data[1] = data[1].replace('100.000001','NaN')
+            else:
+                data[1] = data[1].replace(',buy,',',,').replace(',sell,',',,')
+            path.write_bytes(gzip.compress(('\n'.join(data)+'\n').encode()))
+            r = cases.compare.compare(ours,self.root/'ref',self.root/value,cases.MID,cases.END)
+            self.assertEqual(r['invalid_pairs'],1,value)
