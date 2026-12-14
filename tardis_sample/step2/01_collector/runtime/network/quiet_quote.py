@@ -1,4 +1,4 @@
-"""Binance GRT 現貨一檔長時間靜默時，在原連線及共用 REST 預算內核對。"""
+"""Binance 指定現貨一檔長時間靜默時，在原連線及共用 REST 預算內核對。"""
 import asyncio
 from decimal import Decimal, InvalidOperation
 import json
@@ -13,6 +13,16 @@ LIST_AFTER, REST_AFTER = 180, 300
 VERIFY_AGAIN, LIST_TIMEOUT = 10, 10
 QUIET = {'observing','listed_quiet','verified_quiet'}
 CHECKING = {'checking_subscription','checking_quote','quote_unavailable','awaiting_market','no_market_sample'}
+
+
+def probe_feed(config):
+    # 訂閱、排程、觀測、修復及交接共用此商品。明確設為空值可停用。
+    symbol = config.get('redundancy',config).get('quiet_quote_symbol','GRTUSDT')
+    if symbol is None:
+        return None
+    if not isinstance(symbol,str) or not symbol.isascii() or not symbol.isalnum() or symbol!=symbol.upper():
+        raise ValueError('quiet_quote_symbol must be an uppercase spot symbol or null')
+    return f'binance/{symbol}/bookTicker'
 
 
 def quiet_reason(raw, now, written, limit):
@@ -57,6 +67,8 @@ class SpotBookProbe:
     def __init__(self, worker, raw, session, candidate=lambda: False):
         # 每條現役及候選線各有自己的請求 ID、原生行情和檢查結果。
         self.worker,self.raw,self.session = worker,raw,session
+        self.symbol = probe_feed(getattr(worker,'config',{})).split('/')[1]
+        self.stream = self.symbol.lower()+'@bookTicker'
         self.started = time.time()
         self.candidate = candidate
         self.check = raw['quote_check'] = dict(session=session)
@@ -66,7 +78,7 @@ class SpotBookProbe:
         self.book = None
 
     def market(self, data):
-        # 真正收到 GRT 更新才重置靜默期限。比較時再核對這筆行情已持久化。
+        # 真正收到指定商品更新才重置靜默期限。比較時再核對這筆行情已持久化。
         self.book = [data.get(k) for k in ('b','B','a','A')]
         self.check.clear()
         self.check['session'] = self.session
@@ -80,7 +92,7 @@ class SpotBookProbe:
         if self.pending and obj['id']==self.request_id:
             result = obj.get('result')
             self.pending = None
-            if isinstance(result,list) and STREAM in result:
+            if isinstance(result,list) and self.stream in result:
                 self.check.update(listing='present',listed_at=time.time())
             else:
                 self.check['listing'] = 'missing' if isinstance(result,list) else 'rejected'
@@ -107,19 +119,19 @@ class SpotBookProbe:
         book,headers,cooldown = None,{},0
         endpoint = worker.config['rest']['binance']+'/ticker/bookTicker'
         try:
-            async with worker.rest_http.get(endpoint,params={'symbol':'GRTUSDT'},proxy=worker.proxy,
+            async with worker.rest_http.get(endpoint,params={'symbol':self.symbol},proxy=worker.proxy,
                     timeout=aiohttp.ClientTimeout(total=worker.config['rest_timeout'])) as response:
                 headers = dict(response.headers)
                 if response.status==200:
                     data = json.loads(await response.text())
                     keys = ('bidPrice','bidQty','askPrice','askQty')
-                    if isinstance(data,dict) and data.get('symbol')=='GRTUSDT' and prices(data,keys):
+                    if isinstance(data,dict) and data.get('symbol')==self.symbol and prices(data,keys):
                         book = [data[k] for k in keys]
                 elif response.status in (418,429):
                     cooldown = retry_after(response.headers.get('Retry-After'))
         except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
             pass
-        owned = await worker.schedule.call('finish_quote','GRTUSDT',claim,book,cooldown,headers)
+        owned = await worker.schedule.call('finish_quote',self.symbol,claim,book,cooldown,headers)
         return dict(at=claim['at'],book=book) if owned else None
 
     def compare(self, result, now):
@@ -150,7 +162,7 @@ class SpotBookProbe:
         since = max(last,now-REST_AFTER,
                     self.check.get('rest_at',0)+VERIFY_AGAIN if self.mismatch else 0)
         try:
-            result = await self.worker.schedule.call('claim_quote',self.worker.owner,'GRTUSDT',since)
+            result = await self.worker.schedule.call('claim_quote',self.worker.owner,self.symbol,since)
             if result is None:
                 # 另一席正在查詢或暫無配額時短暫等待，逾期才報診斷不可用。
                 if delivery==self.raw.get('last_delivery',0):

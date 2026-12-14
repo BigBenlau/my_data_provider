@@ -1,67 +1,11 @@
 """副本協議工具：批次拆分與原生事件識別；不建立價位狀態。"""
-import hashlib
-import json
-from datetime import datetime
-from decimal import Decimal
+from common.native import native_text, native_hash, trade_clock, native_clock
 from common.protocol import decode
 from ..network.transport import adapter
 from ...storage.raw import json_text
 
 
 RULE_VERSION = 3
-
-
-def native_text(value):
-    # 排序物件鍵；數字保持 JSON 數值型別及完整精度，陣列維持原順序。
-    # 以可重現的文字表示原生內容，供不同副本比較同一事件的摘要。
-    if isinstance(value, dict):
-        return '{' + ','.join(json.dumps(k) + ':' + native_text(value[k]) for k in sorted(value)) + '}'
-    if isinstance(value, (list, tuple)):
-        return '[' + ','.join(native_text(v) for v in value) + ']'
-    if isinstance(value, Decimal):
-        sign, digits, exponent = value.as_tuple()
-        if not any(digits):
-            return '0'
-        digits = ''.join(map(str, digits))
-        trimmed = digits.rstrip('0')
-        exponent += len(digits) - len(trimmed)
-        if exponent >= 0 and len(trimmed) + exponent < 5000:
-            return ('-' if sign else '') + trimmed + '0' * exponent
-        return ('-' if sign else '') + trimmed + 'e' + str(exponent)
-    return json.dumps(value, allow_nan=False)
-
-
-def native_hash(value):
-    # 大多數交易所以字串報價，標準編碼器可快速完成相同的排序。
-    # 標準 JSON 無法直接處理的精確數字改走精確序列化，再計算內容摘要。
-    try:
-        encoded = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
-    except TypeError:
-        encoded = native_text(value)
-    return hashlib.sha256(encoded.encode()).hexdigest()
-
-
-def trade_clock(record, value):
-    # 缺乏可信成交時鐘時仍按原生 ID 正常歸檔，不因診斷欄位拒絕整批。
-    try:
-        return native_clock(record,value)
-    except (KeyError,ValueError,TypeError,OverflowError,AttributeError):
-        return None
-
-
-def native_clock(record, value):
-    # 遲到告警只採用真正的成交時鐘，排除重連快照及 Coinbase 的歷史 last_match。
-    channel = record['channel']
-    if record['exchange'] in ('binance','binance-futures') and channel=='trade':
-        return value['t'],int(value['T'])*(1 if record.get('time_unit')=='us' else 1000)
-    if channel=='publicTrade':
-        return value['i'],int(value['T'])*1000
-    if channel in ('trades','trades-all') and 'tradeId' in value:
-        return value['tradeId'],int(value['ts'])*1000
-    if channel=='matches' and value.get('type')=='match':
-        return value['trade_id'],int(datetime.fromisoformat(value['time'].replace('Z','+00:00')).timestamp()*1e6)
-    if record['exchange']=='upbit' and channel=='trade' and value.get('stream_type')!='SNAPSHOT' and value.get('trade_timestamp'):
-        return value['sequential_id'],int(value['trade_timestamp'])*1000
 
 
 def atoms(record):

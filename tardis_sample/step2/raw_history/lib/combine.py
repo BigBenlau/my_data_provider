@@ -5,12 +5,11 @@ import heapq
 import sqlite3
 
 from common import LOG
+from common.native import key, WINDOW_US
 from common.protocol import classify, decode
 from .sources import records
 
-key = import_module("01_collector.runtime.network.transport").key
 Decoder = import_module("01_collector.runtime.replicas.replica_protocol").Decoder
-WINDOW_US = import_module("01_collector.storage.window").WINDOW_US
 
 
 def events(decoder, row, counts):

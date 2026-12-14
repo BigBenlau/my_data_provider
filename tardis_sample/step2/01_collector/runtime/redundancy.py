@@ -6,6 +6,7 @@ from threading import TIMEOUT_MAX
 from pathlib import Path
 from collections import defaultdict
 from common import STEP2_ROOT
+from common.native import fingerprint, stable_json, source_inventory
 from common.protocol import ADAPTERS, FAMILIES
 from .network.transport import COLLECTOR_ROOT, METADATA, adapter
 from ..collectors.binance import CONNECTION_DEFAULTS
@@ -23,18 +24,6 @@ DEFAULTS = {
 }
 
 
-def stable_json(value):
-    # 只正規化封裝與索引；原生 raw 字串不重新排版。
-    # 以排序過的鍵及固定分隔符產生字串，讓同內容重算可得相同輸入。
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
-
-
-def fingerprint(value):
-    # 用固定序列化建立設定或事件指紋，不使用不穩定的 Python hash。
-    # 回傳 SHA-256 十六進位字串，可跨程序比對同一份序列化內容。
-    return hashlib.sha256(stable_json(value).encode()).hexdigest()
-
-
 def code_version():
     # 啟動器與固定席位以採集程式指紋確認版本。
     # 先逐檔雜湊再合成總指紋，讓程序檢查載入的採集版本。
@@ -48,7 +37,7 @@ def code_hashes():
     for directory in ('collectors', 'runtime', 'storage', 'deploy'):
         paths.extend((COLLECTOR_ROOT / directory).rglob('*.py'))
     # 容器內執行的探針屬於採集版本；僅在主機讀 Docker 日誌的工具可獨立更新。
-    paths.extend(COLLECTOR_ROOT/'ops'/name for name in ('capture_health.py','ws_health.py','status.py','batch_docker.py'))
+    paths.extend(COLLECTOR_ROOT/'ops'/name for name in ('capture_health.py','ws_health.py','observations.py','status.py','batch_docker.py'))
     paths.extend(COLLECTOR_ROOT/'deploy'/name for name in ('compose.yaml','Dockerfile'))
     hashes = {str(path.relative_to(STEP2_ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
     for market in ADAPTERS:
@@ -103,6 +92,8 @@ def group_config(family, path=None, *, settings=None):
         raise ValueError('spool_capacity_wait_seconds must be a nonnegative supported timeout')
     if result['redundancy']['verify_seconds'] < 10 or result['redundancy']['match_events'] < 3:
         raise ValueError('handover requires at least 10 seconds and three common events')
+    from .network.quiet_quote import probe_feed
+    probe_feed(result)
     result['symbols'] = sorted({s for m in markets.values() for s in m['symbols']})
     result['config_hash'] = fingerprint(result)
     return result
@@ -174,14 +165,6 @@ def feed_groups(config):
             groups.append({'id': f'{prefix}/{index}', 'feeds': members,
                            'urls': list(urls), 'lookup': {f['symbol']: f for f in members}})
     return groups
-
-
-def source_inventory(config):
-    # 預建來源清單，讓安靜的清算與沒有收到資料的來源仍出現在狀態中。
-    # 鍵採用市場／商品／channel，便於將設定清單和實際收到的來源比較。
-    return {f'{market}/{symbol}/{channel}': dict(exchange=market, symbol=symbol, channel=channel)
-            for market, settings in config['market_settings'].items()
-            for symbol in settings['symbols'] for channel in settings['channels']}
 
 
 def identity(config):

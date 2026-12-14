@@ -8,7 +8,8 @@ import sys
 
 from common import configure_logging
 from common.segments import utc_day
-from .normalization import DEFAULT_BATCH_SIZE, REFERENCE_MAPPER, mapper_for, replay, time_window
+from .coordinator import DEFAULT_BATCH_SIZE, REFERENCE_MAPPER, mapper_for, replay
+from .input_plan import time_window
 
 
 def positive(value):
@@ -30,6 +31,16 @@ def paths_for(paths, families):
     raise ValueError('provide one parent directory or one path per exchange')
 
 
+def output_paths(args,families):
+    # 明確輸出路徑沿用舊介面，指定批名時統一使用 UTC 日目錄。
+    if not getattr(args,'batch',None):
+        return paths_for(args.output,families)
+    if not args.date or args.batch in ('.','..') or Path(args.batch).name!=args.batch:
+        raise ValueError('--batch requires --date and a single batch name')
+    root = Path(__file__).parent/'output'/args.batch/'daily'/args.date
+    return [root/family for family in families]
+
+
 def make_jobs(args):
     # 預先檢查重複交易所及輸出衝突，避免一個批次被執行兩次。
     # 回傳每個交易所對應的來源和目的地，供主程序分派工作。
@@ -37,7 +48,7 @@ def make_jobs(args):
     if len(families) != len(set(families)):
         raise ValueError('duplicate exchange')
     sources = paths_for(args.input, families)
-    outputs = paths_for(args.output, families)
+    outputs = output_paths(args,families)
     previous = paths_for(args.previous_input, families) if args.previous_input else [None] * len(families)
     inputs = sources + [p for p in previous if p is not None]
     if len(set(inputs)) != len(inputs):
@@ -71,7 +82,7 @@ def run_child(job, args):
     return family, json.loads(child.stdout)
 
 
-def main():
+def parse_args():
     # 同一組可省略的事件時間窗同時適用每個交易所，單家保留舊的 stdout 結構。
     # 解析交易所、時間窗與並行數，再依市場數目選擇執行方式。
     configure_logging()
@@ -79,7 +90,9 @@ def main():
     parser.add_argument('--exchange', required=True, action='extend', nargs='+', choices=sorted(REFERENCE_MAPPER))
     parser.add_argument('--input', required=True, action='extend', nargs='+', type=Path)
     parser.add_argument('--previous-input', action='extend', nargs='+', type=Path, help='交接前已停止的同交易所 run')
-    parser.add_argument('--output', required=True, action='extend', nargs='+', type=Path)
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument('--batch',help='新批次名稱，搭配 --date 使用')
+    destination.add_argument('--output', action='extend', nargs='+', type=Path)
     parser.add_argument('--jobs', type=positive, default=2, help='多家交易所同時執行的程序上限（預設 2）')
     parser.add_argument('--binance-workers', type=positive, default=1, help='每個 Binance 重播的商品處理程序數（預設 1）')
     parser.add_argument('--batch-size', type=positive, default=DEFAULT_BATCH_SIZE, help='每批提交的原始紀錄數')
@@ -91,7 +104,12 @@ def main():
     parser.add_argument('--start-us', type=int, help='事件時間下限（含），單位為 epoch 微秒')
     parser.add_argument('--end-us', type=int, help='事件時間上限（不含），單位為 epoch 微秒')
     parser.add_argument('--worker-summary', action='store_true', help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def main():
+    # 先驗證路徑和選版，再交給單一或多家交易所重播。
+    args = parse_args()
     try:
         time_window(args.start_us, args.end_us, args.date)
         jobs = make_jobs(args)

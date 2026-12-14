@@ -1,10 +1,10 @@
 """交接只採用現役連線的行情證據。整席重啟仍由獨立探針作更嚴格的判定。"""
 import time
 
-from ..ops.status import seat_reason
+from ..ops.observations import seat_reason
 from ..ops.ws_health import RECONNECT_GRACE_SECONDS, SLOTS, activity, periodic, snapshot
 from ..runtime.network.transport import key
-from ..runtime.network.quiet_quote import FEED
+from ..runtime.network.quiet_quote import probe_feed
 from ..runtime.redundancy import configured_feeds
 from ..runtime.state import read
 
@@ -48,7 +48,7 @@ def evidence(config, feed, state, measured, now):
     reason = seat_reason(config,dict(state,feeds={name:lane}),feed,now)
     if reason=='quiet':
         return 'control'
-    proven_quiet = name==FEED and reason in ('listed_quiet','verified_quiet')
+    proven_quiet = name==probe_feed(config) and reason in ('listed_quiet','verified_quiet')
     if not proven_quiet and reason not in ('healthy','silent'):
         return reason
     if not 0<lane['durable']<=state['written']:

@@ -10,36 +10,13 @@ from common import LOG
 from common.protocol import FAMILIES
 from ..runtime.redundancy import COLLECTOR_ROOT, feed_groups
 from ..runtime.network.transport import key
-from ..runtime.network.quiet_quote import CHECKING, FEED, QUIET, quiet_reason
+from ..runtime.network.quiet_quote import CHECKING, probe_feed, QUIET
 from ..runtime.state import read, read_deployment
 from ..storage.segments.cohorts import archive_root
 from . import batch_docker as engine
 from .capture_health import archive_issues
-from .ws_health import SLOTS, activity, feed_snapshot, periodic, silence, worker_state
-
-
-def seat_reason(cfg, state, feed, now):
-    # 心跳與傳輸只證明通道可用，行情另外核對本 session 的寫盤收據。
-    raw = state.get('feeds',{}).get(key(feed),{})
-    if state.get('draining') or not 0<=now-state.get('updated',0)<=cfg['redundancy']['worker_timeout']:
-        return 'worker_stale'
-    if not raw.get('connected') or not raw.get('subscribed'):
-        return 'unconfirmed'
-    limit = silence(cfg,feed)
-    if not limit:
-        return 'quiet' if 0<=now-activity(raw)<=60 else 'control_stale'
-    if key(feed)==FEED:
-        reason = quiet_reason(raw,now,state.get('written',0),limit)
-        if reason:
-            return reason
-    last = max(activity(raw),(raw.get('last_data_us') or 0)/1e6,(raw.get('session_started_us') or 0)/1e6)
-    if 'last_activity_us' in raw and not periodic(feed) and now-last>75:
-        return 'control_stale'
-    if not 0<raw.get('durable',0)<=state.get('written',0):
-        return 'awaiting_disk' if raw.get('last_delivery') else 'silent'
-    if not 0<=now-raw.get('durable_us',0)/1e6<=limit:
-        return 'silent'
-    return 'healthy'
+from .ws_health import SLOTS, worker_state
+from .observations import activity, feed_snapshot, periodic, silence, seat_reason
 
 
 def coverage(cfg, states, now):
@@ -51,7 +28,7 @@ def coverage(cfg, states, now):
             reasons = {slot:seat_reason(cfg,states[slot],feed,now) for slot in SLOTS}
             values = set(reasons.values())
             good = sum(v in ('healthy','quiet') for v in reasons.values())
-            if key(feed)==FEED and values & (QUIET|CHECKING):
+            if key(feed)==probe_feed(cfg) and values & (QUIET|CHECKING):
                 if values<=QUIET:
                     label = 'quiet'
                 elif 'healthy' in values or values & {'listed_quiet','verified_quiet'} and values - QUIET - CHECKING:

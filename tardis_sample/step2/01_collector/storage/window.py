@@ -6,7 +6,7 @@ from common.protocol import decode
 from common.segments import open_sealed
 from common.legacy_archive import References, continuous_segment
 
-WINDOW_US = 600_000_000
+from common.native import WINDOW_US
 
 
 class WindowIndex:

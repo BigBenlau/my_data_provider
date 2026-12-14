@@ -2,7 +2,7 @@
 from collections import Counter
 from common import BBO, dec, encode
 from common.protocol import classify, decode
-from .normalization import Side, invalid_payload
+from .books.core import Side, invalid_payload
 
 SPOT = ('trades', 'quotes', 'book_ticker')
 RESET = ('disconnected', 'session_end', 'book_gap')

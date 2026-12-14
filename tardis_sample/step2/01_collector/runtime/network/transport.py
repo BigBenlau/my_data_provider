@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 
 from common import STEP2_ROOT
+from common.native import key
 from common.protocol import ADAPTERS
 
 COLLECTOR_ROOT = STEP2_ROOT / '01_collector'
@@ -48,10 +49,6 @@ def decode_frame(raw, **json_options):
         raise
 
 
-def key(feed):
-    # 產生 market/symbol/channel 的穩定識別字，供狀態與日誌共同使用。
-    # 同一市場與商品的不同來源會有不同鍵值，避免混用健康統計。
-    return '/'.join(feed[k] for k in ('exchange', 'symbol', 'channel'))
 def reason(exc):
     # 保留例外類型、訊息、errno 與原因鏈，方便區分網路與協議故障。
     # 將例外整理成可寫入 JSON 的物件，供重連日誌及 manifest 使用。

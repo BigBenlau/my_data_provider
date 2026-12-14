@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from common.contracts import cohort, publish_prefix
+from common.native import fingerprint, stable_json
 from common import LOG, utc
 from common.raw_reader import continuous_snapshot
 from .combine import WINDOW_US, boundaries, combine
@@ -16,7 +17,7 @@ from .inventory import read, relative
 from .report import edges
 from .sources import records
 
-redundancy = import_module('01_collector.runtime.redundancy')
+
 state = import_module('01_collector.runtime.state')
 archive = import_module('01_collector.storage.archive.channels')
 
@@ -36,7 +37,7 @@ def configuration(sources):
                 target[name] = sorted(set(target[name]) | set(options[name]))
     config = dict(family=sources[0].info['exchange'], markets=sorted(markets), market_settings=settings,
                   symbols=sorted({s for entry in settings.values() for s in entry['symbols']}))
-    config['config_hash'] = redundancy.fingerprint(config)
+    config['config_hash'] = fingerprint(config)
     return config
 
 
@@ -53,7 +54,7 @@ def block(root, db, rows, first):
             if day not in members:
                 members[day] = archive.DailyMember(root, db, day, expected)
                 stack.callback(members[day].close)
-            line = redundancy.stable_json(row).encode() + b'\n'
+            line = stable_json(row).encode() + b'\n'
             members[day].add(expected, line, row)
             sha.update(line)
             size += len(line)

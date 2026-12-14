@@ -27,7 +27,7 @@ class Partition:
     def __init__(self, state, stats, root, run_id, dest, incoming, start, end, batch_size):
         # 每席有自己的成交索引，跨 run 保留同一商品的 ID 與交接來源。
         from .mappers.binance import Mapper
-        from .normalization import Output
+        from .csv_output import Output
         self.db = sqlite3.connect(state)
         self.db.execute('PRAGMA temp_store=FILE')
         self.metrics = sqlite3.connect(stats)
@@ -69,7 +69,7 @@ def start_partition(*args):
 
 def process_batch(batch):
     # 同一商品的行情、重連、快照和增量照提交順序走原來的 mapper。
-    from .normalization import consume_record
+    from .mapping import consume_record
     previous = partition.writer.total
     for position, record in batch:
         partition.reader.at = position

@@ -17,7 +17,7 @@ from .replicas.replica_protocol import subscription, classify_group, atoms
 from .network.rest_schedule import Schedule
 from .network.ws_rotation import GroupLines
 from .heartbeat import Pulse
-from .network.quiet_quote import FEED
+from .network.quiet_quote import probe_feed
 from .network.capture_probe import sample
 
 
@@ -296,7 +296,7 @@ class Worker:
         async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0), timeout=timeout) as self.ws_http:
             # 純 WebSocket 訂閱只需要行情連線池。
             rest = (aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=10), timeout=timeout)
-                    if self.schedule.has_rest_jobs or FEED in self.stats else nullcontext())
+                    if self.schedule.has_rest_jobs or probe_feed(self.config) in self.stats else nullcontext())
             async with rest as self.rest_http:
                 await self.lifecycle()
 

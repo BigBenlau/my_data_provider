@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """將 OKX V5 的現有公開來源轉成 okex 與 okex-swap 的 Tardis CSV。"""
 from common import dec
-from ..normalization import invalid_payload
+from ..books.core import invalid_payload
 from ..market_mapping import NativeMapper, OrderBook, SPOT, best_row, milliseconds
 
 

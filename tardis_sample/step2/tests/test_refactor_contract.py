@@ -221,3 +221,78 @@ class RefactorContracts(unittest.TestCase):
                 [('depth@0ms',1,8),('depthSnapshot',2,5),('depthSnapshot',6,10)]]
         scope = cases.compare.Scope(dict(inputs=[dict(source_intervals=rows)]),{},{},0,10)
         self.assertEqual(scope.intervals(key,0,10),[[2,5],[6,8]])
+
+    def test_daily_paths_and_ambiguity(self):
+        # 舊版日期在 family 後，新版日期在 family 前。兩版同時存在須明確選定。
+        report = dict(status='complete',family='binance',utc_date=cases.DATE,inputs=[])
+        for name in ('merged/binance/2024-01-01','daily/2024-01-01/binance'):
+            folder = self.root/name
+            folder.mkdir(parents=True)
+            cases.publish(folder/'normalization_report.json',report)
+            if name.startswith('merged'):
+                self.assertEqual(cases.compare.daily_ours(cases.DATE,'binance',self.root),folder)
+        with self.assertRaises(ValueError):
+            cases.compare.daily_ours(cases.DATE,'binance',self.root)
+        cases.publish(folder/'normalization_report.json',dict(report,family='bybit'))
+        with self.assertRaises(ValueError):
+            cases.compare.daily_ours(cases.DATE,'binance',self.root)
+
+    def test_dual_coverage(self):
+        # 同一成交 ID 內容不同，分開計算 ID、內容與本地方向的覆蓋。
+        pair = dict(exchange='bybit',type='trades',shared_trade_ids=2,ids_with_matching_content=1,
+                    only_ours_ids=2,only_tardis_ids=0,assessment='compared',missing_reference_receive_dates=[],
+                    ours=dict(rows=4,exists=True),tardis=dict(rows=2,exists=True))
+        stats, = cases.compare.aggregate([pair])
+        self.assertEqual((stats['local'],stats['reference'],stats['matched']),(4,2,2))
+        self.assertEqual((stats['local_coverage'],stats['reference_coverage'],stats['content_agreement']),(0.5,1,0.5))
+
+    def test_configurable_probe(self):
+        # 僅指定現貨一檔可獲靜默探測待遇，預設維持 GRT。
+        quiet = import_module('01_collector.runtime.network.quiet_quote')
+        self.assertEqual(quiet.probe_feed({}),quiet.FEED)
+        cfg = dict(redundancy=dict(quiet_quote_symbol='BTCUSDT'))
+        self.assertEqual(quiet.probe_feed(cfg),'binance/BTCUSDT/bookTicker')
+        self.assertIsNone(quiet.probe_feed(dict(quiet_quote_symbol=None)))
+
+    def test_new_cli_and_exchange_identity(self):
+        # 舊版與新版路徑解析均由 02 報告中的交易所及事件時窗確定。
+        from types import SimpleNamespace
+        import subprocess
+        import sys
+        cli = import_module('02_normalize_tardis.replay_cli')
+        args = SimpleNamespace(batch='new',date=cases.DATE)
+        self.assertEqual(cli.output_paths(args,['binance'])[0].parts[-5:],
+                         ('output','new','daily',cases.DATE,'binance'))
+        folder = self.root/'batch/daily'/cases.DATE/'binance'
+        cases.raw_fixture(self.root/'input',[cases.trade(1,1000)],cases.config())
+        cases.window(self.root/'input',folder)
+        command = [sys.executable,'-B',cases.compare.__file__,'--date',cases.DATE,'--tardis',folder,
+                   '--output',self.root/'out','--jobs','1']
+        wrong = subprocess.run(command+['--ours',folder,'--exchange','bybit'],capture_output=True)
+        self.assertNotEqual(wrong.returncode,0)
+        subprocess.run(command+['--normalized-root',self.root,'--exchange','binance'],check=True,capture_output=True)
+        r = cases.read(self.root/'out/comparison.json')
+        self.assertEqual(r['results'][0]['shared_trade_ids'],1)
+        self.assertIn('quality',r)
+        self.assertIn('03_compare/engine.py',r['implementation_sha256'])
+
+    def test_stage_dependencies(self):
+        # 正式模組頂層匯入應能拓撲排序，共用契約亦不可依賴任何階段。
+        import ast
+        from graphlib import TopologicalSorter
+        from importlib.util import resolve_name
+        graph = TopologicalSorter()
+        for stage in ('01_collector','02_normalize_tardis','03_compare','common','raw_history'):
+            for path in (cases.ROOT/stage).rglob('*.py'):
+                if set(path.parts)&{'tests','output'}:
+                    continue
+                parts = path.relative_to(cases.ROOT).with_suffix('').parts
+                name = '.'.join(parts)
+                for item in ast.parse(path.read_text()).body:
+                    if not isinstance(item,ast.ImportFrom):
+                        continue
+                    dep = resolve_name('.'*item.level+(item.module or ''),'.'.join(parts[:-1]))
+                    graph.add(name,dep)
+                    if stage=='common':
+                        self.assertFalse(dep.startswith(('01_collector','02_normalize_tardis','03_compare')))
+        self.assertGreater(len(list(graph.static_order())),80)

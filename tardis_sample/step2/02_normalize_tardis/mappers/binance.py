@@ -7,7 +7,7 @@ import json
 from common import BBO, TYPES, dec, encode, micros
 from common.protocol import validate
 from ..books.forks import Branches
-from ..normalization import BookError, Side, invalid_payload
+from ..books.core import BookError, Side, invalid_payload
 
 class Book:
     """單一 snapshot 世代的 Binance L2 狀態，包含快照前增量緩存及序號接合。"""

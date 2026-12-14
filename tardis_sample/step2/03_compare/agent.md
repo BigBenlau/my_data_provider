@@ -16,7 +16,7 @@
 python3 03_compare/03_compare_tardis.py
 ```
 
-換日期或交易所時用 `--date`、`--exchange` 覆寫。程式從批次的 `daily/<日期>/<交易所>` 與 `sample-<日期>-*/<交易所>` 查找具有 02 報告的目錄。設定的 `PREFERRED_SAMPLE` 屬於該日時優先使用，其餘日期選取唯一符合的目錄。有多份可用 `--ours` 指定。每次執行的報告位於 `03_compare/output/<批次>/<起始事件日>/<交易所>/<UTC 啟動時間>/comparison.json`。指定 `--output` 可使用自己的新目錄。
+換日期或交易所時用 `--date`、`--exchange` 覆寫。程式從批次的 `daily/<日期>/<交易所>` 與 `sample-<日期>-*/<交易所>` 查找具有 02 報告的目錄。也支援 `--normalized-root` 指定批次或舊 `merged/<交易所>/<日期>` 根目錄，驗證報告內的交易所和時窗。有多份時必須用 `--ours` 指定。每次執行的報告位於 `03_compare/output/<批次>/<起始事件日>/<交易所>/<UTC 啟動時間>/comparison.json`。指定 `--output` 可使用自己的新目錄。
 
 比較五家同一天的全部 channel 時可逐家執行。
 

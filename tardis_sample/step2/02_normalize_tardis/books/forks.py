@@ -1,7 +1,7 @@
 """單一 USD-M 快照世代的分岔證明。平時只記錄每次修改前的稀疏價位。"""
 from collections import deque
 from common import dec
-from ..normalization import BookError
+from .core import BookError
 
 
 class Branches:

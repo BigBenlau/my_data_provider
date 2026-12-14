@@ -83,6 +83,8 @@ done
 
 ### 採集期間處理前一天
 
+`--batch NAME --date DAY` 寫入 `output/NAME/daily/DAY/<family>`，每個版本使用新名稱。指定 `--output PATH` 仍沿用原目錄，03 以 `--ours PATH` 讀取。事件右界預設選第一份滿足 120 秒接收餘量的收據，`--as-of latest` 主動補入遲到資料，`--as-of-seq N` 在單一連續歸檔釘選正式序號。詳見[契約與驗收](../review/ACCEPTANCE.md)。
+
 在 `tardis_sample/step2` 下執行。選擇交易所即可。下例會寫出前一個 **UTC 事件日** 的 Tardis CSV。
 
 ```bash
@@ -91,7 +93,7 @@ EXCHANGE=binance
 DAY=$(python3 -c 'from datetime import datetime, timedelta, timezone; print(datetime.now(timezone.utc).date() - timedelta(days=1))')
 python3 02_normalize_tardis/02_normalize_tardis.py --exchange "$EXCHANGE" --date "$DAY" \
   --input "01_collector/output/raw/$RUN_ID/$EXCHANGE" \
-  --output "02_normalize_tardis/output/$RUN_ID/$EXCHANGE/$DAY"
+  --batch "replay-$DAY"
 ```
 
 02 會在啟動時固定已封存的末筆 `seq`，記錄在 `normalization_report.json` 的 `inputs[].sealed_through_seq`。它從歸檔起點重播到該序號，使用午夜前的快照、深度及 ticker 狀態，只輸出指定事件日。耗時取決於要預熱的歷史長度。`--input` 請指定交易所批次根目錄，以便讀取跨日歸檔。01 原生 JSONL 的分日依接收時間，因此午夜附近同一筆成交可落在不同的 01 和 02 日期。
