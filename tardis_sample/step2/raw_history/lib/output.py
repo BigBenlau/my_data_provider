@@ -3,12 +3,13 @@ from importlib import import_module
 from collections import Counter
 from contextlib import closing, ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
 import time
 
-from common.contracts import cohort, publish_prefix
+from common.contracts import digest, cohort, publish_prefix
 from common.native import fingerprint, stable_json
 from common import LOG, utc
 from common.raw_reader import continuous_snapshot
@@ -111,6 +112,23 @@ def source_history(sources):
     return result
 
 
+def replay_warnings(root, report):
+    # 大型重播必須連同完整附檔逐筆審核，超過內嵌範例的失效快照不能略過。
+    detail = report.get('warning_detail')
+    if not detail:
+        yield from report['recovery_warnings']
+        return
+    path = root/'recovery_warnings.jsonl'
+    if detail['path']!=path.name or digest(path)!=detail['sha256']:
+        raise ValueError('history warning digest mismatch')
+    count = 0
+    with path.open(encoding='utf-8') as f:
+        for count,line in enumerate(f,1):
+            yield json.loads(line)
+    if count!=report['warning_count'] or count!=detail['rows']:
+        raise ValueError('history warning count mismatch')
+
+
 def verify_replay(root, family, n):
     # 歷史版本先以正式 02 讀完，缺少舊快照請求證據或原文守恆失敗不得發布。
     norm = import_module('02_normalize_tardis.normalization')
@@ -118,7 +136,7 @@ def verify_replay(root, family, n):
         r = norm.replay(norm.mapper_for(family),root,Path(temp)/'check')
         if r['raw_records']!=n or r['status']=='failed':
             raise ValueError('history replay failed')
-        for warning in r['recovery_warnings']:
+        for warning in replay_warnings(Path(temp)/'check',r):
             if warning.get('channel')=='depthSnapshot' and warning.get('reason')=='invalid payload':
                 raise ValueError('unusable depth snapshot in history')
         return dict(status=r['status'],rows=sum(r['rows'].values()),issues=r['mapper_issues'],warnings=r['warning_count'])

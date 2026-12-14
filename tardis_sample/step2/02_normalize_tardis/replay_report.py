@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from common.contracts import csv_receipts, source_intervals
+from common.contracts import csv_receipts, source_intervals, digest
 from common import LOG, utc
 from common.source_coverage import capture_end, expected_sources, DAY_US, MARGIN_US
 
@@ -31,6 +31,11 @@ class ReplayJournal:
         self.db = db
         self.selection = {}
         self.root = None
+        self.targets = {}
+        self.selected = ''
+        self.warning_reasons = Counter()
+        self.missing = 0
+        self.merge_counts = {}
         self.warning_count = 0
         self.source_counts = Counter()
         self.fallback_counts = Counter()
@@ -41,10 +46,10 @@ class ReplayJournal:
             CREATE TABLE runs(path TEXT UNIQUE, started INTEGER, ended INTEGER, manifest TEXT, input TEXT);
             CREATE INDEX run_order ON runs(started,path);
             CREATE TABLE warnings(payload TEXT);
-            CREATE TABLE source_counts(run,day,market,symbol,channel,n, PRIMARY KEY(run,day,market,symbol,channel));
+            CREATE TABLE source_counts(scope,run,day,market,symbol,channel,n, PRIMARY KEY(scope,run,day,market,symbol,channel));
             CREATE TABLE time_fallbacks(run,day,market,symbol,target,n, PRIMARY KEY(run,day,market,symbol,target));
-            CREATE TABLE late_days(day,market,symbol,target,first_received_us,last_received_us,n,
-                                   PRIMARY KEY(day,market,symbol,target));
+            CREATE TABLE late_days(scope,day,market,symbol,target,first_received_us,last_received_us,n,
+                                   PRIMARY KEY(scope,day,market,symbol,target));
             CREATE TABLE files(path TEXT PRIMARY KEY, count INTEGER, low INTEGER, high INTEGER);
         ''')
 
@@ -55,6 +60,11 @@ class ReplayJournal:
         LOG.warning('event=normalization_warning %s', payload)
         self.db.execute('INSERT INTO warnings VALUES (?)', (payload,))
         self.warning_count += 1
+        reason = warning.get('reason','unknown')
+        self.warning_reasons[reason] += 1
+        if reason=='sequence gap' and self.missing is not None:
+            a,b = warning.get('first_seq'),warning.get('last_seq')
+            self.missing = self.missing+b-a+1 if type(a) is int and type(b) is int and a<=b else None
 
     def plan(self, runs, *, handover=False):
         # 磁碟排序 manifest，一次只取一份大型 health；相同開始時間依路徑排序。
@@ -67,9 +77,14 @@ class ReplayJournal:
             self.db.execute('CREATE TABLE incoming_files(path TEXT PRIMARY KEY, count INTEGER, low INTEGER, high INTEGER)')
         self.run_order = 'rowid' if handover else 'started,path'
         previous = None
-        for index,(start,end) in enumerate(self.db.execute('SELECT started,ended FROM runs ORDER BY started,path')):
+        open_tail = False
+        for index,(start,end,payload) in enumerate(self.db.execute('SELECT started,ended,manifest FROM runs ORDER BY started,path')):
             if not handover and index and (previous is None or start < previous):
                 raise ValueError('overlapping runs require explicit replica merging; unsupported')
+            if not handover and open_tail:
+                raise ValueError('cannot establish order after a running archive')
+            # 已驗證接收水位只能證明已知的交集，不能充當前一個活動批次的最終右界。
+            open_tail = json.loads(payload).get('status')=='running'
             previous = end
         self.db.commit()
 
@@ -122,13 +137,22 @@ class ReplayJournal:
 
     def count_source(self, market, symbol, channel, local):
         # 原生收訊依接收日計數，暖機窗口和事件列分母分別保存。
-        self.source_counts[(self.current,local//DAY_US,market,symbol,channel)] += 1
+        day = local//DAY_US
+        for scope in self.windows(local,day):
+            self.source_counts[scope,self.current,day,market,symbol,channel] += 1
         if len(self.source_counts) >= 256:
             self.flush_sources()
 
+    def windows(self, local, day):
+        # 接收日的前後兩分鐘可能同時屬於相鄰修訂的統計區間。
+        if not self.targets:
+            return ('',)
+        return [self.targets[d][0] for d in (day-1,day,day+1) if d in self.targets and
+                d*DAY_US-MARGIN_US<=local<self.targets[d][1]+MARGIN_US]
+
     def flush_sources(self):
         # 限制活躍統計大小，跨批或跨 run 的來源以鍵值累積。
-        self.db.executemany('INSERT INTO source_counts VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
+        self.db.executemany('INSERT INTO source_counts VALUES(?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
                             ((*key,n) for key,n in self.source_counts.items()))
         self.source_counts.clear()
         self.db.executemany('INSERT INTO time_fallbacks VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
@@ -146,18 +170,30 @@ class ReplayJournal:
         stamp, local = row['timestamp'], row['local_timestamp']
         if start is None or end is None or not start <= local < end+MARGIN_US:
             return
+        if self.targets:
+            for number in (local//DAY_US-1,local//DAY_US):
+                if number in self.targets:
+                    name,limit = self.targets[number]
+                    if stamp<number*DAY_US<=local<limit+MARGIN_US:
+                        self.late_for(name,row,target,number*DAY_US)
+            return
         if stamp>=start:
             return
+        self.late_for('',row,target,start)
+
+    def late_for(self, scope, row, target, start):
+        # 同一筆遲到可以屬於不同修訂水位，計數按請求窗口隔離。
+        stamp,local = row['timestamp'],row['local_timestamp']
         cutoff = (stamp//DAY_US+1)*DAY_US if stamp//DAY_US<start//DAY_US else stamp
         if local<cutoff+MARGIN_US:
             return
         day = utc(stamp)
         self.revision_days.add(day)
-        self.save_late([(day,row['exchange'],row['symbol'],target,local,local,1)])
+        self.save_late([(scope,day,row['exchange'],row['symbol'],target,local,local,1)])
 
     def save_late(self, rows):
         # 同日同來源可由多個 run 或工作批次反覆觀察，保留完整接收範圍。
-        self.db.executemany('INSERT INTO late_days VALUES(?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET '
+        self.db.executemany('INSERT INTO late_days VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET '
                             'first_received_us=min(first_received_us,excluded.first_received_us),'
                             'last_received_us=max(last_received_us,excluded.last_received_us),n=n+excluded.n', rows)
 
@@ -175,8 +211,9 @@ class ReplayJournal:
         # 子程序各自擁有唯一商品，串流併入統計。跨 run 同檔及遲到日須繼續累加。
         with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as source:
             self.save_file_rows(source.execute('SELECT * FROM files'), incoming)
-            for table in ('source_counts', 'time_fallbacks'):
-                self.db.executemany(f'INSERT INTO {table} VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
+            for table,n in (('source_counts',7),('time_fallbacks',6)):
+                args = ','.join('?'*n)
+                self.db.executemany(f'INSERT INTO {table} VALUES({args}) ON CONFLICT DO UPDATE SET n=n+excluded.n',
                                     source.execute(f'SELECT * FROM {table}'))
             self.save_late(source.execute('SELECT * FROM late_days'))
             self.revision_days.update(day for day, in source.execute('SELECT DISTINCT day FROM late_days'))
@@ -184,25 +221,26 @@ class ReplayJournal:
     def sections(self, summary=False):
         # 每個元素是單筆已編碼的 JSON；寫報告與輸出 CLI 摘要都毋須載入全部路徑。
         # 依序產生逐檔計數、來源資訊及警告等報告區段。
-        rows = self.db.execute('SELECT path,count FROM files ORDER BY rowid')
+        pattern = f'*/*/{self.selected}_*.csv' if self.selected else '*'
+        rows = self.db.execute('SELECT path,count FROM files WHERE path GLOB ? ORDER BY rowid',(pattern,))
         yield 'rows', '{', (f'{json.dumps(path)}: {count}' for path, count in rows)
         if not summary:
             if self.root is not None:
                 yield 'csv_receipts','{',csv_receipts(self.root,self.db)
-            ranges = self.db.execute('SELECT path,low,high FROM files ORDER BY rowid')
+            ranges = self.db.execute('SELECT path,low,high FROM files WHERE path GLOB ? ORDER BY rowid',(pattern,))
             yield 'timestamp_ranges', '{', (f'{json.dumps(path)}: [{low}, {high}]' for path, low, high in ranges)
-            counts = self.db.execute('SELECT run,day,market,symbol,channel,n FROM source_counts ORDER BY run,day,market,symbol,channel')
+            counts = self.db.execute('SELECT run,day,market,symbol,channel,n FROM source_counts WHERE scope=? ORDER BY run,day,market,symbol,channel',(self.selected,))
             yield 'raw_source_counts', '[', (json.dumps(dict(run=r,receive_date=utc(d*DAY_US),exchange=m,symbol=s,
                                                             channel=c,rows=n)) for r,d,m,s,c,n in counts)
-            fallbacks = self.db.execute('SELECT run,day,market,symbol,target,n FROM time_fallbacks ORDER BY run,day,market,symbol,target')
+            fallbacks = self.db.execute('SELECT run,day,market,symbol,target,n FROM time_fallbacks WHERE day GLOB ? ORDER BY run,day,market,symbol,target',(self.selected or '*',))
             yield 'receive_time_fallbacks', '[', (json.dumps(dict(run=r,date=d,exchange=m,symbol=s,type=t,rows=n))
                                                   for r,d,m,s,t,n in fallbacks)
-            late = self.db.execute('SELECT day,market,symbol,target,last_received_us,n FROM late_days ORDER BY day,market,symbol,target')
+            late = self.db.execute('SELECT day,market,symbol,target,last_received_us,n FROM late_days WHERE scope=? ORDER BY day,market,symbol,target',(self.selected,))
             yield 'late_event_days', '[', (json.dumps(dict(date=d,exchange=m,symbol=s,type=t,last_received_us=l,rows=n))
                                            for d,m,s,t,l,n in late)
             inputs = self.db.execute(f'SELECT input FROM runs WHERE input IS NOT NULL ORDER BY {self.run_order}')
             yield 'inputs', '[', (row[0] for row in inputs)
-            warnings = self.db.execute('SELECT payload FROM warnings ORDER BY rowid')
+            warnings = self.db.execute('SELECT payload FROM warnings ORDER BY rowid LIMIT ?',(100 if self.warning_count>1000 else -1,))
             yield 'recovery_warnings', '[', (row[0] for row in warnings)
 
     def dump(self, stream, fields, summary=False):
@@ -220,10 +258,25 @@ class ReplayJournal:
             stream.write('}' if opening == '{' else ']')
         stream.write('}\n' if summary else '\n}\n')
 
+    def details(self, path):
+        # 明細由暫存庫串流寫出，摘要保存所有原因計數、缺失數量和可核對摘要。
+        target = path.with_name('recovery_warnings.jsonl')
+        temp = target.with_suffix('.tmp')
+        with temp.open('w',encoding='utf-8') as f:
+            for payload, in self.db.execute('SELECT payload FROM warnings ORDER BY rowid'):
+                f.write(payload+'\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp,target)
+        return dict(path=target.name,rows=self.warning_count,sha256=digest(target),reasons=dict(self.warning_reasons),
+                    missing_sequence_records=self.missing,inline_examples=100)
+
     def publish(self, path, report):
         # 先完整寫至同目錄暫存檔，再原子發布報告。
         # fsync 確認內容落盤後才執行 replace，寫入中途失敗時仍能讀到舊報告。
         self.root = path.parent
+        if self.warning_count>1000:
+            report = dict(report,warning_detail=self.details(path))
         temporary = path.with_suffix('.json.tmp')
         with temporary.open('w', encoding='utf-8') as stream:
             self.dump(stream, report)

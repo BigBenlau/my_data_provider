@@ -17,10 +17,13 @@ class Output:
         self.total = 0
         self.journal = journal
         self.incoming = incoming
+        self.days = {d for d,_ in journal.targets.values()}
 
     def ensure(self, market, symbol, day):
         # 先建立當日表頭，讓有採集來源但未發生清算的日期仍有清算檔案。
         # 同一市場與商品在同一天只初始化一次，之後資料追加到既有表頭下方。
+        if self.days and day not in self.days:
+            return
         key = market, symbol, day
         if key in self.groups:
             self.groups.move_to_end(key)
@@ -42,6 +45,8 @@ class Output:
     def write(self, target, row, day):
         # 依事件時間分檔，保留十進位精度，並分別記下最早及最晚時間。
         # CSV 的日期由 timestamp 決定，local_timestamp 仍保存原始接收微秒。
+        if self.days and day not in self.days:
+            return
         market, symbol = row['exchange'], row['symbol']
         timestamp = row['timestamp']
         self.ensure(market, symbol, day)

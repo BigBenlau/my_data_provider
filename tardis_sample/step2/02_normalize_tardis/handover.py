@@ -99,6 +99,10 @@ def merge_file(old, new, old_range, new_range, staging):
 def merge_outputs(writer, incoming, report):
     # 每次發布一個完整檔案後才更新報告；單側獨有的日期只需移動 CSV。
     db = writer.journal.db
+    for day,_ in writer.journal.targets.values():
+        pattern = f'*/*/{day}_*.csv'
+        writer.journal.merge_counts[day] = [db.execute(f'SELECT coalesce(sum(count),0) FROM {t} WHERE path GLOB ?',
+                                                      (pattern,)).fetchone()[0] for t in ('files','incoming_files')]+[0]
     for new in incoming.root.glob('*/*/*.csv'):
         rel = str(new.relative_to(incoming.root))
         old_range = db.execute('SELECT low,high FROM files WHERE path=?', (rel,)).fetchone()
@@ -110,4 +114,6 @@ def merge_outputs(writer, incoming, report):
             writer.journal.save_counts({rel: (count - matched, low, high)})
             writer.total += count - matched
             report['matched_rows'] += matched
+            if writer.journal.targets:
+                writer.journal.merge_counts[new.name.split('_',1)[0]][2] += matched
             LOG.info('event=normalization_file_merged file=%s current_rows=%s matched_rows=%s', rel, count, matched)

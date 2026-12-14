@@ -1,0 +1,545 @@
+{
+  "base": "8e7bdfb",
+  "batch": 5,
+  "business_sha256": "1a208daa450bb0e08947c0dc62a7f5fba370cf005080e97c18951beee3e62091",
+  "compared": {
+    "events": 383542,
+    "pairs_sha256": "a0e9b65c9a24dfe937bff8d424b409fbd239836bb30708420ce6a5f4e127b236",
+    "quality": {
+      "acceptance": "review_required",
+      "comparable_pairs": 32,
+      "invalid_pairs": 0,
+      "missing_reference": 0,
+      "processing": "complete",
+      "provisional_pairs": 0,
+      "source_coverage": "configured",
+      "total_pairs": 32,
+      "upstream": {
+        "accepted_scope": "review_required",
+        "archive_evidence": [
+          "verified_hot"
+        ],
+        "configuration_evidence": [
+          "legacy_unverified"
+        ],
+        "mapping_anomalies": [],
+        "processing": "complete",
+        "reference": "pending_compare",
+        "source_review_required": true
+      }
+    },
+    "summary": [
+      {
+        "coverage_status": "assessed",
+        "exchange": "binance",
+        "invalid_pairs": 0,
+        "local": 115880,
+        "local_coverage": 1.0,
+        "matched": 115880,
+        "missing_local": 0,
+        "missing_reference": 0,
+        "provisional_pairs": 0,
+        "reference": 115880,
+        "reference_coverage": 1.0,
+        "type": "book_ticker",
+        "unmatched_local": 0,
+        "unmatched_reference": 0
+      },
+      {
+        "coverage_status": "assessed",
+        "exchange": "binance",
+        "invalid_pairs": 0,
+        "local": 4362,
+        "local_coverage": 1.0,
+        "matched": 4362,
+        "missing_local": 0,
+        "missing_reference": 0,
+        "provisional_pairs": 0,
+        "reference": 4362,
+        "reference_coverage": 1.0,
+        "type": "quotes",
+        "unmatched_local": 0,
+        "unmatched_reference": 0
+      },
+      {
+        "content_agreement": 1.0,
+        "coverage_status": "assessed",
+        "exchange": "binance",
+        "id_agreement": 1.0,
+        "invalid_pairs": 0,
+        "local": 32537,
+        "local_coverage": 1.0,
+        "matched": 32537,
+        "matching_content": 32537,
+        "missing_local": 0,
+        "missing_reference": 0,
+        "provisional_pairs": 0,
+        "reference": 32537,
+        "reference_coverage": 1.0,
+        "type": "trades",
+        "unmatched_local": 0,
+        "unmatched_reference": 0
+      },
+      {
+        "coverage_status": "assessed",
+        "exchange": "binance-futures",
+        "invalid_pairs": 0,
+        "local": 247694,
+        "local_coverage": 1.0,
+        "matched": 247694,
+        "missing_local": 0,
+        "missing_reference": 0,
+        "provisional_pairs": 0,
+        "reference": 247694,
+        "reference_coverage": 1.0,
+        "type": "book_ticker",
+        "unmatched_local": 0,
+        "unmatched_reference": 0
+      },
+      {
+        "coverage_status": "assessed",
+        "exchange": "binance-futures",
+        "invalid_pairs": 0,
+        "local": 823,
+        "local_coverage": 1.0,
+        "matched": 823,
+        "missing_local": 0,
+        "missing_reference": 0,
+        "provisional_pairs": 0,
+        "reference": 823,
+        "reference_coverage": 1.0,
+        "type": "derivative_ticker",
+        "unmatched_local": 0,
+        "unmatched_reference": 0
+      },
+      {
+        "coverage_status": "assessed",
+        "exchange": "binance-futures",
+        "invalid_pairs": 0,
+        "local": 0,
+        "local_coverage": null,
+        "matched": 0,
+        "missing_local": 0,
+        "missing_reference": 0,
+        "provisional_pairs": 0,
+        "reference": 0,
+        "reference_coverage": null,
+        "type": "liquidations",
+        "unmatched_local": 0,
+        "unmatched_reference": 0
+      },
+      {
+        "coverage_status": "assessed",
+        "exchange": "binance-futures",
+        "invalid_pairs": 0,
+        "local": 14783,
+        "local_coverage": 1.0,
+        "matched": 14783,
+        "missing_local": 0,
+        "missing_reference": 0,
+        "provisional_pairs": 0,
+        "reference": 14783,
+        "reference_coverage": 1.0,
+        "type": "quotes",
+        "unmatched_local": 0,
+        "unmatched_reference": 0
+      },
+      {
+        "content_agreement": 1.0,
+        "coverage_status": "assessed",
+        "exchange": "binance-futures",
+        "id_agreement": 1.0,
+        "invalid_pairs": 0,
+        "local": 36962,
+        "local_coverage": 1.0,
+        "matched": 36962,
+        "matching_content": 36962,
+        "missing_local": 0,
+        "missing_reference": 0,
+        "provisional_pairs": 0,
+        "reference": 36962,
+        "reference_coverage": 1.0,
+        "type": "trades",
+        "unmatched_local": 0,
+        "unmatched_reference": 0
+      }
+    ],
+    "trade_ids": 69499
+  },
+  "differences": {
+    "book_ticker": {
+      "rows": 74649,
+      "unmatched": 0
+    },
+    "trades": {
+      "rows": 17784,
+      "unmatched": 0
+    }
+  },
+  "inputs_unchanged": true,
+  "matrix": {
+    "groups": 37,
+    "markets": 8,
+    "sources": 148,
+    "targets": 116
+  },
+  "observations": {
+    "csv_check": {
+      "expected_rows": 2,
+      "extra": {
+        "assessment": "invalid_input",
+        "content": null,
+        "id_coverage": null,
+        "invalid": 1,
+        "observed": null,
+        "status": "partial_invalid_input"
+      },
+      "price": {
+        "assessment": "invalid_input",
+        "content": null,
+        "id_coverage": null,
+        "invalid": 1,
+        "observed": null,
+        "status": "partial_invalid_input"
+      },
+      "time": {
+        "assessment": "invalid_input",
+        "content": null,
+        "id_coverage": null,
+        "invalid": 1,
+        "observed": null,
+        "status": "partial_invalid_input"
+      },
+      "truncated": {
+        "assessment": "invalid_input",
+        "content": null,
+        "id_coverage": null,
+        "invalid": 1,
+        "observed": null,
+        "status": "partial_invalid_input"
+      },
+      "valid": {
+        "assessment": "compared",
+        "content": 1,
+        "id_coverage": 1.0,
+        "invalid": 0,
+        "observed": 2,
+        "status": "assessed"
+      },
+      "zero": {
+        "assessment": "invalid_input",
+        "content": null,
+        "id_coverage": null,
+        "invalid": 1,
+        "observed": null,
+        "status": "partial_invalid_input"
+      }
+    },
+    "forks": {
+      "control": {
+        "bid_amount": [
+          "100",
+          "110",
+          "130",
+          "150",
+          "170"
+        ],
+        "gaps": {},
+        "issues": {},
+        "proof": [],
+        "protection": 0,
+        "quality": "review_required",
+        "raw": 6,
+        "snapshot_requests": 0,
+        "status": "complete"
+      },
+      "fork": {
+        "bid_amount": [
+          "100",
+          "110",
+          "130",
+          "150",
+          "170"
+        ],
+        "gaps": {},
+        "issues": {},
+        "proof": [
+          [
+            100,
+            130
+          ]
+        ],
+        "protection": 1,
+        "quality": "review_required",
+        "raw": 8,
+        "snapshot_requests": 0,
+        "status": "complete"
+      },
+      "fork_2": {
+        "bid_amount": [
+          "100",
+          "110",
+          "130",
+          "150",
+          "170"
+        ],
+        "gaps": {},
+        "issues": {},
+        "proof": [
+          [
+            100,
+            130
+          ]
+        ],
+        "protection": 1,
+        "quality": "review_required",
+        "raw": 8,
+        "snapshot_requests": 0,
+        "status": "complete"
+      },
+      "vs_control": {
+        "control": 5,
+        "local": 5,
+        "matched": 5
+      }
+    },
+    "late": {
+      "first": {
+        "latest": 1,
+        "rows": 1,
+        "selected": 1
+      },
+      "latest": {
+        "rows": 2,
+        "selected": 2
+      },
+      "next_revisions": {
+        "2024-01-01": "revisions/2024-01-01"
+      },
+      "rerun": {
+        "latest": 2,
+        "rows": 1,
+        "selected": 1
+      }
+    },
+    "lease": {
+      "claimed": null
+    },
+    "legacy": {
+      "history": {
+        "detail": [],
+        "issues": {},
+        "quotes": 3,
+        "raw": 5
+      },
+      "input": {
+        "detail": [],
+        "issues": {},
+        "quotes": 3,
+        "raw": 5
+      }
+    },
+    "overlap": {
+      "both": "overlapping runs require explicit replica merging; unsupported",
+      "one": {
+        "rows": 2,
+        "status": "complete"
+      }
+    },
+    "revision": {
+      "main": "binance-futures",
+      "revision_pairs": [],
+      "status": "needs_local_history"
+    },
+    "settings_change": {
+      "after": {
+        "matched": 1,
+        "pairs": {
+          "BTCUSDT": "compared"
+        },
+        "reference": 1,
+        "rows": 1,
+        "seq": 1
+      },
+      "before": {
+        "matched": 1,
+        "pairs": {
+          "BTCUSDT": "compared"
+        },
+        "reference": 1,
+        "rows": 1,
+        "seq": 1
+      }
+    }
+  },
+  "observations_sha256": "96ab0124e45b1bafd21e677debb8fecc46c53f4d271e056b130f84469ae380c9",
+  "program_versions": {
+    "01_collector": "32ae13410816b74fbd8cf3d70ad015ee4bdc3ca090c16844c21f385aa9b7daf9",
+    "02_normalize_tardis": "f0479a64dcd0698853a2996ccc81961292110abc6751676d70c01ec065ff3851",
+    "03_compare": "ce4452636a8fd551708c4ed3b379dcddccf6ab201132edb0f8d08f962f9506e6",
+    "common": "6810af1c7df06c8b05704eb5130ba18f0cea30a5e494238ffb2b7c04289489e6",
+    "raw_history": "8be29578220350f2dcdda7df05c6f259db999e6c140280b1454e29b2d44efc44"
+  },
+  "python": "3.12.1 (v3.12.1:2305ca5144, Dec  7 2023, 17:23:38) [Clang 13.0.0 (clang-1300.0.29.30)]",
+  "repeat": {
+    "previous_sha256": "e69f63336355bcaed40c6270ec78d562d5d49181992aea7626ec76fcc30038d5",
+    "status": "PASS"
+  },
+  "runs": {
+    "02_normalize_tardis": {
+      "code": 0,
+      "cpu_s": 3.380887,
+      "rss_bytes": 36192256,
+      "seconds": 2.6572
+    },
+    "compare-1-1000": {
+      "code": 0,
+      "cpu_s": 5.359431999999999,
+      "reference_index": {
+        "hits": 0,
+        "scanned": 32
+      },
+      "rss_bytes": 62750720,
+      "seconds": 5.8181
+    },
+    "compare-2-50000": {
+      "code": 0,
+      "cpu_s": 4.528132,
+      "reference_index": {
+        "hits": 32,
+        "scanned": 0
+      },
+      "rss_bytes": 75333632,
+      "seconds": 2.3831
+    },
+    "compare-4-1000000": {
+      "code": 0,
+      "cpu_s": 4.132309,
+      "reference_index": {
+        "hits": 32,
+        "scanned": 0
+      },
+      "rss_bytes": 117080064,
+      "seconds": 1.1121
+    },
+    "export-book_ticker": {
+      "code": 0,
+      "cpu_s": 1.166005,
+      "rss_bytes": 47284224,
+      "seconds": 1.1782
+    },
+    "export-trades": {
+      "code": 0,
+      "cpu_s": 0.249525,
+      "rss_bytes": 31473664,
+      "seconds": 0.2631
+    },
+    "normalize-1": {
+      "code": 0,
+      "cpu_s": 11.189867,
+      "records_s": 40782.04554473838,
+      "rss_bytes": 69894144,
+      "seconds": 11.8433
+    },
+    "normalize-2": {
+      "code": 0,
+      "cpu_s": 14.289999,
+      "records_s": 84198.10334007393,
+      "rss_bytes": 106561536,
+      "seconds": 5.7364
+    },
+    "normalize-4": {
+      "code": 0,
+      "cpu_s": 15.575044,
+      "records_s": 81632.32883195025,
+      "rss_bytes": 95420416,
+      "seconds": 5.9167
+    },
+    "plan": {
+      "code": 0,
+      "cpu_s": 0.077041,
+      "rss_bytes": 30310400,
+      "seconds": 0.0908
+    },
+    "raw_history": {
+      "code": 0,
+      "cpu_s": 2.6806989999999997,
+      "rss_bytes": 55001088,
+      "seconds": 3.0116
+    },
+    "reproduce": {
+      "code": 0,
+      "cpu_s": 0.963294,
+      "rss_bytes": 52789248,
+      "seconds": 1.0212
+    },
+    "sample-book_ticker": {
+      "code": 0,
+      "cpu_s": 1.156861,
+      "rss_bytes": 48168960,
+      "seconds": 1.1693
+    },
+    "sample-trades": {
+      "code": 0,
+      "cpu_s": 0.250081,
+      "rss_bytes": 31801344,
+      "seconds": 0.2563
+    },
+    "tests": {
+      "code": 0,
+      "cpu_s": 16.269074,
+      "rss_bytes": 63389696,
+      "seconds": 18.1534
+    }
+  },
+  "sample": {
+    "issues": {
+      "duplicate_trades": 22359,
+      "off_book_trades": 4
+    },
+    "raw": 482994,
+    "rows": 453041,
+    "sha256": {
+      "binance-futures/book_ticker/2026-12-04_BTCUSDT.csv": "ed4bd608799e3ad3f006f4bc706281a43467e50a8765b82bbac34f833f7eda32",
+      "binance-futures/book_ticker/2026-12-04_ETHUSDT.csv": "b737b46401ffb3c85db39ca30ff15b9c279da32508ec42cb6ccb9171b442bbcc",
+      "binance-futures/book_ticker/2026-12-04_GRTUSDT.csv": "e7966b6034167bf3e6ae64c2ad9d559690e5901d211b75bce85c1689e417090f",
+      "binance-futures/book_ticker/2026-12-04_SOLUSDT.csv": "f52ca226d171c2a1f86cb13722d4a5c429ef5ffa9fe9d0bc8142318a0d718c23",
+      "binance-futures/derivative_ticker/2026-12-04_BTCUSDT.csv": "e7150ebc9bf96ec093d4211f9b5e1a7f212f383d89231d0775a2688f9daa8d92",
+      "binance-futures/derivative_ticker/2026-12-04_ETHUSDT.csv": "97d3ecedbc70c7a9f3b8af7b82dfbd44b501ed4ee285d0802ae14c7b582aa687",
+      "binance-futures/derivative_ticker/2026-12-04_GRTUSDT.csv": "e1be80651d839d2160c5f20c9e3f65d8d732c83bcab77025ad494e150b1a194b",
+      "binance-futures/derivative_ticker/2026-12-04_SOLUSDT.csv": "fdb54168c41caa1ba38f540ea8ffa0dd91fa2fdf6a126ea392f26ddc9b098726",
+      "binance-futures/liquidations/2026-12-04_BTCUSDT.csv": "6383f0e004099fb669f0c6686414ba432a2470534880d7c7e01f43ce141405b7",
+      "binance-futures/liquidations/2026-12-04_ETHUSDT.csv": "6383f0e004099fb669f0c6686414ba432a2470534880d7c7e01f43ce141405b7",
+      "binance-futures/liquidations/2026-12-04_GRTUSDT.csv": "6383f0e004099fb669f0c6686414ba432a2470534880d7c7e01f43ce141405b7",
+      "binance-futures/liquidations/2026-12-04_SOLUSDT.csv": "6383f0e004099fb669f0c6686414ba432a2470534880d7c7e01f43ce141405b7",
+      "binance-futures/quotes/2026-12-04_BTCUSDT.csv": "5b8151e4b4f2c988ace01d9e45aedc6e75419ad336fc88dc8d9a0ea468de2c2e",
+      "binance-futures/quotes/2026-12-04_ETHUSDT.csv": "707038f0b600b77f45409a23b7cb0dca1dcd6af4b98584296c67c35be643ddc0",
+      "binance-futures/quotes/2026-12-04_GRTUSDT.csv": "0259a4e28853e7f4eb79bfe972ea061240f73ffa00f6c7feee291327de06cb97",
+      "binance-futures/quotes/2026-12-04_SOLUSDT.csv": "df3768c64a341eea1c680c4c49973c49b180be6270ece18192f8d7c427e87056",
+      "binance-futures/trades/2026-12-04_BTCUSDT.csv": "05c9a831aa8845802156a6813327d2b1ecfcd3b5acd84eedab854784e9b2d798",
+      "binance-futures/trades/2026-12-04_ETHUSDT.csv": "8837065a53e672131374f5b99cb782f9f888f402714a09930ff5650c79d7780c",
+      "binance-futures/trades/2026-12-04_GRTUSDT.csv": "116011070686f6b7d30c58ea950000925cb9765958bef745d883ed8019a91987",
+      "binance-futures/trades/2026-12-04_SOLUSDT.csv": "51e475044cca6eb53f2697480031912c4693ebf26647502c80c07956a1c2dd06",
+      "binance/book_ticker/2026-12-04_BTCUSDT.csv": "6d4ec33e65e2aeba559f389a0fecb60962085fce6d5b87487a0419234c6b7b13",
+      "binance/book_ticker/2026-12-04_ETHUSDT.csv": "c8b3a78d9b8c1d3f3d5aa1647fc0cf76241e87ff516ab3075fcda6e055b21d0a",
+      "binance/book_ticker/2026-12-04_GRTUSDT.csv": "8875184d6d9a1890c8a6beb5611aace3e65adb39eb3571accc1e4047f03e416f",
+      "binance/book_ticker/2026-12-04_SOLUSDT.csv": "a91b616ba219374c9315a8f5d51ab80a0e9f1b08bbf96e91151d02fb0e5a00cc",
+      "binance/quotes/2026-12-04_BTCUSDT.csv": "42bd8ec32eed9de5b582e0005900260ea187b0b07c6577d429ffd55d2ef339cb",
+      "binance/quotes/2026-12-04_ETHUSDT.csv": "dea6ddfa27feae9620e903603e0495426a7b853b786ed77e2c4336d94530fd58",
+      "binance/quotes/2026-12-04_GRTUSDT.csv": "3535a2ad1cd8372f026e92a54212892bb9c332245362fb2c3f10974d1c701af6",
+      "binance/quotes/2026-12-04_SOLUSDT.csv": "da9f07f94163aa5103e79eb3e9ec34cf004b79c316d4972d99d547fcf2d5c259",
+      "binance/trades/2026-12-04_BTCUSDT.csv": "5f1a48ac9c4b63350d7825f18deb0429f2418ee93a75e0235ce0b6e3f7d5ca5d",
+      "binance/trades/2026-12-04_ETHUSDT.csv": "6af6bf92c1c961a7ae0b94670cf3b1d86112e23dd6aea1b2909923c1b16580b1",
+      "binance/trades/2026-12-04_GRTUSDT.csv": "6442c194384b773736a3574b5a8819d3349b0ca87bd12183df308db1cd3b524f",
+      "binance/trades/2026-12-04_SOLUSDT.csv": "eaf74b93e2b6112185b79f71265143b8dd1be61777f7973419ad39e891f2a1f3"
+    },
+    "warning_count": 0
+  },
+  "server": "SERVER_PENDING",
+  "status": "PASS",
+  "tests": {
+    "02_normalize_tardis": 26,
+    "raw_history": 37,
+    "tests": 257
+  }
+}

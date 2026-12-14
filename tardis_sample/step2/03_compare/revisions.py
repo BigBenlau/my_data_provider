@@ -63,9 +63,10 @@ def revisions_for_day(compare,ours, tardis, out, scope, day, cache, history, job
     child = compare(local,tardis,out/dest,start,end,reference_index=cache,require_normalization_report=True,
             jobs=jobs,book_ticker_max_keys=max_keys,_revise=False)
     actual = {(r['exchange'],r['type'],r['symbol']) for r in child['results']
-              if r['date']==day and r['assessment']!='invalid_input'}
+              if r['date']==day and r['assessment'] not in ('invalid_input','missing_both','missing_local')}
     if not required.issubset(actual) or not actual:
-        return dict(status='needs_combined_replay',local_sources=evidence,missing_targets=sorted(required-actual))
+        return dict(status='needs_combined_replay' if revised else 'needs_local_history',
+                    output=str(dest/'comparison.json'),local_sources=evidence,missing_targets=sorted(required-actual))
     return dict(strict_failed=strict_failures(child),targets=sorted(required),status='compared' if end==high else 'compared_to_cutoff',start_us=start,end_us_exclusive=end,
                 output=str(dest/'comparison.json'),ours=str(local))
 

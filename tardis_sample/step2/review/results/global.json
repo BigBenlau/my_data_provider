@@ -1,0 +1,381 @@
+{
+  "baseline": "8e7bdfb99655c0677b152282bd89292db39e46ab",
+  "baseline_logs": {
+    "02_normalize_tardis.log": "03c57e26dfc56d27774175b9dc4a73c08d8f714310d987d42863f2f40dfc7312",
+    "raw_history.log": "3965d9332cdd0d729fdb18efac06d42cc3536cd525635ae9622c19132589f439",
+    "tests.log": "4da66de8346c8cdd2ca6a3f54da3dd522cc3588588d3a74e9fa38b783a1e5bc9"
+  },
+  "baseline_tests": 293,
+  "date": "2026-12-14",
+  "evidence": {
+    "batch1.json": "b6c04cc55c9f6c219bc0c234bd42d701f084a7bfe69057e20ea9a594338288e6",
+    "batch2.json": "5c3f637d44541716d6c6a60fc1450a7908d547acd6dec0baf2c87e40ca26f850",
+    "batch3.json": "16ad4aed0e1774b154c1585a450ccf2e8c3acb8e0134a91b999105d5df87a7b5",
+    "batch4.json": "ea9be58840332717e61274e4bc0e45aee668b8c9ab3eb0e11ebc0e71d8a56b52",
+    "batch5.json": "a0eb811819beca09f99598f326cd1450019cf6b72b35bf5cc5323887244706b2",
+    "deltas.json": "39a64bd4a170f114626399cf4f5ad51fb54424726113f6326702f0ca156c5d9e",
+    "historical.json": "6af5cc5fe8c08ceea09530925606c819739f5b09662d2f958ac2895ac385b358",
+    "incidents.json": "746c18169d936ec8e96bba53be248532becb8d8e4d2683561e76d000e938de23",
+    "performance.json": "8b2c5f5dbb7c5b8feb3cf3badf4db9b4fa615f76f0a8548140f9caf6dab39817"
+  },
+  "incidents_passed": 8,
+  "known_limitations": [
+    {
+      "effect": "可重播，來源完整性未證明，正式品質需覆核",
+      "evidence": "batch5.json#compared.quality",
+      "market": "binance / binance-futures",
+      "reason": "observed_not_proven_complete / legacy_unverified",
+      "scope": "2026-12-04 13:07:37.241506–13:10:36.734635 UTC",
+      "source_sequence": [
+        1,
+        482994
+      ],
+      "stage": "01→02"
+    },
+    {
+      "details": [
+        {
+          "date": "2026-12-04",
+          "exchange": "binance",
+          "rows": 74649,
+          "symbol": "BTCUSDT",
+          "type": "book_ticker"
+        },
+        {
+          "date": "2026-12-04",
+          "exchange": "binance",
+          "rows": 1,
+          "symbol": "BTCUSDT",
+          "type": "quotes"
+        },
+        {
+          "date": "2026-12-04",
+          "exchange": "binance",
+          "rows": 28976,
+          "symbol": "ETHUSDT",
+          "type": "book_ticker"
+        },
+        {
+          "date": "2026-12-04",
+          "exchange": "binance",
+          "rows": 58,
+          "symbol": "GRTUSDT",
+          "type": "book_ticker"
+        },
+        {
+          "date": "2026-12-04",
+          "exchange": "binance",
+          "rows": 12197,
+          "symbol": "SOLUSDT",
+          "type": "book_ticker"
+        },
+        {
+          "date": "2026-12-04",
+          "exchange": "binance-futures",
+          "rows": 1,
+          "symbol": "BTCUSDT",
+          "type": "derivative_ticker"
+        },
+        {
+          "date": "2026-12-04",
+          "exchange": "binance-futures",
+          "rows": 1,
+          "symbol": "GRTUSDT",
+          "type": "derivative_ticker"
+        },
+        {
+          "date": "2026-12-04",
+          "exchange": "binance-futures",
+          "rows": 1,
+          "symbol": "SOLUSDT",
+          "type": "derivative_ticker"
+        }
+      ],
+      "effect": "接收時鐘不能還原共同事件時間",
+      "evidence": "b5d/normalize-1/binance/normalization_report.json",
+      "market": "binance / binance-futures",
+      "reason": "receive_time_fallbacks",
+      "scope": "2026-12-04 BTC, ETH, SOL, GRT",
+      "source_sequence": [
+        1,
+        482994
+      ],
+      "stage": "02"
+    },
+    {
+      "effect": "成交差額、接收時鐘、副本、來源粒度和發布節奏按舊版列示，個別成因需伺服器追查",
+      "evidence": "historical.json",
+      "market": "all",
+      "reason": "只保留歷史對帳觀察，未取得同日兩側原文複驗",
+      "scope": "2026-11-28 UTC",
+      "source_sequence": null,
+      "stage": "03"
+    }
+  ],
+  "matrix": {
+    "binance_workers": [
+      1,
+      2,
+      4
+    ],
+    "book_ticker_keys": [
+      1000,
+      50000,
+      1000000
+    ],
+    "compare_jobs": [
+      1,
+      2,
+      4
+    ],
+    "families": 5,
+    "groups": 37,
+    "markets": 8,
+    "sources": 148,
+    "targets": 116,
+    "tokens": 4
+  },
+  "performance_reviews": [
+    {
+      "evidence": [
+        "additional_trials.perf5b.binance",
+        "cases.binance"
+      ],
+      "measurement": "Binance replay elapsed",
+      "reason": "初版節省常駐記憶體但耗時增加。重用 Decimal 文字解碼器後中位耗時較第四批減少 2.6%，業務雜湊相同。",
+      "stage": "02",
+      "status": "closed",
+      "trigger_pct": 2.1
+    },
+    {
+      "evidence": [
+        "controls.independent_1x",
+        "cases.capture_1x"
+      ],
+      "measurement": "1x RSS MiB",
+      "reason": "分時測量跨組波動，配對重測三組同組差均不超過 1 MiB，中位數由 92.4 降至 91.4 MiB。",
+      "stage": "01",
+      "status": "closed",
+      "trigger_pct": 44.165
+    },
+    {
+      "evidence": [
+        "cases.capture_6x",
+        "controls.independent_6x",
+        "controls.reversed_6x",
+        "controls.alternating_6x",
+        "capture_function_ast"
+      ],
+      "measurement": "6x p99 ms",
+      "reason": "同時寫盤的兩組測量分別增加 10.116% 和 7.776%。分時初測降低 5.118%，交錯單程序重測增加 0.215%，吞吐量相同。八個收訊與寫入函式語法樹一致，未證實單程序持續退步。並行負載下的尾延遲仍須伺服器觀察。",
+      "stage": "01",
+      "status": "closed",
+      "trigger_pct": 10.116
+    }
+  ],
+  "repeat_business_sha256": "1a208daa450bb0e08947c0dc62a7f5fba370cf005080e97c18951beee3e62091",
+  "runs": [
+    {
+      "business_sha256": null,
+      "id": "b1",
+      "logs": {
+        "02_normalize_tardis.log": "0af9281950fdc979d699b1b4f08bd75518d6d0c96267aa558865cd115db681d9",
+        "compare-2-50000.log": "4d72968891df93573011eaa0681de3212175a196895054552d5be23189fa0a4e",
+        "normalize-1.log": "0233b648342e9e763ab0b059261997a3e9cb74bff55481b203f7e213b4c6b8e7",
+        "normalize-2.log": "1560852f1a82ba18c5d062f04d54b83545a5b08b8b2eb53019739b1559dcf138",
+        "plan.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "raw_history.log": "c08c131752f1646e17833f313eb000d1ed11beea43b60b82c15491d742cf5e1d",
+        "reproduce.log": "1c159c57aa845641cd42affdbb93c68e9fca2a955fbb3f56ebe5f105708ea018",
+        "tests.log": "051636fa1846e262e9ba7a8202b1125f56da3bb1ab1b3689cdde32fdfba9da1a"
+      },
+      "status": "PASS",
+      "summary_sha256": "8d31316815a0b5f6e226b272b8c8169ef50f2571f2e088f276279f67299fd4a7",
+      "tests": {
+        "02_normalize_tardis": 26,
+        "raw_history": 37,
+        "tests": 236
+      },
+      "total": 299
+    },
+    {
+      "business_sha256": null,
+      "id": "b2c",
+      "logs": {
+        "02_normalize_tardis.log": "3d56976d662224e1a4223e57e1785c491d38826c3ca4dddf61f45dc82c562a50",
+        "compare-2-50000.log": "fe574336ef93ce3c6d6644c96edcc2586740efada63b18db1238f03b4d4952c7",
+        "normalize-1.log": "e4a23e0251d7b06b9db3ee85a0944949898b4c0628e6be2a11266f7678244b87",
+        "normalize-2.log": "f5c89efaa511c81f05178428bdc62d27c52c57c5ad7d32e9fb90b8c7dc664368",
+        "plan.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "raw_history.log": "41be5ff15431c902f4a6f179a030b8dda93af30610fa4a4e8ef20bc128018874",
+        "reproduce.log": "27740037654b2b782c22547b8c59e68c99bd969d23d4124fb8227ef4748597dd",
+        "tests.log": "259d328725de0c1ca25a3db798d065bfd4619b35333b64c56ca05ea4f1c85c7f"
+      },
+      "status": "PASS",
+      "summary_sha256": "175f1187956caac7b5b96b21d58589197880070b30ea4c733a4ea11ebc0ff354",
+      "tests": {
+        "02_normalize_tardis": 26,
+        "raw_history": 37,
+        "tests": 242
+      },
+      "total": 305
+    },
+    {
+      "business_sha256": null,
+      "id": "b3b",
+      "logs": {
+        "02_normalize_tardis.log": "696dd833506f3891ceef0b8bcd0cca6b4eaeae8a6733c7e13ceae0a4c755b522",
+        "compare-2-50000.log": "f72453d3f12ab9d7a23a163e8439ee5afc20039ac7a09474b347433d2dd53eae",
+        "normalize-1.log": "7474135319ee2d1ada5349bd13fcb040e6bf8ee2463ea01294468d2a9adfbb68",
+        "normalize-2.log": "00a1e7a4327ab16ea4e4db49bce357cf2c49c031a7af4267bbabdd0cdd09f3a3",
+        "plan.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "raw_history.log": "72cf2cefeb567df8424ac68d044f889251f9007cd05268751e321b2a7d9914eb",
+        "reproduce.log": "23ed66e10761ac0083fbdaec31fdecd1d625c415621a289bccd1e438123453a0",
+        "tests.log": "fbd8f5b625e0ae5f36e93ece1f7f59b70fc4370a2e2266e8b8028d25d5983cc8"
+      },
+      "status": "PASS",
+      "summary_sha256": "ef189da7e2d8583329a586e8ca2fccb47cb3e4699dae767b84c9afa72813d5a3",
+      "tests": {
+        "02_normalize_tardis": 26,
+        "raw_history": 37,
+        "tests": 248
+      },
+      "total": 311
+    },
+    {
+      "business_sha256": null,
+      "id": "b4",
+      "logs": {
+        "02_normalize_tardis.log": "ae281eae3a14101cee91e662eb3f63c934422d2f208030028d1678466d0ec4bf",
+        "compare-2-50000.log": "9070f065181d239ddcd7b0e58a45c85734efcd9e058321996175857136b13eb7",
+        "normalize-1.log": "d6855f63f4a574d77ed325ccc5e2a4a10a51968028d6d7a56728d71f32afd79d",
+        "normalize-2.log": "7d8a04d10cdf0dc37166bf5691f2e407b8787bec58633058831d2aa76151471e",
+        "plan.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "raw_history.log": "8b2efafb2c3dc6376b5d413eace56b63524b5033bad41343ad44b0848a45a1ac",
+        "reproduce.log": "e30899906ba0a22a20289743cbaf8c6f256898747739b4de74e20930858acadd",
+        "tests.log": "d038c119d209859385556bec0cdf0e6a1ecbfad5de45f0249963a44c34a419a8"
+      },
+      "status": "PASS",
+      "summary_sha256": "d0f7c22a4f31bed8eb371dc578615597c64f417bd3a2c333e89dcdfaeb27c228",
+      "tests": {
+        "02_normalize_tardis": 26,
+        "raw_history": 37,
+        "tests": 253
+      },
+      "total": 316
+    },
+    {
+      "business_sha256": "1a208daa450bb0e08947c0dc62a7f5fba370cf005080e97c18951beee3e62091",
+      "id": "b5c",
+      "logs": {
+        "02_normalize_tardis.log": "0256f95ffa3cb184ff1febf5690babe4added9e2e8bdbe5c73fbd8ea5f657850",
+        "compare-1-1000.log": "e292ef68488c942c3ab3ace7bb280bfab4016dedd127cc9874422c4126d525b1",
+        "compare-2-50000.log": "95aa8390fdd33d4f29db28aea573d18943524f1339589dcb345075df73dd91b7",
+        "compare-4-1000000.log": "498ff57f1e1426dc66166872f008ff065348efc816cc089db7c39c87f3592ac7",
+        "export-book_ticker.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "export-trades.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "normalize-1.log": "55de71fb3b4f013ca9c1c70d7d9459119d574366037d8adbc6bf02df3ef96b75",
+        "normalize-2.log": "15f4c2cd86326a7ab77d8ac6565845ac082b7db760352aea2b3370f1487d6405",
+        "normalize-4.log": "d05118b5dcd53cc9f313dc1ea7e6b1e5af04ba32617b5e891dc8b230fb990ad6",
+        "plan.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "raw_history.log": "9a45d07d59a8b227ebc1f3d7606c5c57e356e082bfc478ab9aa0b182a90b2c8f",
+        "reproduce.log": "b543f1efb87e1233cb96e93532c64b33b15eb2f0c1421cf26193d3e236e19b0e",
+        "sample-book_ticker.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sample-trades.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "tests.log": "3628eafba57564c876ea601b162a4e8f063abd6eae91a41d8f655578ede5dcc3"
+      },
+      "status": "PASS",
+      "summary_sha256": "e69f63336355bcaed40c6270ec78d562d5d49181992aea7626ec76fcc30038d5",
+      "tests": {
+        "02_normalize_tardis": 26,
+        "raw_history": 37,
+        "tests": 257
+      },
+      "total": 320
+    },
+    {
+      "business_sha256": "1a208daa450bb0e08947c0dc62a7f5fba370cf005080e97c18951beee3e62091",
+      "id": "b5d",
+      "logs": {
+        "02_normalize_tardis.log": "3141f85c6baf94f93bdb08fa34deea42e45dbf253f868eec2c455ab8ec125b48",
+        "compare-1-1000.log": "879472beb1d89527afeed7daf1faf4e129e8c525d723a0d35622eae333aa3798",
+        "compare-2-50000.log": "144933b79dc94506ceb6e7774949dfffeb47d7e16508c67b55c7a9a21b732605",
+        "compare-4-1000000.log": "0938ebaa2e59f9f1bed687385ce7447ed4cb18f36cec03b9195c83909b460784",
+        "export-book_ticker.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "export-trades.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "normalize-1.log": "ce7cf9b7da6372a8ac17abd6578e5709db9b79c13d077a6e273f5a0265ae252d",
+        "normalize-2.log": "b6efa845e3b3ed33ac671a1ebfdab3946e8387184c89790adf4dc80688c2e437",
+        "normalize-4.log": "0fdbee9794279e54944c0d9f6d3ba9b0f89305ea991a73f9353bc674ee6c67ac",
+        "plan.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "raw_history.log": "88acdd56bed4ca3ca9e19068eef41fb268dc265631a00cd2961d5366e95a1b84",
+        "reproduce.log": "02b2b7ec8932c88776ce2ebdf7720f340773539f90f29439e63b745c19ddc848",
+        "sample-book_ticker.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sample-trades.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "tests.log": "a268ee2a979aad43d2a1e73fa3403e523d53af1da24eb01e86440d22c04e77dc"
+      },
+      "status": "PASS",
+      "summary_sha256": "dfb7c5196206408216d8d54e4d45d08d45d41d69b34adab50f852e0c3d0a4b02",
+      "tests": {
+        "02_normalize_tardis": 26,
+        "raw_history": 37,
+        "tests": 257
+      },
+      "total": 320
+    }
+  ],
+  "sample": {
+    "all_batch_checksums_match": true,
+    "csv": 32,
+    "differences": {
+      "book_ticker": {
+        "rows": 74649,
+        "unmatched": 0
+      },
+      "trades": {
+        "rows": 17784,
+        "unmatched": 0
+      }
+    },
+    "events": 383542,
+    "expected_strict_exit": 2,
+    "inputs_unchanged": true,
+    "observed_strict_exit": 2,
+    "raw": 482994,
+    "reference": "frozen_local_csv",
+    "rows": 453041,
+    "strict_quality": "review_required",
+    "trade_ids": 69499
+  },
+  "scope": "local_offline",
+  "server_pending": [
+    "五家同日完整 raw 與 Tardis 對帳",
+    "真實 WS、REST、代理及配額",
+    "Docker、A/B 換批與跨日交接",
+    "30 分鐘穩態與長期資源、水位監測",
+    "歷史成交差額、Coinbase 副本、OKX ticker 等逐組重驗"
+  ],
+  "skipped": 0,
+  "stages": {
+    "01_collector": "32ae13410816b74fbd8cf3d70ad015ee4bdc3ca090c16844c21f385aa9b7daf9",
+    "02_normalize_tardis": "f0479a64dcd0698853a2996ccc81961292110abc6751676d70c01ec065ff3851",
+    "03_compare": "ce4452636a8fd551708c4ed3b379dcddccf6ab201132edb0f8d08f962f9506e6",
+    "common": "6810af1c7df06c8b05704eb5130ba18f0cea30a5e494238ffb2b7c04289489e6",
+    "raw_history": "8be29578220350f2dcdda7df05c6f259db999e6c140280b1454e29b2d44efc44"
+  },
+  "status": "PASS",
+  "suites": {
+    "02_normalize_tardis": 26,
+    "raw_history": 37,
+    "tests": 257
+  },
+  "tests": 320,
+  "totals": {
+    "BLOCKED": 0,
+    "FAIL": 0,
+    "KNOWN_LIMITATION": 3,
+    "SERVER_PENDING": 5,
+    "unapproved_regressions": 0,
+    "unexplained": 0
+  },
+  "upstream_commit": "57970f89d196c890f5b5ce55eda1cca0b20b1c3b",
+  "upstream_hash_list_sha256": "c2a910820b81d671f558e0f94f5834283c623525ebb0742092b8ab6cf3b7018a"
+}

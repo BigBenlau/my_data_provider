@@ -2,6 +2,7 @@
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import closing
 import json
+from functools import lru_cache
 from multiprocessing import get_context
 from pathlib import Path
 import sqlite3
@@ -20,13 +21,19 @@ TEXT_FIELDS = frozenset(('exchange', 'symbol', 'id', 'side'))
 KEY_ENCODER = json.JSONEncoder(separators=(',', ':'))
 
 
+@lru_cache(maxsize=16384)
+def normalized(value):
+    # 高重複率價量共用十進位正規化，時間戳記沿用原精度。
+    return encode(dec(value))
+
+
 def canonical_values(row, fields):
     # 每個欄位只取值一次，數值消除格式差異，ID、方向與空值沿用原表示。
     values = []
     for field in fields:
         value = row.get(field, '')
         if field not in TEXT_FIELDS and value != '':
-            value = encode(dec(value))
+            value = encode(dec(value)) if field=='timestamp' else normalized(value)
         values.append(value)
     return values
 
@@ -51,6 +58,7 @@ def load_member(db,path,target,which,intervals,receipt=None):
         fields = [field for field in schema if field not in ('local_timestamp', 'exchange', 'symbol')]
     upsert = (f'INSERT INTO {which} VALUES (?,?,?,?,?) ON CONFLICT(k,v) '
               'DO UPDATE SET n=n+1,local=min(local,excluded.local)')
+    pending = []
     for row in read_csv(path,schema,receipt=receipt):
         t=int(row['timestamp'])
         if not any(a<=t<b for a,b in intervals):continue
@@ -62,8 +70,13 @@ def load_member(db,path,target,which,intervals,receipt=None):
         # BBO 事件鍵含時間，狀態鍵只取後面四欄，兩者共用同一組已正規化價量。
         state = KEY_ENCODER.encode(values[1:]) if is_bbo else None
         key = row['id'] if is_trade else value
-        db.execute(upsert, (key, value, 1, int(row['local_timestamp']), state))
-        if count%10000==0:db.commit()
+        pending.append((key,value,1,int(row['local_timestamp']),state))
+        if len(pending)==2048:
+            db.executemany(upsert,pending)
+            pending.clear()
+            if count%32768==0:
+                db.commit()
+    db.executemany(upsert,pending)
     db.commit()
     return count,low,high
 
@@ -75,7 +88,7 @@ def compare_trades(db, row):
     only_a=db.execute('SELECT count(*) FROM (SELECT DISTINCT k FROM ours EXCEPT SELECT DISTINCT k FROM tardis)').fetchone()[0]
     only_b=db.execute('SELECT count(*) FROM (SELECT DISTINCT k FROM tardis EXCEPT SELECT DISTINCT k FROM ours)').fetchone()[0]
     same=db.execute('SELECT count(*) FROM (SELECT DISTINCT a.k FROM ours a JOIN tardis b ON a.k=b.k AND a.v=b.v)').fetchone()[0]
-    mismatches=db.execute('SELECT DISTINCT a.k FROM ours a JOIN tardis b ON a.k=b.k WHERE NOT EXISTS(SELECT 1 FROM tardis c WHERE c.k=a.k AND c.v=a.v) LIMIT 20').fetchall()
+    mismatches=db.execute('SELECT DISTINCT a.k FROM ours a JOIN tardis b ON a.k=b.k WHERE NOT EXISTS(SELECT 1 FROM tardis c WHERE c.k=a.k AND c.v=a.v) ORDER BY a.k LIMIT 20').fetchall()
     delta=db.execute('SELECT min(a.local-b.local),avg(a.local-b.local),max(a.local-b.local) FROM ours a JOIN tardis b ON a.k=b.k AND a.v=b.v').fetchone()
     row.update(shared_trade_ids=shared,only_ours_ids=only_a,only_tardis_ids=only_b,
                ids_with_matching_content=same,mismatch_id_examples=[x[0] for x in mismatches],
@@ -174,6 +187,10 @@ def invalid_pair(key, detail):
 def run_pair_job(scratch, key, ours, paths, spans, signatures, max_keys, receipt):
     # worker 自行開檔與暫存資料庫，程序間只交換路徑、時窗及結果。
     with TemporaryDirectory(dir=scratch) as work, closing(sqlite3.connect(Path(work)/'counts.sqlite')) as db:
+        # 計數庫僅供本次重算，無須為每一批重寫回滾日誌。
+        db.execute('PRAGMA journal_mode=OFF')
+        db.execute('PRAGMA synchronous=OFF')
+        db.execute('PRAGMA temp_store=FILE')
         try:
             return compare_pair(db, key, ours, paths, spans[0][0], spans[-1][1], spans, signatures, max_keys, receipt)
         except CsvIdentityError as exc:
@@ -200,6 +217,7 @@ def annotate_pair(row, scope, key, spans, missing):
 def day_results(scratch, own, refs, scope, jobs=1, max_keys=DEFAULT_MAX_KEYS):
     # 共用日期索引由主程序準備，各市場、商品、channel 與事件日獨立排程。
     tasks = pair_windows(own, refs, scope)
+    refs.prepare_many((m,t,s) for _,(m,t,_,s),_ in tasks)
     workers = min(jobs, len(tasks))
     pool = ProcessPoolExecutor(workers, mp_context=get_context('spawn'), initializer=configure_logging) if workers > 1 else None
     results, pending = [], {}

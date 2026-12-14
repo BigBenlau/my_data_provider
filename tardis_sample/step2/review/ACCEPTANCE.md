@@ -66,3 +66,57 @@ python3 -B 03_compare/03_compare_tardis.py --exchange binance --date "$DAY" \
 ```
 
 新目錄 `<批次>/daily/<日期>/<交易所>`、舊目錄 `merged/<交易所>/<日期>` 和既有 sample 皆可搜尋。多份報告須明確指定 `--ours`。交易所和事件窗由 02 報告驗證。市場摘要的成交分母為雙側各自的相異 ID 數，content_agreement 為共用 ID 中有相符內容的比例；其他類型依重複次數匹配。分母為零時比率為 null。
+[第四批 316 項通過](results/batch4.json)。同一個輸入在第三、四批的 32 份 CSV 全部相同。驗收記錄也包含相同的雙側匹配計數。03 的比較引擎與抽樣程式直接共用欄位規則，合併儲存的交易責任仍在 MergeStore。
+
+## 第五批
+
+### 兩輪完整驗收
+
+```bash
+python3 -B tests/verify_step2.py --batch 5 --output evidence/final-one
+python3 -B tests/verify_step2.py --batch 5 --output evidence/final-two \
+  --previous evidence/final-one/summary.json
+```
+
+新目錄內的 `summary.json` 是該輪結果，`runs` 保留各子程序記錄。以 [原有測試清單](original_tests.json) 比對所有 293 個名稱並檢查跳過數，逐一核對 [八組回歸](../tests/test_refactor_contract.py)、五家原文與獨立預期、設定及樣本雜湊。另有 1、2、4 個 Binance worker，03 按 1、2、4 個程序分別使用 1,000、50,000、1,000,000 個一檔鍵額度。兩次結果會核對程式版本、觀察值、樣本、完整逐組業務內容摘要、差異抽樣與原檔保護。耗時和 RSS 保留個別紀錄。
+
+三分鐘測試使用先前保留的本地 CSV 作參考。合格代表修改前後業務內容一致。舊資料的來源及配置完整性仍需覆核。正式 `--strict` 另檢查上游處理、配置憑證、CSV 契約、重複或衝突的成交 ID、缺檔、未完成修訂、參考窗口和雙向差額。即使業務資料相同，欠缺交付證據仍保留診斷並回傳 2。資料換版或儲存故障時整批停止。
+
+### 大型重播與對帳
+
+- 同一凍結計畫的歷史修訂共用第二次完整暖機，每個事件日獨立輸出收據與統計。一般模式的原文消費量上限為兩遍，跨商品重置觸發順序回退時另計。120 秒只用於接收餘量。
+- Bybit 每個 session 的深度暫存只保存一次來源身分及必要原文、序號、時間與位置。正常序列直接按提交序讀取，倒序以事件時間、原生序號、提交序重排。Binance 分岔歷史用可逆十進位字串保留異動前價量，文字訊息共用 worker 內的 Decimal 解碼器。
+- 警告超過 1,000 筆時，報告只內嵌前 100 筆。對應的 `recovery_warnings.jsonl` 含全部明細，`warning_detail` 記錄 SHA-256、筆數、原因及缺序總數。移動 02 報告需一起保存明細，歷史整理也會逐筆檢查。
+- 03 在主程序準備版本化事件日索引，成批提交變動的檔案。以路徑、裝置、inode、大小、mtime 與 ctime 驗證版本。不同工作和差異匯出指定同一個 `--reference-index <可寫路徑>` 即可重用。更新後會另建 v6 表。只對可丟棄的計數暫存庫關閉寫入日誌，歸檔、交付和共用索引沿用交易保護。
+
+### 重測效能
+
+在同一台機器用相同 Python 版本執行。下列命令在本機新建驗收資料夾，以 Git 匯出兩個基準程式版本，保留現有工作目錄。每種情境三次取中位數。採集的配對測量讓新舊各一個獨立程序共用同一段機器負載，只用已保存的公開行情離線模擬。
+
+```bash
+mkdir -p evidence
+D="$(mktemp -d "$PWD/evidence/recheck-XXXXXXXX")"
+mkdir -p "$D/base" "$D/four" "$D/paired"
+git archive 8e7bdfb . | tar -x -C "$D/base"
+git archive 5806bca . | tar -x -C "$D/four"
+python3 -B tests/bench_pipeline.py --code "$D/four" --output "$D/before"
+python3 -B tests/bench_pipeline.py --output "$D/after"
+S=01_collector/output/raw/binance-3min-1YzRNr/binance/archive/2026-12-04.jsonl.gz
+for speed in 1 6; do
+  for n in 1 2 3; do
+    STEP2_BENCH_CODE="$D/base" TMPDIR="$D/paired" python3 -B tests/bench_capture.py \
+      "$S" planned "$speed" > "$D/paired/base-$speed-$n.json" &
+    old=$!
+    TMPDIR="$D/paired" python3 -B tests/bench_capture.py \
+      "$S" planned "$speed" > "$D/paired/head-$speed-$n.json" &
+    current=$!
+    wait "$old" && wait "$current" || exit 1
+  done
+done
+python3 -B tests/bench_summary.py --before "$D/before" --after "$D/after" \
+  --paired "$D/paired" --output "$D/performance.json"
+```
+
+`review` 列出成本增加或吞吐量下降至少 10% 的指標，逐一檢視原始值和同環境重測。檢查程序會拒絕資料不一致。達複查門檻時仍需審查，不會自動核准退步。01 的延遲每組每 32 幀取樣一次，磁碟每 2,048 幀與排空後取樣。02／03 的 P99 為每完整千筆串流消費時間，收尾和暖機總成本包含在總耗時。磁碟每 50 毫秒取樣工作目錄，含輸出，不計 SQLite 已解除目錄連結的暫存檔。這些數值不代表交易所端到端延遲或作業系統精確的磁碟最高占用。
+
+詳見 [本機驗收結論與伺服器清單](GLOBAL.md)。

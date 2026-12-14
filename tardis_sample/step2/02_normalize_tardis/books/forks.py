@@ -23,11 +23,12 @@ class Branches:
             if target > at:
                 return None
             for side,changes in zip(state,undo):
-                for p,amount in reversed(changes):
-                    if amount is None:
-                        side.pop(p,None)
+                tokens = iter(changes.split())
+                for p,amount in zip(tokens,tokens):
+                    if amount=='-':
+                        side.pop(dec(p),None)
                     else:
-                        side[p] = amount
+                        side[dec(p)] = dec(amount)
             at = prev
         if at == target:
             return state
@@ -79,5 +80,8 @@ class Branches:
         book.bids.apply(data['b'],undo[0])
         book.asks.apply(data['a'],undo[1])
         if end > book.last:
-            self.history.append((book.last,undo))
+            # 以可逆十進位字串保存變更，降低兩萬筆歷史中常駐的 Decimal 物件數。
+            packed = tuple(' '.join(f'{p} {q if q is not None else "-"}' for p,q in reversed(changes))
+                           for changes in undo)
+            self.history.append((book.last,packed))
         book.last = end

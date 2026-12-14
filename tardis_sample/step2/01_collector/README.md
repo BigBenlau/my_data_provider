@@ -7,6 +7,13 @@ python3 tardis_sample/step2/01_collector/01_collect.py plan
 python3 tardis_sample/step2/01_collector/01_collect.py
 ```
 
+## 版本交接與保護快照
+
+- 共用出口仍共用配額、冷卻和租約。每個 worker 只可領取自己配置內的輪詢、快照和接手任務。擴充訂閱之前先將交接兩側更新至支援此篩選的程式版本。不同映像共用排程時，舊映像不會自動取得新保護。
+- 同一市場及商品的原生深度分岔留下序號證據後，保護快照沿用排程器配額，對同一來源合併請求並設 60 秒冷卻。價量匯合與 quotes 是否可發由 02 判斷。
+- 可在 settings.json 的 redundancy 物件中指定 `quiet_quote_symbol`。省略沿用 `GRTUSDT`，可改為已訂閱的 Binance 現貨大寫商品，設為 null 即停用。靜默探測結果只作健康證據。
+- 備份靜態批次時連同 manifest 及完整 archive 目錄一起保存。catalog.sqlite 的 configurations 與 prefixes 在發布已驗證水位時記錄批次設定和正式序號。若部署了歷史視圖，另保留該版本的 history、切點與對應 live 歸檔。詳見 [跨階段契約](../review/ACCEPTANCE.md)。
+
 ## 收集範圍
 
 [settings.json](settings.json) 的 `tokens` 是全市場共用的基礎幣，`markets` 列出每個現貨或衍生品市場的原生頻道。修改這兩項即可改下一批的訂閱。各 adapter 負責交易所端點、來源參數及商品命名。以 GRT 為例，Binance、Bybit 使用 `GRTUSDT`，OKX 現貨用 `GRT-USDT`，永續用 `GRT-USDT-SWAP`，Coinbase 用 `GRT-USD`，Upbit 用 `KRW-GRT`。

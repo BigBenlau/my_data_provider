@@ -31,6 +31,12 @@ python3 03_compare/03_compare_tardis.py
 
 自動選取輸入時，03 要求狀態為 `complete` 或 `completed_with_warnings` 的 02 報告。指定 `--ours` 時也可加 `--require-normalization-report` 要求正式報告，單獨比較歷史 CSV 時可省略這個選項。核對 `comparison.json.upstream` 中的警告數、原因、缺失序號筆數、重播區間及各 run 的提交上限。逐列的 `exchange` 或 `symbol` 和檔案身分不符時，該組會產生 `invalid_input`、來源側、路徑、行號與期望／實際值。市場彙總的 `invalid_pairs` 列出被排除的組數。相鄰檔的事件日仍可與檔名日期不同。[報告與身分核對](03_compare_tardis.py)
 
+## 正式驗收與舊版資料
+
+`--strict` 會先保存可用的診斷，再以結束碼 2 回報未達正式條件。檢查 `quality`、`upstream` 和 `revisions`。例如上游歷史缺乏設定版本、缺交付收據、重複成交 ID、無效檔案、雙側有差額、未齊接收日或修訂未完成，都需要覆核。格式可辨識的壞檔只影響該組。磁碟、權限、資料庫失敗或來源換版會中止整批發布。
+
+`reference_index.hits` 與 `reference_index.scanned` 各自記錄快取命中和實際掃描的檔案數。主程式與單商品差異工具可明確指定同一個 `--reference-index`，共用相同檔案版本的事件日索引。見 [本機驗收與重跑](../review/ACCEPTANCE.md)。
+
 ## 每次報告的統計口徑
 
 先按交易所分開現貨與期貨／永續，再按 **每一個 channel** 列匹配數、雙方分母、雙向覆蓋率、雙方未匹配數及可複製的抽樣命令。Bybit 的 `bybit` 是永續、`bybit-spot` 是現貨。OKX 的市場名為 `okex`、`okex-swap`。Upbit 現貨只有 `trades`、`quotes`。缺檔、空窗及不適用項目分開列明原因。

@@ -12,6 +12,8 @@
 
 - 第4批　[重播協調](../coordinator.py)、[欄位執行](../mapping.py)、[訂單簿](../books/core.py) 與 [CSV](../csv_output.py) 分離。重新比對十份相同內容，價量、事件時間、接收時間、缺值與觸發條件均未變，繼續採用嚴格重建與原有重置政策。
 
+- 第5批　複核 Bybit 快照與失序增量、Binance 快照及深度更新的事件時間、空值與觸發條件。修訂日共用完整暖機，維持本地按原生順序重排、分岔須證明匯合及快照有效才發行情的差異。未以接收餘量截斷訂單簿狀態。再次下載同一版十檔後調整 [Binance 文字解碼](../mappers/binance.py)，沿用 Decimal、舊版位元組解碼與原有欄位。
+
 ## 2026-12-10 歷史歸檔接續即時封段
 
 已重新取得同一 GitHub commit 的十份原碼並計算 SHA-256，與 12 月 8 日核對的十份內容逐一相同。本次改動在歷史歸檔入口與輸入證據的選取。Binance trade 取 T、一檔取 E 或接收時間，Bybit 與 OKX 依原生事件時間、各市場的價量與空值規則輸出。Coinbase 各 session 的時間回退、Upbit 快照、成交方向及接收時間保留既有映射。連續交界保留快照、增量與 ticker 狀態，分離時段重新建簿。歷史序號與後續 live 原序號的對應記入正規化報告。[上游版本](https://github.com/tardis-dev/tardis-node/commit/57970f89d196c890f5b5ce55eda1cca0b20b1c3b) · [輸入銜接](../history_input.py)

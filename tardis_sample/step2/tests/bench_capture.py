@@ -6,6 +6,7 @@ import gzip
 import hashlib
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import resource
 import sys
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 
 import aiohttp
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,os.environ.get('STEP2_BENCH_CODE',str(Path(__file__).resolve().parents[1])))
 runtime = import_module('01_collector.runtime.worker')
 redundancy = import_module('01_collector.runtime.redundancy')
 
@@ -58,6 +59,18 @@ def signatures(records):
     return {k:v.hexdigest() for k,v in hashes.items()}
 
 
+def disk_size(root):
+    # 取樣可見的 SQLite 主檔、共享記憶體和 WAL 大小，包含未經確認的原文。
+    size = 0
+    for p in root.iterdir():
+        try:
+            if p.is_file():
+                size += p.stat().st_size
+        except FileNotFoundError:
+            continue
+    return size
+
+
 async def exercise(worker, groups, file, speed):
     # 依原始接收時間分派，輸入按小批讀取，避免把三分鐘原文全部載入記憶體。
     samples,queues = [],[asyncio.Queue(32768) for g in groups]
@@ -65,7 +78,7 @@ async def exercise(worker, groups, file, speed):
     tasks = [asyncio.create_task(receiver(worker,g,q,samples)) for g,q in zip(groups,queues)]
     clock = time.monotonic()
     first = None
-    total = peak = 0
+    total = peak = disk = 0
     with gzip.open(file,'rt') as stream:
         for line in stream:
             row = json.loads(line)
@@ -80,13 +93,15 @@ async def exercise(worker, groups, file, speed):
             await queue.put((due,row['raw']))
             peak = max(peak,queue.qsize())
             total += 1
+            if total%2048==0:
+                disk = max(disk,disk_size(worker.spool.root))
             if total%128==0:
                 await asyncio.sleep(0)
     for queue in queues:
         await queue.put(None)
     await asyncio.gather(*tasks)
     worker.spool.close()
-    return total,peak,round(sorted(samples)[int(.99*len(samples))],2)
+    return total,peak,max(disk,disk_size(worker.spool.root)),round(sorted(samples)[int(.99*len(samples))],2)
 
 
 def main():
@@ -104,7 +119,7 @@ def main():
         worker = runtime.Worker(root,cfg,'A')
         cpu,clock = time.process_time(),time.monotonic()
         try:
-            n,peak,lag = asyncio.run(exercise(worker,selected,args.archive,args.speed))
+            n,peak,disk,lag = asyncio.run(exercise(worker,selected,args.archive,args.speed))
             elapsed,cost = time.monotonic()-clock,time.process_time()-cpu
             rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/(1024**2 if sys.platform=='darwin' else 1024)
             with gzip.open(args.archive,'rt') as stream:
@@ -114,7 +129,8 @@ def main():
             print(json.dumps(dict(mode=args.mode,groups=len(selected),speed=args.speed,events=n,
                                   seconds=round(elapsed,2),events_s=round(n/elapsed),cpu_seconds=round(cost,2),
                                   rss_mib=round(rss,1),queue_peak=peak,spool_peak=worker.spool.high_water,
-                                  p99_ms=lag,matching=expected==actual)))
+                                  p99_ms=lag,matching=expected==actual,work_bytes_peak=disk,
+                                  source_sha256=actual)))
             if expected!=actual:
                 raise ValueError('event mismatch')
         finally:

@@ -1,0 +1,192 @@
+[
+  {
+    "batch": 1,
+    "output_csv": {
+      "changed": [],
+      "added": [],
+      "removed": []
+    },
+    "identical_csv": 32,
+    "normalization_fields": {
+      "changed": [
+        "binance_workers",
+        "mapper_reference"
+      ],
+      "added": [],
+      "removed": []
+    },
+    "observations": {
+      "changed": [
+        "forks",
+        "lease"
+      ],
+      "added": [],
+      "removed": []
+    },
+    "comparison_fields": null,
+    "checksums": {
+      "normalization_sha256": "587388b43d43ac24d701506c8274cc318f42e047a68f8319ec1b4a11fd7e4ec5",
+      "comparison_sha256": "f5eb398b681e72699fb130f043597b775ecc9fff8c08166f9efc1883495dbecd"
+    }
+  },
+  {
+    "batch": 2,
+    "output_csv": {
+      "changed": [],
+      "added": [],
+      "removed": []
+    },
+    "identical_csv": 32,
+    "normalization_fields": {
+      "changed": [
+        "mapper_reference"
+      ],
+      "added": [],
+      "removed": []
+    },
+    "observations": {
+      "changed": [
+        "csv_check",
+        "overlap",
+        "revision"
+      ],
+      "added": [],
+      "removed": []
+    },
+    "comparison_fields": {
+      "changed": [],
+      "added": [],
+      "removed": []
+    },
+    "checksums": {
+      "normalization_sha256": "b236274150c959541bd2566f6ef3a31d63a58e24f68cbacd06e4ed9c5219398c",
+      "comparison_sha256": "a712012e3873d841f597f8065cac1bae8434e96e18ee171023b539b44aea394f"
+    },
+    "comparison_pair_changes": []
+  },
+  {
+    "batch": 3,
+    "output_csv": {
+      "changed": [],
+      "added": [],
+      "removed": []
+    },
+    "identical_csv": 32,
+    "normalization_fields": {
+      "changed": [
+        "inputs",
+        "mapper_reference"
+      ],
+      "added": [
+        "contract_version",
+        "csv_receipts"
+      ],
+      "removed": []
+    },
+    "observations": {
+      "changed": [
+        "csv_check",
+        "late",
+        "legacy",
+        "settings_change"
+      ],
+      "added": [],
+      "removed": []
+    },
+    "comparison_fields": {
+      "changed": [
+        "results",
+        "upstream"
+      ],
+      "added": [
+        "comparison_rules",
+        "contract_version",
+        "reference_versions"
+      ],
+      "removed": []
+    },
+    "checksums": {
+      "normalization_sha256": "0dc4718ae7a850c60b148d05fc08bc0b73d8c737c8153f4cf9d48d2b1f43ca88",
+      "comparison_sha256": "f7363114a2149927a52a437dc22345c408973fba49e2a562e7891a22277ea3a2"
+    },
+    "comparison_pair_changes": [
+      "native_dependencies"
+    ]
+  },
+  {
+    "batch": 4,
+    "output_csv": {
+      "changed": [],
+      "added": [],
+      "removed": []
+    },
+    "identical_csv": 32,
+    "normalization_fields": {
+      "changed": [
+        "mapper_reference"
+      ],
+      "added": [
+        "quality"
+      ],
+      "removed": []
+    },
+    "observations": {
+      "changed": [],
+      "added": [],
+      "removed": []
+    },
+    "comparison_fields": {
+      "changed": [
+        "coverage_by_market_type",
+        "upstream"
+      ],
+      "added": [
+        "implementation_sha256",
+        "quality"
+      ],
+      "removed": []
+    },
+    "checksums": {
+      "normalization_sha256": "afdb7cf3ce238e0fc698499a86eb43f23214b0b1dd51d48a425017a94ef94769",
+      "comparison_sha256": "3c9d973c410a172fc525d23b78565c595aa9fe794a72d118c92df791ee6926fb"
+    },
+    "comparison_pair_changes": []
+  },
+  {
+    "batch": 5,
+    "output_csv": {
+      "changed": [],
+      "added": [],
+      "removed": []
+    },
+    "identical_csv": 32,
+    "normalization_fields": {
+      "changed": [
+        "mapper_reference"
+      ],
+      "added": [],
+      "removed": []
+    },
+    "observations": {
+      "changed": [],
+      "added": [],
+      "removed": []
+    },
+    "comparison_fields": {
+      "changed": [
+        "implementation_sha256",
+        "quality",
+        "upstream"
+      ],
+      "added": [
+        "reference_index"
+      ],
+      "removed": []
+    },
+    "checksums": {
+      "normalization_sha256": "6f1c7d41bdb091a7b51a1d58c9eecd69db4c6c478c51075a4b56a1c731f1ae3a",
+      "comparison_sha256": "a30ad209fab02fffa625b50a41e1b8dcbc1b4d0c9e52576a1ca69db875014dbe"
+    },
+    "comparison_pair_changes": []
+  }
+]

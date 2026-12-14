@@ -1,5 +1,4 @@
 """單遍讀取 Bybit 原文，用磁碟容納同一來源在不同席位觀測到的時間倒序。"""
-import json
 from .pending import PendingBooks, book_message
 
 
@@ -9,9 +8,9 @@ class BybitBooks(PendingBooks):
         super().__init__(mapper,reader)
         self.emit = emit
         self.feeds = {}
+        self.serial = 0
         self.db.execute('CREATE TEMP TABLE IF NOT EXISTS bybit_depth('
-                        'market,symbol,channel,seq INTEGER PRIMARY KEY,stamp,number,name,line,record)')
-        self.db.execute('CREATE INDEX IF NOT EXISTS bybit_input ON bybit_depth(market,symbol,channel,seq)')
+                        'feed,seq INTEGER,stamp,number,name,line,kind,local,encoding,raw,PRIMARY KEY(feed,seq)) WITHOUT ROWID')
 
     def consume(self, record):
         # 每個商品、頻道與有效 session 各自重建。其他來源繼續依提交序直接輸出。
@@ -38,12 +37,15 @@ class BybitBooks(PendingBooks):
         _,_,stamp,number,_ = event
         order = stamp,number
         if state is None:
-            state = self.feeds[feed] = dict(session=session,last=order,disordered=False)
+            self.serial += 1
+            state = self.feeds[feed] = dict(id=self.serial,session=session,last=order,disordered=False)
         state['disordered'] |= order<state['last']
         state['last'] = order
         name,line,seq = self.reader.at
-        self.db.execute('INSERT INTO bybit_depth VALUES(?,?,?,?,?,?,?,?,?)',
-                        (*feed,seq,stamp,number,name,line,json.dumps(record)))
+        # 原文直接入欄，不為每筆重新編碼完整 JSON 封裝，原始位置和時鐘獨立保存。
+        self.db.execute('INSERT INTO bybit_depth VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (state['id'],seq,stamp,number,name,line,record['kind'],record['local_timestamp'],
+                         record.get('encoding'),record['raw']))
 
     def flush(self, feed):
         # SQLite 的排序可溢寫磁碟。資料及診斷保留各自原來的 seq、行號及接收時間。
@@ -53,16 +55,19 @@ class BybitBooks(PendingBooks):
         order = 'stamp,number,seq' if state['disordered'] else 'seq'
         if state['disordered']:
             self.mapper.issues['native_depth_reordered'] += 1
-        where = 'market=? AND symbol=? AND channel=?'
+        base = dict(exchange=feed[0],symbol=feed[1],channel=feed[2],session=state['session'])
+        args = (state['id'],)
         previous = self.reader.at
         try:
-            rows = self.db.execute('SELECT name,line,seq,record FROM bybit_depth WHERE '+where+' ORDER BY '+order,feed)
-            for name,line,seq,payload in rows:
+            rows = self.db.execute('SELECT name,line,seq,kind,local,encoding,raw FROM bybit_depth '
+                                   'WHERE feed=? ORDER BY '+order,args)
+            for name,line,seq,kind,local,encoding,raw in rows:
                 self.reader.at = name,line,seq
-                self.emit(self.consume_one(json.loads(payload)))
+                record = dict(base,kind=kind,seq=seq,local_timestamp=local,encoding=encoding,raw=raw)
+                self.emit(self.consume_one(record))
         finally:
             self.reader.at = previous
-        self.db.execute('DELETE FROM bybit_depth WHERE '+where,feed)
+        self.db.execute('DELETE FROM bybit_depth WHERE feed=?',args)
 
     def invalidate(self, market, symbol, channel):
         # 已完整收到的前綴先輸出，再丟棄跨不過缺口的舊簿。

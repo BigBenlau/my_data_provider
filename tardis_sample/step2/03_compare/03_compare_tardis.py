@@ -82,14 +82,15 @@ def build_report(ours, tardis, output, own, ref, scope, start, end, cache, histo
              ours,tardis,start,end,jobs,max_keys)
     results = day_results(output,own,refs,scope,jobs,max_keys)
     report = dict(contract_version=1,comparison_rules='trade_id_and_content_or_event_multiset_v1',
-                  reference_versions={str(p):v for p,v in sorted(refs.signatures.items())},
+                  reference_index=refs.metrics,
                   start_us=start,end_us_exclusive=end,scope_basis=scope.basis,receive_margin_us=MARGIN_US,
                   effective_start_us=scope.start,effective_end_us_exclusive=scope.end,upstream=upstream_summary(scope.report,ours),
                   invalid_pairs=sum(r['assessment']=='invalid_input' for r in results),
                   results=results,coverage_by_market_type=aggregate(results))
     if revise:
         report['revisions'] = revised_reports(compare,ours,tardis,output,refs,scope,start,end,cache,history,jobs,max_keys)
-    report.update(quality=quality(report,scope.report),implementation_sha256=fingerprint())
+    report.update(quality=quality(report,scope.report),implementation_sha256=fingerprint(),
+                  reference_versions={str(p):v for p,v in sorted(refs.signatures.items())})
     atomic_json(output/'comparison.json',report)
     return report
 

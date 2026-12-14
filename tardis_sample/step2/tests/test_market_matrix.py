@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from test_pipeline_boundaries import raw_fixture, old, norm, MID
+from test_pipeline_boundaries import raw_fixture, old, norm, MID, compare
 
 MS = MID//1000
 BUY = dict(id='7',side='buy',price='100',amount='2')
@@ -106,6 +106,17 @@ def expected(m):
                                    'okex-swap':[indexed,marked,funding,final]}[m]
 
 
+def headers(target):
+    # 即使兩階段都改錯同一份 schema，仍由固定欄位順序偵測。
+    fields = ['exchange','symbol','timestamp','local_timestamp']
+    if target in ('book_ticker','quotes'):
+        return fields+['ask_amount','ask_price','bid_price','bid_amount']
+    if target=='derivative_ticker':
+        return fields+['funding_timestamp','funding_rate','predicted_funding_rate','open_interest',
+                       'last_price','index_price','mark_price']
+    return fields+['id','side','price','amount']
+
+
 class FullMarketMatrix(unittest.TestCase):
     def test_fixed_native_records(self):
         # 走正式離線入口，逐個檔案與獨立事件比對。
@@ -124,16 +135,31 @@ class FullMarketMatrix(unittest.TestCase):
                 result = norm.replay(norm.mapper_for(family),root,out)
                 self.assertFalse(result['mapper_issues'])
                 files = set(out.rglob('*.csv'))
+                ref = root.parent/(family+'-ref')
                 for market in markets:
                     for symbol in cfg['market_settings'][market]['symbols']:
                         for target,rows in expected(market):
                             path = out/market/target/f'2024-01-01_{symbol}.csv'
                             with path.open() as handle:
                                 reader = csv.DictReader(handle)
-                                base = dict.fromkeys(reader.fieldnames,'')
+                                self.assertEqual(reader.fieldnames,headers(target))
+                                base = dict.fromkeys(headers(target),'')
                                 base.update(exchange=market,symbol=symbol,timestamp=str(MID),local_timestamp=str(MID+99))
-                                self.assertEqual(list(reader),[dict(base,**row) for row in rows],str(path))
+                                desired = [dict(base,**row) for row in rows]
+                                self.assertEqual(list(reader),desired,str(path))
+                            destination = ref/path.relative_to(out)
+                            destination.parent.mkdir(parents=True,exist_ok=True)
+                            with destination.open('w',newline='') as f:
+                                writer = csv.DictWriter(f,headers(target))
+                                writer.writeheader()
+                                writer.writerows(desired)
                             files.remove(path)
                             count += 1
                 self.assertFalse(files)
+                r = compare.compare(out,ref,root.parent/(family+'-result'),MID,MID+1000)
+                self.assertEqual(len(r['results']),len(result['csv_receipts']))
+                for row in r['results']:
+                    self.assertEqual(row['assessment'],'compared')
+                    matched = row.get('ids_with_matching_content',row.get('exact_event_rows_matched'))
+                    self.assertEqual((row['ours']['rows'],row['tardis']['rows']),(matched,matched))
             self.assertEqual((sources,count),(148,116))

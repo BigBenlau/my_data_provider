@@ -135,7 +135,7 @@ Binance 以 REST 深度快照銜接 WS 深度增量。若前序晚抵達，先�
 
 運行中的固定 A/B 批次可使用 `--date`，也可指定有結束時間的事件窗。當兩席的持久合併水位都達到結束時間加 120 秒，02 固定已封的序號上限。兩分鐘用於等待收訊，整個固定前綴仍按原始 seq 預熱。已停止的 run 可直接全量或分窗重播。舊 supervisor 的 `live_coverage=legacy_sealed_prefix` 只證明當次已封前綴。01 的原文依 UTC 接收日，02 的 Tardis CSV 依映射後事件日，另保留原接收時間。
 
-當日或日內重播若讀到超過等待期的較早事件，會用同一批輸入及封段上限重算受影響日期。日內修訂只到本次截止時刻，成功後才在本次輸出發布 `revisions/YYYY-MM-DD/`，原批次仍可追溯。`late_event_days` 與 `revisions` 記錄受影響日期。報告的 `inputs[].expected_sources` 記下當次商品與原生 channel，`raw_source_counts` 依接收日計算原文，`receive_time_fallbacks` 記錄已知以接收時鐘定時的列。
+當日或日內重播若讀到超過等待期的較早事件，會用同一批輸入及封段上限重算受影響日期。多個修訂日共用一次額外完整重播，分日計算時間範圍、接收餘量、交接統計及收據。日內修訂只到本次截止時刻，成功後才在本次輸出發布 `revisions/YYYY-MM-DD/`，原批次仍可追溯。`late_event_days` 與 `revisions` 記錄受影響日期。報告的 `inputs[].expected_sources` 記下當次商品與原生 channel，`raw_source_counts` 依接收日計算原文，`receive_time_fallbacks` 記錄已知以接收時鐘定時的列。
 
 Coinbase 的 `level2_batch` 按原始 `source_session` 各自建簿。每商品最多六份來源簿常駐記憶體，更久未使用的來源連同價量精度、更新序號及有效時間寫入當次重播的 SQLite 暫存表。後續增量及待接佇列從同一入口恢復來源簿。遇到來源缺口或獨立 run 邊界會同步失效。結束重播時關閉工作庫並回收暫存資料。
 
@@ -160,5 +160,7 @@ Binance 每個市場與商品最近 20,000 筆合併深度更新存於磁碟環�
 每家的輸出路徑為 `<output>/<市場>/<類型>/<UTC 日期>_<商品>.csv`。例如 Bybit 現貨成交位於 `bybit-spot/trades/2026-11-25_BTCUSDT.csv`。舊版的 `output/02_tardis/` 對應目前的 `02_normalize_tardis/output/`。
 
 先查看 `<output>/normalization_report.json`。`status=complete` 表示重播完成。用 `rows`、`timestamp_ranges` 核對輸出筆數及時間範圍，再從 `inputs[].health`、`source_limitations`、`mapper_issues` 與 `recovery_warnings` 判斷來源缺失及復原狀況。`mapper_reference` 記錄上游 commit 與本地程式雜湊，供日後重現結果。
+
+警告超過 1,000 筆時，`recovery_warnings` 保留前 100 筆。需連同報告、CSV 和完整的 `recovery_warnings.jsonl` 一起傳送。`warning_detail` 列明筆數、原因與檔案摘要。`csv_receipts` 保留每份 CSV 的版本、路徑、筆數、時間界線、位元組數和 SHA-256，含只有表頭的檔案。
 
 與 Tardis 參考資料比對時，將這家交易所的輸出根目錄傳給 03 的 `--ours`，並選擇雙方重疊的 UTC 時間窗。[03 對帳指令](../RUN_01_02.md#使用-03-對帳)

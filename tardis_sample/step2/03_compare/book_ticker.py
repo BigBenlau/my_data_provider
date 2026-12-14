@@ -57,7 +57,7 @@ class BookTickerCounts:
         # 跨過額度才建立磁碟表；同一鍵跨檔或跨批仍累加在同一列。
         if not self.spilled:
             self.db.execute('DROP TABLE IF EXISTS book_events')
-            self.db.execute('CREATE TABLE book_events(state TEXT, stamp TEXT, '
+            self.db.execute('CREATE TABLE book_events(state TEXT, stamp INTEGER, '
                             'ours INTEGER DEFAULT 0, tardis INTEGER DEFAULT 0, '
                             'PRIMARY KEY(state,stamp)) WITHOUT ROWID')
             self.spilled = True
@@ -65,7 +65,7 @@ class BookTickerCounts:
             if events:
                 sql = (f'INSERT INTO book_events(state,stamp,{side}) VALUES(?,?,?) '
                        f'ON CONFLICT(state,stamp) DO UPDATE SET {side}={side}+excluded.{side}')
-                self.db.executemany(sql, ((state, str(stamp), n) for (state, stamp), n in events.items()))
+                self.db.executemany(sql, ((state, stamp, n) for (state, stamp), n in events.items()))
                 events.clear()
         self.db.commit()
 

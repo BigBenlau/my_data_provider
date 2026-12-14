@@ -99,6 +99,7 @@ class RefactorContracts(unittest.TestCase):
     def test_half_open_inputs(self):
         # 包含式舊右界加一微秒，明確右界優先。
         for left,valid in [({'ended_us':99},True),({'ended_us':100},False),
+                           ({'status':'running','verified_receive_through_us':90},False),
                            ({'capture_end_us_exclusive':100,'ended_us':110},True),({},False)]:
             with closing(cases.sqlite3.connect(':memory:')) as db:
                 journal = cases.norm.ReplayJournal(db)
@@ -296,3 +297,106 @@ class RefactorContracts(unittest.TestCase):
                     if stage=='common':
                         self.assertFalse(dep.startswith(('01_collector','02_normalize_tardis','03_compare')))
         self.assertGreater(len(list(graph.static_order())),80)
+
+    def test_revisions_in_one_extra_pass(self):
+        # 三個事件日共用一次額外重播，逐日與獨立完整暖機結果核對。
+        from unittest.mock import patch
+        from bench_pipeline import feed_record
+        reader = import_module('02_normalize_tardis.replay_input').RunReader
+        records = [feed_record('publicTrade',i,9) for i in range(9)]
+        cfg = cases.old.group_config('bybit',settings=dict(tokens=['BTC'],markets={'bybit':['publicTrade']}))
+        src = self.root/'input'
+        cases.raw_fixture(src,records,cfg)
+        mapper = cases.norm.mapper_for('bybit')
+        reads = []
+        original = reader.records
+        def counted(instance):
+            # 直接量度原文迭代次數。
+            for row in original(instance):
+                reads.append(row['seq'])
+                yield row
+        with patch.object(reader,'records',counted):
+            out = self.root/'main'
+            r = cases.norm.replay(mapper,src,out,day='2024-01-04')
+        self.assertEqual(len(reads),18)
+        self.assertEqual(len(r['revisions']),3)
+        for day,rel in r['revisions'].items():
+            single = cases.norm.replay(mapper,src,self.root/day,day=day)
+            revised = cases.read(out/rel/'normalization_report.json')
+            for key in ('rows','timestamp_ranges','raw_source_counts','late_event_days','csv_receipts','inputs','mapper_issues'):
+                self.assertEqual(single[key],revised[key],key)
+
+    def test_large_warning_sidecar(self):
+        # 完整附檔與摘要總數一致，首尾皆能定位，對帳不依賴載入全部明細。
+        from unittest.mock import patch
+        from common.contracts import digest
+        with closing(cases.sqlite3.connect(':memory:')) as db, patch.object(cases.LOG,'warning'):
+            journal = cases.norm.ReplayJournal(db)
+            journal.plan([])
+            for seq in range(1200):
+                journal.append(dict(seq=seq,reason='sequence gap',first_seq=seq,last_seq=seq))
+            path = self.root/'normalization_report.json'
+            journal.publish(path,dict(status='completed_with_warnings',warning_count=1200))
+        r = cases.read(path)
+        self.assertLess(len(r['recovery_warnings']),1200)
+        detail = self.root/r['warning_detail']['path']
+        self.assertEqual(digest(detail),r['warning_detail']['sha256'])
+        self.assertEqual([json.loads(row)['seq'] for row in detail.read_text().splitlines()],list(range(1200)))
+        upstream = cases.compare.upstream_summary(r,self.root)
+        self.assertEqual(upstream['missing_sequence_records'],1200)
+        self.assertEqual(upstream['warning_reasons']['sequence gap'],1200)
+        history = import_module('raw_history.lib.output')
+        self.assertEqual(sum(1 for _ in history.replay_warnings(self.root,r)),1200)
+        detail.write_bytes(detail.read_bytes()[:-5])
+        with self.assertRaises(ValueError):
+            list(history.replay_warnings(self.root,r))
+        with self.assertRaises(ValueError):
+            cases.compare.upstream_summary(r,self.root)
+
+    def test_incremental_reference_and_strict_evidence(self):
+        # 冷、熱與僅換一個檔案時的實際重讀量，以及沒有歷史證據時的嚴格判定。
+        ours,ref = self.root/'ours',self.root/'ref'
+        cases.raw_fixture(self.root/'input',[cases.trade(1,1000)],cases.config())
+        cases.window(self.root/'input',ours)
+        files = [cases.csv_file(ref,cases.MARKET,'trades',day,cases.SYMBOL,[])
+                 for day in ('2024-01-01','2024-01-02')]
+        def run(label):
+            # 共用同一個索引，輸出分開。
+            return cases.compare.compare(ours,ref,self.root/label,cases.MID,cases.END)
+        cold,hot = run('cold'),run('hot')
+        self.assertEqual(cold['results'],hot['results'])
+        self.assertEqual(cold['reference_index'],dict(hits=0,scanned=2))
+        self.assertEqual(hot['reference_index'],dict(hits=2,scanned=0))
+        files[0].write_bytes(files[0].read_bytes())
+        changed = run('changed')
+        self.assertEqual(changed['results'],hot['results'])
+        self.assertEqual(changed['reference_index'],dict(hits=1,scanned=1))
+        upstream = dict(status='complete',csv_integrity='receipts',contract_version=1,
+                        quality=dict(configuration_evidence=['verified'],accepted_scope='replayed_window'))
+        pair = dict(assessment='compared',ours={},tardis={})
+        report = dict(results=[pair],upstream=upstream)
+        self.assertFalse(cases.compare.strict_failures(report))
+        upstream['quality']['configuration_evidence'] = ['legacy_unverified']
+        self.assertTrue(cases.compare.strict_failures(report))
+        upstream['quality']['configuration_evidence'] = ['verified']
+        pair['ours']['ids_with_conflicting_content'] = 1
+        self.assertTrue(cases.compare.strict_failures(report))
+
+    def test_binance_text_and_encoded_decimal(self):
+        # 相同成交分別以 JSON 文字、舊式 base64 位元組交付，確保小數不經二進位浮點數。
+        import base64
+        from decimal import Decimal
+        template = cases.trade(1,1000)
+        raw = json.loads(template['raw'])
+        raw['data']['p'] = 'price_placeholder'
+        payload = json.dumps(raw).replace('"price_placeholder"','100.999999999999999999')
+        for encoded in (False,True):
+            record = dict(template,raw=payload)
+            if encoded:
+                record.update(encoding='base64',raw=base64.b64encode(payload.encode()).decode())
+            with closing(cases.sqlite3.connect(':memory:')) as db:
+                mapper = books.Mapper(db)
+                (target,row), = mapper.consume(record)
+                self.assertEqual((target,row['price']),('trades',Decimal('100.999999999999999999')))
+                self.assertEqual(mapper.consume(dict(record,raw='{',encoding=None)),[])
+                self.assertEqual(mapper.issues['invalid_payload'],1)

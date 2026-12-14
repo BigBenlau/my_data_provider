@@ -1,0 +1,480 @@
+[
+  {
+    "case": "forks",
+    "batch": 1,
+    "status": "PASS",
+    "stage": "01→02→03",
+    "market": "binance-futures",
+    "symbol": "BTCUSDT",
+    "channel": "depth@0ms / quotes",
+    "utc_window": "2024-01-01，快照 ID 100 至更新 170",
+    "source_sequence": "原文 1–8，pu=100 至共同後繼 130",
+    "before": {
+      "control": {
+        "raw": 6,
+        "status": "complete",
+        "quality": "review_required",
+        "issues": {},
+        "bid_amount": [
+          "100",
+          "110",
+          "130",
+          "150",
+          "170"
+        ],
+        "proof": [],
+        "snapshot_requests": 0,
+        "gaps": {}
+      },
+      "fork": {
+        "raw": 8,
+        "status": "complete",
+        "quality": "review_required",
+        "issues": {
+          "sequence_gap": 1
+        },
+        "bid_amount": [
+          "100",
+          "110"
+        ],
+        "proof": [
+          [
+            100,
+            130
+          ]
+        ],
+        "snapshot_requests": 0,
+        "gaps": {}
+      },
+      "fork_2": {
+        "raw": 8,
+        "status": "complete",
+        "quality": "review_required",
+        "issues": {
+          "sequence_gap": 1
+        },
+        "bid_amount": [
+          "100",
+          "110"
+        ],
+        "proof": [
+          [
+            100,
+            130
+          ]
+        ],
+        "snapshot_requests": 0,
+        "gaps": {}
+      },
+      "vs_control": {
+        "local": 2,
+        "control": 5,
+        "matched": 2
+      }
+    },
+    "after": {
+      "control": {
+        "raw": 6,
+        "status": "complete",
+        "quality": "review_required",
+        "issues": {},
+        "bid_amount": [
+          "100",
+          "110",
+          "130",
+          "150",
+          "170"
+        ],
+        "proof": [],
+        "snapshot_requests": 0,
+        "protection": 0,
+        "gaps": {}
+      },
+      "fork": {
+        "raw": 8,
+        "status": "complete",
+        "quality": "review_required",
+        "issues": {},
+        "bid_amount": [
+          "100",
+          "110",
+          "130",
+          "150",
+          "170"
+        ],
+        "proof": [
+          [
+            100,
+            130
+          ]
+        ],
+        "snapshot_requests": 0,
+        "protection": 1,
+        "gaps": {}
+      },
+      "fork_2": {
+        "raw": 8,
+        "status": "complete",
+        "quality": "review_required",
+        "issues": {},
+        "bid_amount": [
+          "100",
+          "110",
+          "130",
+          "150",
+          "170"
+        ],
+        "proof": [
+          [
+            100,
+            130
+          ]
+        ],
+        "snapshot_requests": 0,
+        "protection": 1,
+        "gaps": {}
+      },
+      "vs_control": {
+        "local": 5,
+        "control": 5,
+        "matched": 5
+      }
+    },
+    "explanation": "兩條合法增量路徑曾被視為缺序。保存主鏈、逐檔驗證匯合並觸發受控保護快照。",
+    "evidence": "tests/test_refactor_contract.py::RefactorContracts.test_forks"
+  },
+  {
+    "case": "lease",
+    "batch": 1,
+    "status": "PASS",
+    "stage": "01",
+    "market": "binance-futures",
+    "symbol": "ETHUSDT",
+    "channel": "openInterest",
+    "utc_window": "交接時只有新增 ETH 任務到期",
+    "source_sequence": "未提交原文，舊席 old/A",
+    "before": {
+      "claimed": "binance-futures/ETHUSDT/openInterest",
+      "emitted": 1,
+      "error": "KeyError('binance-futures/ETHUSDT/openInterest')"
+    },
+    "after": {
+      "claimed": null
+    },
+    "explanation": "出口共用的任務表沒有按 worker 配置預篩。查詢在排序、租約及扣額前限制資格。",
+    "evidence": "tests/test_refactor_contract.py::RefactorContracts.test_lease"
+  },
+  {
+    "case": "overlap",
+    "batch": 2,
+    "status": "PASS",
+    "stage": "02",
+    "market": "bybit",
+    "symbol": "BTCUSDT",
+    "channel": "orderbook.50 / quotes",
+    "utc_window": "2024-01-01 [00:00:00,00:00:50)，兩批相差 100 µs",
+    "source_sequence": "兩批各 1–2",
+    "before": {
+      "one": {
+        "status": "complete",
+        "rows": 2
+      },
+      "both": {
+        "status": "complete",
+        "rows": 4
+      }
+    },
+    "after": {
+      "one": {
+        "status": "complete",
+        "rows": 2
+      },
+      "both": "overlapping runs require explicit replica merging; unsupported"
+    },
+    "explanation": "運行中來源沒有停止時刻。先檢查實際水位，無從確認先後時拒絕。",
+    "evidence": "tests/test_refactor_contract.py::RefactorContracts.test_overlap"
+  },
+  {
+    "case": "revision",
+    "batch": 2,
+    "status": "PASS",
+    "stage": "03",
+    "market": "binance-futures",
+    "symbol": "BTCUSDT",
+    "channel": "trades",
+    "utc_window": "2024-01-01 的事件於 01-02 00:03:00 收到",
+    "source_sequence": "參考成交 ID 1，外部 CSV 無 raw 序號",
+    "before": {
+      "main": "binance-futures",
+      "status": "compared",
+      "revision_pairs": [
+        [
+          "bybit",
+          "quotes",
+          "missing_reference"
+        ]
+      ]
+    },
+    "after": {
+      "main": "binance-futures",
+      "status": "needs_local_history",
+      "revision_pairs": []
+    },
+    "explanation": "曾只查日期與批次總窗口。現核對交易所、目標、有效時窗及子報告。",
+    "evidence": "tests/test_refactor_contract.py::RefactorContracts.test_revision"
+  },
+  {
+    "case": "csv_check",
+    "batch": 2,
+    "status": "PASS",
+    "stage": "02→03",
+    "market": "binance-futures",
+    "symbol": "BTCUSDT",
+    "channel": "trades",
+    "utc_window": "2024-01-01 [00:00:00,00:00:50)",
+    "source_sequence": "原文 1–2",
+    "before": {
+      "expected_rows": 2,
+      "valid": {
+        "assessment": "compared",
+        "observed": 2,
+        "invalid": 0,
+        "status": "assessed",
+        "id_coverage": 1.0,
+        "content": 1
+      },
+      "truncated": {
+        "assessment": "compared",
+        "observed": 1,
+        "invalid": 0,
+        "status": "assessed",
+        "id_coverage": 1.0,
+        "content": 1
+      },
+      "zero": {
+        "assessment": "empty_window",
+        "observed": 0,
+        "invalid": 0,
+        "status": "assessed",
+        "id_coverage": 0.0,
+        "content": 0
+      },
+      "extra": {
+        "assessment": "compared",
+        "observed": 1,
+        "invalid": 0,
+        "status": "assessed",
+        "id_coverage": 1.0,
+        "content": 1
+      },
+      "price": {
+        "assessment": "compared",
+        "observed": 2,
+        "invalid": 0,
+        "status": "assessed",
+        "id_coverage": 1.0,
+        "content": 0
+      },
+      "time": "ValueError(\"invalid literal for int() with base 10: 'bad'\")"
+    },
+    "after": {
+      "expected_rows": 2,
+      "valid": {
+        "assessment": "compared",
+        "observed": 2,
+        "invalid": 0,
+        "status": "assessed",
+        "id_coverage": 1.0,
+        "content": 1
+      },
+      "truncated": {
+        "assessment": "invalid_input",
+        "observed": null,
+        "invalid": 1,
+        "status": "partial_invalid_input",
+        "id_coverage": null,
+        "content": null
+      },
+      "zero": {
+        "assessment": "invalid_input",
+        "observed": null,
+        "invalid": 1,
+        "status": "partial_invalid_input",
+        "id_coverage": null,
+        "content": null
+      },
+      "extra": {
+        "assessment": "invalid_input",
+        "observed": null,
+        "invalid": 1,
+        "status": "partial_invalid_input",
+        "id_coverage": null,
+        "content": null
+      },
+      "price": {
+        "assessment": "invalid_input",
+        "observed": null,
+        "invalid": 1,
+        "status": "partial_invalid_input",
+        "id_coverage": null,
+        "content": null
+      },
+      "time": {
+        "assessment": "invalid_input",
+        "observed": null,
+        "invalid": 1,
+        "status": "partial_invalid_input",
+        "id_coverage": null,
+        "content": null
+      }
+    },
+    "explanation": "曾略過整檔收據。第二批隔離格式及列數錯誤，第三批再按 SHA-256 捕捉等列數替換。",
+    "evidence": "tests/test_refactor_contract.py::RefactorContracts.test_csv_check"
+  },
+  {
+    "case": "settings_change",
+    "batch": 3,
+    "status": "PASS",
+    "stage": "01→02→03",
+    "market": "binance-futures",
+    "symbol": "BTCUSDT / ETHUSDT",
+    "channel": "trades",
+    "utc_window": "2024-01-01 [00:00:00,00:00:50)，ETH 於第 200 秒新增",
+    "source_sequence": "序號 1，已驗證水位第 180 秒",
+    "before": {
+      "before": {
+        "seq": 1,
+        "rows": 1,
+        "matched": 1,
+        "reference": 1,
+        "pairs": {
+          "BTCUSDT": "compared"
+        }
+      },
+      "after": {
+        "seq": 1,
+        "rows": 1,
+        "matched": 1,
+        "reference": 2,
+        "pairs": {
+          "BTCUSDT": "compared",
+          "ETHUSDT": "missing_local"
+        }
+      }
+    },
+    "after": {
+      "before": {
+        "seq": 1,
+        "rows": 1,
+        "matched": 1,
+        "reference": 1,
+        "pairs": {
+          "BTCUSDT": "compared"
+        }
+      },
+      "after": {
+        "seq": 1,
+        "rows": 1,
+        "matched": 1,
+        "reference": 1,
+        "pairs": {
+          "BTCUSDT": "compared"
+        }
+      }
+    },
+    "explanation": "原先以新訂閱回推歷史。由不可變的前綴和設定歷史計算原日分母。",
+    "evidence": "tests/test_refactor_contract.py::RefactorContracts.test_settings_change"
+  },
+  {
+    "case": "legacy",
+    "batch": 3,
+    "status": "PASS",
+    "stage": "raw_history→02",
+    "market": "binance-futures",
+    "symbol": "BTCUSDT",
+    "channel": "depthSnapshot / quotes",
+    "utc_window": "2024-01-01，generation 1",
+    "source_sequence": "1–5，快照 100，更新 101–103",
+    "before": {
+      "input": {
+        "raw": 5,
+        "quotes": 3,
+        "issues": {},
+        "detail": []
+      },
+      "history": {
+        "raw": 4,
+        "quotes": 0,
+        "issues": {
+          "invalid_payload": 1
+        },
+        "detail": [
+          "'request_started_us'"
+        ]
+      }
+    },
+    "after": {
+      "input": {
+        "raw": 5,
+        "quotes": 3,
+        "issues": {},
+        "detail": []
+      },
+      "history": {
+        "raw": 5,
+        "quotes": 3,
+        "issues": {},
+        "detail": []
+      }
+    },
+    "explanation": "轉檔曾捨棄 snapshot_begin。明確保留控制事件與世代，靜態歷史發布前以 02 重播。",
+    "evidence": "tests/test_refactor_contract.py::RefactorContracts.test_legacy"
+  },
+  {
+    "case": "late",
+    "batch": 3,
+    "status": "PASS",
+    "stage": "02",
+    "market": "binance-futures",
+    "symbol": "BTCUSDT",
+    "channel": "trades",
+    "utc_window": "2024-01-01 [00:00:00,00:00:50)，第 190 秒收到舊事件",
+    "source_sequence": "前綴 1 和 2，驗證接收水位分別為 180 秒與 360 秒",
+    "before": {
+      "first": {
+        "latest": 1,
+        "selected": 1,
+        "rows": 1
+      },
+      "rerun": {
+        "latest": 2,
+        "selected": 1,
+        "rows": 1
+      },
+      "next_revisions": {
+        "2024-01-01": "revisions/2024-01-01"
+      }
+    },
+    "after": {
+      "first": {
+        "latest": 1,
+        "selected": 1,
+        "rows": 1
+      },
+      "rerun": {
+        "latest": 2,
+        "selected": 1,
+        "rows": 1
+      },
+      "latest": {
+        "selected": 2,
+        "rows": 2
+      },
+      "next_revisions": {
+        "2024-01-01": "revisions/2024-01-01"
+      }
+    },
+    "explanation": "原預設讀首版，缺少直接選版。保留首版，增加 latest 與可驗證指定序號。",
+    "evidence": "tests/test_refactor_contract.py::RefactorContracts.test_late"
+  }
+]

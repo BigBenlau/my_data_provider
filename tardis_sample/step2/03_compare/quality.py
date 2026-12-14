@@ -1,5 +1,5 @@
 """分離業務分母、來源證據與嚴格驗收判定。"""
-from common.contracts import digest
+from common.contracts import digest, VERSION
 from pathlib import Path
 
 
@@ -65,12 +65,22 @@ def strict_failures(report):
     # 只有完整可用的雙側證據才能通過嚴格驗收，合法的雙側空窗可接受。
     if not report['results'] or report['upstream']['status']!='complete':
         return True
+    upstream = report['upstream']
+    evidence = upstream.get('quality',{})
+    if upstream.get('csv_integrity')!='receipts' or upstream.get('contract_version')!=VERSION:
+        return True
+    if evidence.get('configuration_evidence')!=['verified'] or evidence.get('accepted_scope')!='replayed_window':
+        return True
     if any(v['status']!='compared' or v.get('strict_failed') for v in report.get('revisions',{}).values()):
         return True
     for row in report['results']:
         if row['assessment'] not in ('compared','empty_window') or row.get('missing_reference_receive_dates'):
             return True
         if any(row.get(k) for k in ('only_ours_ids','only_tardis_ids','unmatched_ours_rows','unmatched_tardis_rows')):
+            return True
+        if any(row[side].get('ids_with_conflicting_content') for side in ('ours','tardis')):
+            return True
+        if row.get('type')=='trades' and any(row[side].get('duplicate_identical_rows') for side in ('ours','tardis')):
             return True
         if row.get('shared_trade_ids')!=row.get('ids_with_matching_content'):
             return True

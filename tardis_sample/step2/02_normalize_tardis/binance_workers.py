@@ -24,7 +24,7 @@ def global_reset():
 
 
 class Partition:
-    def __init__(self, state, stats, root, run_id, dest, incoming, start, end, batch_size):
+    def __init__(self, state, stats, root, run_id, dest, incoming, start, end, batch_size, targets):
         # 每席有自己的成交索引，跨 run 保留同一商品的 ID 與交接來源。
         from .mappers.binance import Mapper
         from .csv_output import Output
@@ -33,6 +33,7 @@ class Partition:
         self.metrics = sqlite3.connect(stats)
         self.journal = ReplayJournal(self.metrics)
         self.journal.current = str(root)
+        self.journal.targets = targets
         self.writer = Output(dest, Mapper.types, self.journal)
         self.reader = RunReader(root, {}, self.db, self, global_reset, False, 0)
         self.mapper = Mapper(self.db)
@@ -227,7 +228,7 @@ class BinanceWorkers:
             def open_pool(slot):
                 # 只有確實收到行情的分區才建立程序與資料庫。
                 args = (self.work / f'{slot}.sqlite', Path(run_dir) / f'{slot}.sqlite', reader.root,
-                        reader.manifest.get('run_id'), writer.root, writer.incoming, start, end, batch_size)
+                        reader.manifest.get('run_id'), writer.root, writer.incoming, start, end, batch_size, writer.journal.targets)
                 return stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=get_context('spawn'),
                                                                initializer=start_partition, initargs=args))
             dispatch = Dispatch(self.count, open_pool, self.owners, writer, batch_size)

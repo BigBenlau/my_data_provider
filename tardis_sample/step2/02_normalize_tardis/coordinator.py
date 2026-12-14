@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import sqlite3
 import sys
 from common import LOG, STEP2_ROOT, atomic_json
-from common.source_coverage import MARGIN_US
+from common.source_coverage import DAY_US, MARGIN_US
 from .binance_workers import BinanceWorkers, OrderedReplayRequired
 from .handover import merge_outputs
 from .replay_report import ReplayJournal
@@ -62,6 +62,7 @@ def replay(mapper_class, source, output, recover=False, start=None, end=None, da
         raise ValueError('binance_workers must be positive and applies only to Binance')
     with closing(sqlite3.connect('')) as scratch:
         journal = ReplayJournal(scratch)
+        journal.targets = _revision if isinstance(_revision,dict) else {}
         if _frozen is None:
             journal.selection = selection(source,previous_input,as_of,as_of_seq)
             merge = plan_inputs(journal, mapper_class, source, previous_input, recover, day, end)
@@ -158,20 +159,35 @@ def replay_pair(mapper_class, writer, options, report, issues, workers=None):
 
 
 def publish_revisions(mapper, journal, output, options, frozen):
-    # 重新固定同一組來源上限並重算完整事件日；新版本驗收成功後才在本次輸出可見。
-    revisions = {}
+    # 所有修訂日共用一次完整暖機，僅選取要求的日期寫出，暫存成功才整體改名。
+    windows = {}
     for day in sorted(journal.revision_days):
-        versions = output / 'revisions'
-        versions.mkdir(exist_ok=True)
-        with TemporaryDirectory(dir=versions) as stage:
-            dest = Path(stage) / 'result'
-            start,day_end = time_window(None,None,day)
-            end = min(day_end,options[2])
-            replay(mapper,None,dest,recover=options[0],start=start,end=end,batch_size=options[3],
-                   result='compact',binance_workers=options[4],_frozen=frozen,_revision=True)
-            dest.rename(versions / day)
-        revisions[day] = f'revisions/{day}'
-    return revisions
+        low,high = time_window(None,None,day)
+        windows[low//DAY_US] = (day,min(high,options[2]))
+    with TemporaryDirectory(dir=output) as temp:
+        dest = Path(temp)/'replay'
+        replay(mapper,None,dest,recover=options[0],start=min(windows)*DAY_US,
+               end=windows[max(windows)][1],batch_size=options[3],result='compact',
+               binance_workers=options[4],_frozen=frozen,_revision=windows)
+        (dest/'days').rename(output/'revisions')
+    return {day:f'revisions/{day}' for day,_ in windows.values()}
+
+
+def publish_days(journal,path,report):
+    # 每日統計、接收餘量與雙 run 配對分別寫入各自報告；不複製或再讀原文。
+    for ordinal,(day,end) in journal.targets.items():
+        folder = path.parent/'days'/day
+        folder.mkdir(parents=True)
+        for csv in path.parent.glob(f'*/*/{day}_*.csv'):
+            target = folder/csv.relative_to(path.parent)
+            target.parent.mkdir(parents=True,exist_ok=True)
+            csv.rename(target)
+        part = dict(report,start_us=ordinal*DAY_US,end_us=end)
+        if 'run_merge' in part:
+            a,b,n = journal.merge_counts[day]
+            part['run_merge'] = dict(part['run_merge'],previous_rows=a,current_rows=b,matched_rows=n,output_rows=a+b-n)
+        journal.selected = day
+        journal.publish(folder/path.name,part)
 
 
 def process_runs(mapper_class, writer, options, report, path, frozen):
@@ -202,7 +218,10 @@ def process_runs(mapper_class, writer, options, report, path, frozen):
         review = journal.warning_count or journal.source_issues or mapping_issues or report['source_limitations'] or report['status'] == 'failed'
         report['data_quality'] = 'review_required' if review else 'no_detected_issue'
         report['quality'] = quality_axes(journal,report,mapping_issues)
-        journal.publish(path, report)
+        if journal.targets and report['status']!='failed':
+            publish_days(journal,path,report)
+        else:
+            journal.publish(path, report)
         LOG.info('event=normalization_finished exchange=%s status=%s rows=%s', mapper_class.family, report['status'], writer.total)
 
 

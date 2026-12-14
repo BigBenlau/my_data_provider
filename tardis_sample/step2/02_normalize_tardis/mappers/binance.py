@@ -175,6 +175,8 @@ class Mapper:
         # 建立磁碟 SQLite trade ID 索引與可重置的行情狀態，控制長期重播記憶體用量。
         self.db = db
         self.trades = TradeVersions(db)
+        # 每個重播 worker 獨享解碼器，保留十進位精度及舊式位元組編碼判斷。
+        self.decode_text = json.JSONDecoder(parse_float=Decimal).decode
         self.books={};self.tickers={};self.sessions={};self.previous_bbo={};self.issues=Counter()
         self.depth_history={}
         db.execute('''CREATE TABLE IF NOT EXISTS depth_history (market, symbol, slot INTEGER, serial INTEGER, received INTEGER,
@@ -385,7 +387,7 @@ class Mapper:
             return []
         try:
             raw = base64.b64decode(record['raw']) if record.get('encoding') == 'base64' else record['raw']
-            data = json.loads(raw, parse_float=Decimal)
+            data = self.decode_text(raw) if isinstance(raw,str) else json.loads(raw, parse_float=Decimal)
             if record['kind'] == 'ws':
                 if not isinstance(data, dict) or data.get('stream') != f'{symbol.lower()}@{channel}':
                     return []

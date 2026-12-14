@@ -75,13 +75,20 @@ def upstream_summary(report, root):
         if reason=='sequence gap' and missing is not None:
             a,b = warning.get('first_seq'),warning.get('last_seq')
             missing = missing+b-a+1 if type(a) is int and type(b) is int and a<=b else None
+    detail = report.get('warning_detail')
+    if detail:
+        from common.contracts import digest
+        path = Path(root)/'recovery_warnings.jsonl'
+        if detail['path']!=path.name or digest(path)!=detail['sha256'] or detail['rows']!=report['warning_count']:
+            raise ValueError('warning sidecar mismatch')
+        counts,missing = detail['reasons'],detail['missing_sequence_records']
     warning_count = report.get('warning_count',len(warnings) if isinstance(warnings,list) else None)
     return dict(status=report['status'],root=str(root),contract_version=report.get('contract_version'),
                 csv_integrity='receipts' if 'csv_receipts' in report else 'legacy_unverified',
-                mapper_reference=report.get('mapper_reference'),warning_count=warning_count,data_quality=report.get('data_quality'),
+                quality=report.get('quality',{}),mapper_reference=report.get('mapper_reference'),warning_count=warning_count,data_quality=report.get('data_quality'),
                 utc_date=report.get('utc_date'),receive_margin_us=report.get('receive_margin_us'),
                 start_us=report.get('start_us'),end_us_exclusive=report.get('end_us'),raw_records=report.get('raw_records'),
-                warning_reasons=dict(counts),missing_sequence_records=missing,mapper_issues=report.get('mapper_issues'),
+                warning_reasons=dict(counts),warning_detail=detail,missing_sequence_records=missing,mapper_issues=report.get('mapper_issues'),
                 inputs=[{k:v[k] for k in keys if k in v} for v in report.get('inputs',[])])
 
 
@@ -202,20 +209,23 @@ class References:
         for (m,t,d,s),path in files.items():
             self.by_series[m,t,s].append((d,path))
         self.events = {}
+        self.metrics = dict(hits=0,scanned=0)
+        self.pending = []
         self.signatures = {}
         self.invalid = {}
         self.unknown_event_days = {}
         self.late = defaultdict(set)
         with closing(sqlite3.connect(cache,timeout=60)) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS event_files_v5(path TEXT PRIMARY KEY, signature TEXT, summary TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS event_files_v6(path TEXT PRIMARY KEY, signature TEXT, summary TEXT)')
 
     def scan(self, db, path, target):
         # 同一份 gzip 只需建一次日期索引，空檔仍可提供名義接收日的覆蓋資訊。
         sig = signature(path)
-        name = str(path.resolve())
-        row = db.execute('SELECT summary FROM event_files_v5 WHERE path=? AND signature=?',(name,sig)).fetchone()
+        name = str(path.absolute())
+        row = db.execute('SELECT summary FROM event_files_v6 WHERE path=? AND signature=?',(name,sig)).fetchone()
         self.signatures[path] = sig
         if row:
+            self.metrics['hits'] += 1
             summary,error,unknown = json.loads(row[0])
             if error:
                 self.invalid[path] = error
@@ -250,24 +260,43 @@ class References:
                 receipts[received_day] = [min(a,local),max(b,local),min(t,stamp)]
         if signature(path) != sig:
             raise ValueError(f'reference changed while indexing: {path}')
-        with db:
-            db.execute('INSERT OR REPLACE INTO event_files_v5 VALUES(?,?,?)',(name,sig,json.dumps([summary,self.invalid.get(path),path in self.unknown_event_days])))
+        self.metrics['scanned'] += 1
+        self.pending.append((name,sig,json.dumps([summary,self.invalid.get(path),path in self.unknown_event_days])))
+        if len(self.pending)>=128:
+            self.save(db)
         return summary
 
-    def prepare(self, series):
-        # 只索引此次有關的市場、商品和類型；以檔內實際的 timestamp 路由。
-        if series in self.events:
-            return
-        by_day = defaultdict(list)
+    def save(self, db):
+        # 讀取壓縮檔時不占用共用索引寫鎖，只將已驗證的摘要分批提交。
+        if self.pending:
+            with db:
+                db.executemany('INSERT OR REPLACE INTO event_files_v6 VALUES(?,?,?)',self.pending)
+            self.pending.clear()
+
+    def prepare_many(self, series):
+        # 整批共用一條連線；不同作業透過路徑、實體版號及相同驗證規則重用快取。
         with closing(sqlite3.connect(self.cache,timeout=60)) as db:
-            for nominal,path in self.by_series[series]:
-                summary = self.scan(db,path,series[1])
-                if path in self.unknown_event_days:
-                    by_day[None].append(path)
-                for day,receipts in summary.items():
-                    by_day[day].append(path)
-                    for received_day,(first,last,earliest) in receipts.items():
-                        self.late[received_day].add((day,first,last,earliest,series))
+            for key in series:
+                if key not in self.events:
+                    self.prepare_one(db,key)
+            self.save(db)
+
+    def prepare(self, series):
+        # 保留單一商品匯出和歷史修訂所用的介面。
+        if series not in self.events:
+            self.prepare_many([series])
+
+    def prepare_one(self, db, series):
+        # 以檔內實際的 timestamp 路由，保留所有不確定的事件日與跨日遲到。
+        by_day = defaultdict(list)
+        for _,path in self.by_series[series]:
+            summary = self.scan(db,path,series[1])
+            if path in self.unknown_event_days:
+                by_day[None].append(path)
+            for day,receipts in summary.items():
+                by_day[day].append(path)
+                for received_day,(first,last,earliest) in receipts.items():
+                    self.late[received_day].add((day,first,last,earliest,series))
         self.events[series] = by_day
 
     def selection(self, key, spans):

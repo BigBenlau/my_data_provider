@@ -17,7 +17,7 @@ def number(value):
 
 def timestamp_us(value):
     # 禁止小數、符號、超出可表達 UTC 年份的時間。
-    if not value.isascii() or not value.isdigit() or len(value)>18 or int(value)>=253402300800000000:
+    if not value.isascii() or not value.isdigit() or len(value)>18 or (len(value)==18 and value>='253402300800000000'):
         raise ValueError('invalid timestamp')
     return int(value)
 
