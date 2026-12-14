@@ -114,7 +114,7 @@ def provision(parent, job, up):
     # 在建立任何候選之前把實體目錄、映像與舊席位身分寫進原交接紀錄。
     target = Path(job['target'])
     verify_release(target,up)
-    root,project = batch_directory(parent/'.active-run.json',target,up['settings'],image_code=up['code'])
+    root,project = batch_directory(parent/'.active-run.json',target,up['settings'],image_code=up['code'],controller=up.get('controller'))
     if not up.get('image'):
         up.update(project=project,image=build_image(root,project))
         publish_deployment(parent/'.rotation.json',job)
@@ -493,12 +493,12 @@ def upgrade(parent, dry_run):
     if os.getuid()==0:
         raise ValueError('run the upgrade as the non-root collector owner')
     if not dry_run:
-        with exclusive(parent/'.launch.lock'):
-            return prepare(parent,False)
+        with exclusive(parent/'.launch.lock') as lock:
+            return prepare(parent,False,lock=lock)
     return prepare(parent,True)
 
 
-def prepare(parent, dry_run):
+def prepare(parent, dry_run, *, lock=None):
     # 只有已存在的首輪交接能進入此分支，完成後重跑亦不建立另一份新歸檔。
     path = parent/'.rotation.json'
     job = read_deployment(path)
@@ -510,5 +510,10 @@ def prepare(parent, dry_run):
         job['upgrade'] = preflight(parent,job)
         job['target'] = str(parent/new_run_id())
         if not dry_run:
+            from .snapshot import save
+            job['upgrade']['controller'] = save(parent, job['upgrade']['code'])
             publish_deployment(path,job)
+    if lock is not None and not dry_run:
+        from .controller import dispatch
+        return dispatch(parent, job, lock)
     return preview(job) if dry_run else resume(parent,job)

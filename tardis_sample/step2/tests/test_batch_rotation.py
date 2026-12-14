@@ -289,7 +289,8 @@ class RotationTests(unittest.TestCase):
         # 以單一交易所驗證狀態機，Compose 掛載與選中哪些角色另以實際參數檢查。
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.parent = Path(tmp.name).resolve()
+        self.parent = Path(tmp.name).resolve()/'raw'
+        self.parent.mkdir()
         self.old = self.parent/'old'
         self.root = self.old/'binance'
         self.root.mkdir(parents=True)

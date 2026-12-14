@@ -15,7 +15,7 @@ def exclusive(path, wait=False, shared=False):
     with path.open('a') as lock:
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         fcntl.flock(lock, mode | (0 if wait else fcntl.LOCK_NB))
-        yield
+        yield lock
 
 
 def read(path):

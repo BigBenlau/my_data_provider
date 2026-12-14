@@ -13,12 +13,13 @@ from ..ops.ws_health import snapshot
 from ..runtime.network.handshake import legacy_window
 from ..runtime.network.transport import adapter
 from ..runtime.redundancy import COLLECTOR_ROOT, code_version, fingerprint, group_config, identity, load_settings, source_inventory
-from ..runtime.state import exclusive, new_run_id, publish, publish_deployment, read, read_deployment
+from ..runtime.state import new_run_id, publish, publish_deployment, read, read_deployment
 from ..storage.archive.reclaim import connect
 from ..storage.archive.retention import sync_directory
 from ..storage.segments.cohorts import archive_root, delivered, retire, schedule_path
 from .launch import batch_directory, compose_up, layout
 from .handover import worker_issues
+from .snapshot import save
 
 ERRORS = (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error, subprocess.CalledProcessError)
 
@@ -55,6 +56,9 @@ def begin(old, parent, forced, hours):
         for ex,record in families.items():
             record.update(phase='queued',overlap_seconds=600,
                           due=0 if forced else manifests[ex]['started_us']/1e6+hours*3600)
+    if any(record['expected']['code_hash'] != code for record in families.values()):
+        raise ValueError('capture source changed while planning rotation; retry after checkout completes')
+    job['controller'] = save(parent, code)
     publish_deployment(parent/'.rotation.json',job)
     return job
 
@@ -73,7 +77,7 @@ def launch(job, path):
         return
     if code_version()!=job['code']:
         raise ValueError('checkout changed during initial launch; restore the release used to start this rotation')
-    root,project = batch_directory(path.parent/'.active-run.json',new,job['settings'])
+    root,project = batch_directory(path.parent/'.active-run.json',new,job['settings'],controller=job.get('controller'))
     layout(root,job['families'],job['settings'],previous=Path(job['old']))
     for ex,record in job['families'].items():
         if read(Path(job['old'])/ex/'manifest.json').get('archive_id'):
@@ -101,7 +105,7 @@ def launch_next(job, path):
     record = job['families'][ex]
     if record['phase']!='queued' or time.time()<due:
         return
-    root,project = batch_directory(path.parent/'.active-run.json',Path(job['new']),job['settings'])
+    root,project = batch_directory(path.parent/'.active-run.json',Path(job['new']),job['settings'],controller=job.get('controller'))
     image = job.get('image') or build_image(root,project)
     job.update(project=project,image=image)
     publish_deployment(path,job)
@@ -287,8 +291,24 @@ def finish_previous(job, ex, record, root, roles):
     return []
 
 
+def select_job(parent, previous, hours):
+    # 只有新一輪才按目前 checkout 選定設定、程式與候選批次，重送已完成的指定批次維持冪等。
+    if hours<=0:
+        raise ValueError('--hours must be positive')
+    active = read_deployment(parent/'.active-run.json').get('path')
+    if previous:
+        previous = str(Path(previous).resolve())
+        if active and active!=previous:
+            if read_deployment(Path(active)/'release.json').get('previous')==previous:
+                return dict(status='complete',old=os.path.relpath(previous),new=os.path.relpath(active))
+            raise ValueError('--from differs from the active batch; use rotate without --from to continue')
+    if not (previous or active):
+        raise ValueError('no active batch; use start or rotate --from EXISTING_BATCH')
+    return begin(Path(previous or active).resolve(),parent,bool(previous),hours)
+
+
 def tick(parent, previous, hours):
-    # 每次 cron 只推進唯一候選。寫入日誌與 active 指標的順序允許任一步中斷後重跑。
+    # 鎖內只推進已登記的一輪。寫入日誌與 active 指標的順序允許任一步中斷後重跑。
     journal,pointer = parent/'.rotation.json',parent/'.active-run.json'
     job = read_deployment(journal)
     active = read_deployment(pointer).get('path')
@@ -296,21 +316,11 @@ def tick(parent, previous, hours):
         from .upgrade import resume
         return resume(parent,job)
     if job.get('code') and job['code']!=code_version():
-        raise ValueError('checkout changed during handover; for an existing bootstrap use --upgrade-overlap --fresh-archive binance --dry-run')
+        raise ValueError('rotation controller fingerprint mismatch; restore the registered deployment')
     if hours<=0:
         raise ValueError('--hours must be positive')
-    if previous:
-        previous = str(Path(previous).resolve())
-        if not job and active and read_deployment(Path(active)/'release.json').get('previous')==previous and active!=previous:
-            return dict(status='complete',old=os.path.relpath(previous),new=os.path.relpath(active))
-        if (job and job['old']!=previous or not job and active and active!=previous):
-            raise ValueError('--from differs from the active batch; use rotate without --from to continue')
-    if not job:
-        if not (previous or active):
-            raise ValueError('no active batch; use start or rotate --from EXISTING_BATCH')
-        job = begin(Path(previous or active).resolve(),parent,bool(previous),hours)
-        if 'status' in job:
-            return job
+    if previous and job['old']!=str(Path(previous).resolve()):
+        raise ValueError('--from differs from the active batch; use rotate without --from to continue')
     if active and active not in (job['old'],job['new']):
         raise ValueError('active batch changed during handover')
     launch(job,journal)
@@ -395,13 +405,6 @@ def retry_empty(parent, previous, hours):
 
 
 def rotate(previous=None, hours=24, retry=False):
-    # 與一般啟動器共用主機鎖；上輪仍在驗證大型日檔時，不另啟一批或堆積 cron 程序。
-    parent = COLLECTOR_ROOT/'output/raw'
-    parent.mkdir(parents=True,exist_ok=True)
-    try:
-        with exclusive(parent/'.launch.lock'):
-            if retry:
-                return retry_empty(parent,previous,hours)
-            return tick(parent,previous,hours)
-    except BlockingIOError:
-        return dict(status='busy')
+    # 保留原有 Python 入口，與命令列共用選版及啟動鎖。
+    from .controller import rotate as run
+    return run(previous, hours, retry, parent=COLLECTOR_ROOT/'output/raw')

@@ -22,7 +22,8 @@ class UpgradeTests(unittest.TestCase):
         # 所有路徑都在臨時資料夾，模擬兩個存在的批次及新候選。
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name).resolve()
+        self.base = Path(tmp.name).resolve()/'raw'
+        self.base.mkdir()
         self.target,self.middle,self.old = [self.base/a for a in ('next','current','legacy')]
         for base in (self.target,self.middle,self.old):
             base.mkdir()

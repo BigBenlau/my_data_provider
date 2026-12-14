@@ -69,14 +69,13 @@ def main(argv=None):
     if args.command == 'capture':
         from .runtime.capture import capture
         return asyncio.run(capture(args))
-    from .deploy.launch import prepare, start_stack
     try:
         if args.command=='status':
             from .ops.status import status
             return status(args)
         if args.command in ('rotate','reclaim'):
             if args.command=='rotate':
-                from .deploy.rotate import rotate
+                from .deploy.controller import rotate
                 if args.upgrade_overlap or args.fresh_archive or args.dry_run:
                     if not (args.upgrade_overlap and args.fresh_archive) or args.previous or args.retry_empty:
                         parser.error('use --upgrade-overlap --fresh-archive binance [--dry-run] without --from or --retry-empty')
@@ -90,6 +89,7 @@ def main(argv=None):
                 result = reclaim(args.input)
             print(json.dumps(result,ensure_ascii=False),flush=True)
             return int(bool(result.get('errors')))
+        from .deploy.launch import prepare, start_stack
         settings, plans = prepare(args)
         if args.command == 'start':
             return start_stack(settings, plans, args.output, filtered=bool(args.markets or args.symbols))

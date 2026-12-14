@@ -23,7 +23,7 @@ def prepare(args):
     return settings, plans
 
 
-def batch_directory(pointer, output, settings, *, image_code=None):
+def batch_directory(pointer, output, settings, *, image_code=None, controller=None):
     # 一次選定新目錄，重複啟動或 Compose 局部失敗後重試都接續同一批次。
     if output:
         root = output.resolve()
@@ -36,6 +36,8 @@ def batch_directory(pointer, output, settings, *, image_code=None):
     stored = read_deployment(root/'release.json')
     project = stored.get('project') or 'step2-' + fingerprint(new_run_id())[:16]
     release = dict(project=project, code=image_code or code_version(), settings=fingerprint(settings))
+    if controller is not None:
+        release['controller'] = controller
     if stored and any(stored.get(k) != v for k,v in release.items()):
         raise ValueError(f'{root}: release or settings changed; use rotate --from for a full deployment')
     if not stored and any(root.iterdir()):

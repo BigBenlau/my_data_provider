@@ -1,6 +1,6 @@
 # 01 原生行情採集
 
-從專案根目錄執行以下命令。第一行預覽訂閱，第二行啟動採集。主機需要 Python 3.10+、Docker Engine 與 Compose v2。程式和依賴由目前 checkout 建置。
+從專案根目錄執行以下命令。第一行預覽訂閱，第二行啟動採集。主機需要 Python 3.10+、Docker Engine 與 Compose v2。首次啟動使用目前 checkout 的程式和建置設定。
 
 ```bash
 python3 tardis_sample/step2/01_collector/01_collect.py plan
@@ -52,6 +52,8 @@ merged/binance/
 <批次>/binance                    指向對應 inputs/<批次> 的相對連結
 <批次>/release.json               worker 專案、固定合併專案及設定指紋
 ```
+
+每輪由 [部署入口](deploy/controller.py) 先保存並驗證主機程式及 Docker 建置來源。交接期間可更新 checkout，原排程使用該輪固定版本續跑。新程式會在下一輪開始時生效，採集指紋變更時自動建置映像。保留 `output/.rotate-versions/` 及 `output/raw/.rotation.json`，詳見 [日常更新與交接版本](deploy/DOCKER_DEPLOYMENT.md#日常更新與交接版本)。
 
 主機 cron 每分鐘執行 `rotate`，各家滿 24 小時後依次啟動新 A/B，至少重疊收訊十分鐘。新舊席位共用合併器，所有重疊段都參與排序。每家獨立核對接手證據，兩個新席位即使全是副本，能指出已驗證的正式序號亦可接手。舊席正常封尾、等待緩衝、排空並核對 spool 後移除舊容器及暫存庫。02 一直讀 `output/raw/merged/<交易所>`，簿和 ticker 在換批時延續。[部署及回收指令](deploy/DOCKER_DEPLOYMENT.md#定期輪換與磁碟回收)
 

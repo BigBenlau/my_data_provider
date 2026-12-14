@@ -1,8 +1,60 @@
 # 固定 A/B 採集部署
 
-主機需要 Bash、Python 3.10+、Docker Engine、Compose v2 和 cron。下列指令從 server 的 Step2 目錄執行。所有資料都在專案相對路徑 `01_collector/output/raw/`。日常採集共十個 worker 和五個固定合併器，採集與合併使用獨立專案，Binance 獨立起算後另有自己的合併專案。
+主機需要 Bash、Python 3.10+、Docker Engine、Compose v2 和 cron。下列指令從 server 的 Step2 目錄執行。採集資料在專案相對路徑 `01_collector/output/raw/`。日常採集共十個 worker 和五個固定合併器，採集與合併使用獨立專案，Binance 獨立起算後另有自己的合併專案。
 
 批次指標與交接紀錄中的路徑相對於各自 JSON 所在目錄。例如 `.rotation.json` 的 `new` 是批次目錄名，`release.json` 的 `merged` 通常是 `../merged`。設定指紋使用 `exchange_info/<市場>.json` 和來源內容摘要。Compose 主機掛載以 `01_collector/deploy/compose.yaml` 所在目錄為基準。容器內掛載點由 Docker 指定。以下 cron 範例從執行帳號的家目錄起算。
+
+## 日常更新與交接版本
+
+使用已含 `deploy/controller.py` 的版本時，原有每分鐘的 `rotate` 排程可繼續使用。每一輪從第一家到期開始，到五家全部完成並發布新 `.active-run.json` 為止。已經開始的輪次固定使用同一份部署程式和同一個映像 ID。更新主機程式不會立即重建映像或重啟容器。
+
+| 時機 | 主機和 Docker 的動作 |
+|---|---|
+| `collecting` | 繼續採集。正常輪換以各家 manifest 的 `started_us` 加 24 小時計算到期時間。 |
+| 第一家到期或明確執行 `rotate --from` | 保存部署程式、Compose、Dockerfile、規格及建置來源，核對後寫入 `.rotation.json`。五家現役採集指紋都符合新版本且合併器共用同一映像時沿用該映像，否則為新專案建置。 |
+| `queued`、`overlap`、`buffer` | 每分鐘在同一把啟動鎖內驗證保存目錄的 SHA-256，使用獨立 Python 程序載入該輪程式與 Compose。建置曾中斷也以該版續跑。仍須通過舊容器、封段、收據、健康和身分檢查。 |
+| 五家全部 `complete` | 更新 active 指標、移除交接日誌。下一輪開始時才選用更新後的部署程式。 |
+
+在 server 的 `tardis_sample/step2`、已追蹤 `origin/main` 的 `main` 分支，以原採集帳號執行以下命令。部署程式已固定後，即使正在交接也能更新。仍建議與 cron 共用鎖，避免 Git 改寫檔案時恰好讀到一半的新入口。
+
+```bash
+flock 01_collector/output/raw/.launch.lock git pull --ff-only origin main
+git log -1 --oneline
+sudo journalctl -t step2-rotate -n 3 -o cat --no-pager
+```
+
+若仍使用舊入口且曾暫時切到 detached HEAD，最保守的首次更新方式是等本輪完成。確認 `.rotation.json` 已移除且 `.active-run.json` 的 `path` 指向預期的新批次。再以相同的鎖執行 `git switch main` 和上面的更新命令。若正式更新已包含本功能，尚在交接的 `8e7bdfb`、`59a143c` 也能從本機 Git 物件補存原程式。首次補存會核對原採集指紋、候選批次、專案及已有映像，之後續跑無需 Git。無法核對的版本會停止推進，請恢復原始版本或保存目錄。
+
+交接日誌的 `controller` 記錄格式版本、採集指紋 `code` 與目錄摘要 `sha256`。重疊升級另取 `upgrade.controller`。候選批次的 `release.json` 保存相同收據。部署程式保存在 `01_collector/output/.rotate-versions/<sha256>/`，內容相同的輪次共用目錄。此目錄不掛入採集容器，需由原部署帳號持有，禁止群組或其他帳號寫入。搬遷進行中的交接時，連同 `raw` 和該版本目錄一起保留。驗證失敗時不要手改指紋、刪除 journal、重建容器或執行首次升級命令。
+
+以下唯讀查詢適用於日常輪換。交接中可看到各家階段及本輪映像。交接完成後按現役各家 manifest 中的開始時間估計下輪到期時間，適用於預設的 24 小時排程。實際建置還要等到期後的第一輪 cron 檢查通過。
+
+```bash
+python3 - <<'PY'
+from datetime import datetime, timezone, timedelta
+import json
+from pathlib import Path
+
+raw = Path("01_collector/output/raw")
+journal = raw/".rotation.json"
+if journal.exists():
+    job = json.loads(journal.read_text())
+    target = job.get("upgrade") or job
+    print("交接中", job.get("target") or job["new"], target.get("image"))
+    print("已保存版本", target.get("controller"))
+    for name, record in target["families"].items():
+        print(name, record["phase"], record.get("waiting", []))
+else:
+    active = raw/json.loads((raw/".active-run.json").read_text())["path"]
+    print("現役批次", active.name)
+    for name in ("binance", "bybit", "okx", "coinbase", "upbit"):
+        start = json.loads((active/name/"manifest.json").read_text())["started_us"]
+        due = datetime.fromtimestamp(start / 1e6 + 86400, timezone(timedelta(hours=8)))
+        print(name, due.isoformat(timespec="seconds"))
+PY
+```
+
+日常輪換仍沿用上一批的 `settings.json`。若要套用新的訂閱，待交接完成後再用 `rotate --from <當前批次>` 啟動下一輪，並確認包含既有來源。強制換批會立即啟動，無需等滿 24 小時。
 
 ## 已在 feb37f9 或 c49c441 執行重疊升級
 
@@ -87,11 +139,11 @@ journalctl -t step2-rotate -n 20
 
 | 看到的情況 | 可執行的恢復步驟 |
 |---|---|
-| 建置或啟動中斷，`launching` 未完成 | 排除 Docker 或磁碟問題，保持同一版本及 UID，再執行 `rotate`。程式沿用同一批次、專案和已建置映像。 |
+| 建置或啟動中斷，`launching` 未完成 | 排除 Docker 或磁碟問題，保留該輪部署目錄並使用原 UID，再執行 `rotate`。程式沿用同一批次、專案和已建置映像。 |
 | `overlap` 持續等待 | 查看 `waiting`、`status --json`、新舊兩側心跳、實際封段及已驗證輸入。等待配額、WS 恢復或 REST 收據。缺口快照無法接合時只重排該商品。不要手動停舊席。 |
 | `switching` 遇到鎖佔用 | 讓既有 02 重播結束，下輪接續。若交換已生效而尚未改回舊批連結，重試會核對新舊身分並完成連結。不要手動移動這些目錄。 |
 | `buffer` 長時間不前進 | 核對舊席 `sealed.json`、歸檔錯誤、待驗證封段及舊前綴完成收據。驗證失敗時原檔保留，排除根因再執行 `rotate`。 |
-| 身分、路徑、程式雜湊或映像不符 | 中止自動推進，核對登記的完整容器 ID、checkout 及掛載。恢復同一版本和掛載再續跑。保留已有收訊，不可重置 journal 強行通過。 |
+| 身分、路徑、程式雜湊或映像不符 | 中止自動推進，核對登記的完整容器 ID、保存版本及掛載。恢復原版本和掛載再續跑。保留已有收訊，不可重置 journal 強行通過。 |
 
 切換後至少觀察 30 分鐘，再驗收完整一輪每日換批。穩態目標為 15 個容器及 74 條現役 WS。檢查 `Down` 是否有持續未解決項目、`archive.verified_through_seq` 是否前進、`archive.pending_inputs` 與 `lag_seconds` 是否持續擴大。配額的 `windows.300`、`next_at`、各席 `loop_lag_ms`、`queue_peak`、`pending_bytes`、`docker` 記憶體及重啟次數要一併看。以相同批次及程序的兩次 `workers.*.lines.*.metrics.pings_sent` 總數差除觀察分鐘數，核對每分鐘主動探測低於原先約 948 次的四分之一。換批及重啟時分段計算。不要把服務端要求的 Pong 計成主動探測。
 
